@@ -1,0 +1,14 @@
+.gradle/
+.kotlin/
+local.properties
+build/
+app/build/
+*.apk
+*.hprof
+app/libs/*.aar
+app/src/main/assets/geoip.dat
+app/src/main/assets/geosite.dat
+app/src/main/jniLibs/**/*.so
+build-env.sh
+seed-loop.sh
+icon-preview.png
