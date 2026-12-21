@@ -2,9 +2,6 @@ package app.kaveh.vpn.core
 
 import java.math.BigInteger
 import java.security.SecureRandom
-import javax.crypto.Cipher
-import javax.crypto.spec.IvParameterSpec
-import javax.crypto.spec.SecretKeySpec
 
 /**
  * Pure-Kotlin crypto needed for WARP/WireGuard on minSdk 26
@@ -44,6 +41,8 @@ object X25519 {
 
     /** X25519(scalar, u) per RFC 7748 section 5. */
     fun x25519(scalar: ByteArray, u: ByteArray): ByteArray {
+        require(scalar.size == 32 && u.size == 32) {
+            "X25519 scalar/u must be 32 bytes" }
         val k = decodeLE(clamp(scalar))
         val x1 = decodeLE(u.copyOf().also {
             it[31] = (it[31].toInt() and 0x7f).toByte()
@@ -186,17 +185,120 @@ object Blake2s {
     }
 }
 
-/** ChaCha20-Poly1305 AEAD (WireGuard Noise). JVM + Android API 28+. */
+/**
+ * ChaCha20-Poly1305 AEAD (WireGuard Noise), pure Kotlin.
+ * JCA "ChaCha20-Poly1305" Cipher needs API 28; minSdk is 26, so
+ * the platform cipher crashed WARP/WG probes on Android 8/8.1.
+ * RFC 8439; verified against the RFC test vector in unit tests.
+ */
 object ChaChaPoly {
     fun encrypt(key: ByteArray, nonceCounter: Long, aad: ByteArray,
                 plain: ByteArray): ByteArray {
-        val cipher = Cipher.getInstance("ChaCha20-Poly1305")
+        require(key.size == 32) { "ChaChaPoly key must be 32 bytes" }
         val nonce = ByteArray(12)
         for (i in 0 until 8) nonce[4 + i] =
             (nonceCounter ushr (8 * i)).toByte()
-        cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(key, "ChaCha20"),
-            IvParameterSpec(nonce))
-        if (aad.isNotEmpty()) cipher.updateAAD(aad)
-        return cipher.doFinal(plain)
+        val polyKey = chachaBlock(key, nonce, 0).copyOf(32)
+        val cipher = chachaXor(key, nonce, 1, plain)
+        val macData = aad + pad16(aad.size) + cipher +
+            pad16(cipher.size) + le64(aad.size.toLong()) +
+            le64(cipher.size.toLong())
+        return cipher + poly1305Mac(polyKey, macData)
+    }
+
+    private fun pad16(n: Int): ByteArray =
+        if (n % 16 == 0) ByteArray(0) else ByteArray(16 - n % 16)
+
+    private fun le64(v: Long): ByteArray =
+        ByteArray(8) { (v ushr (8 * it)).toByte() }
+
+    private fun le32(b: ByteArray, off: Int): Int =
+        (b[off].toInt() and 0xff) or
+            ((b[off + 1].toInt() and 0xff) shl 8) or
+            ((b[off + 2].toInt() and 0xff) shl 16) or
+            ((b[off + 3].toInt() and 0xff) shl 24)
+
+    private fun chachaBlock(key: ByteArray, nonce: ByteArray,
+                            counter: Int): ByteArray {
+        val consts = "expand 32-byte k".toByteArray(Charsets.US_ASCII)
+        val st = IntArray(16)
+        for (i in 0 until 4) st[i] = le32(consts, i * 4)
+        for (i in 0 until 8) st[4 + i] = le32(key, i * 4)
+        st[12] = counter
+        for (i in 0 until 3) st[13 + i] = le32(nonce, i * 4)
+        val w = st.copyOf()
+        fun rot(v: Int, n: Int) = (v shl n) or (v ushr (32 - n))
+        fun qr(a: Int, b: Int, c: Int, d: Int) {
+            w[a] += w[b]; w[d] = rot(w[d] xor w[a], 16)
+            w[c] += w[d]; w[b] = rot(w[b] xor w[c], 12)
+            w[a] += w[b]; w[d] = rot(w[d] xor w[a], 8)
+            w[c] += w[d]; w[b] = rot(w[b] xor w[c], 7)
+        }
+        repeat(10) {
+            qr(0, 4, 8, 12); qr(1, 5, 9, 13)
+            qr(2, 6, 10, 14); qr(3, 7, 11, 15)
+            qr(0, 5, 10, 15); qr(1, 6, 11, 12)
+            qr(2, 7, 8, 13); qr(3, 4, 9, 14)
+        }
+        val out = ByteArray(64)
+        for (i in 0 until 16) {
+            val v = w[i] + st[i]
+            for (j in 0 until 4) out[i * 4 + j] =
+                (v ushr (8 * j)).toByte()
+        }
+        return out
+    }
+
+    private fun chachaXor(key: ByteArray, nonce: ByteArray,
+                          startCounter: Int,
+                          data: ByteArray): ByteArray {
+        val out = ByteArray(data.size)
+        var counter = startCounter
+        var off = 0
+        while (off < data.size) {
+            val block = chachaBlock(key, nonce, counter++)
+            val take = minOf(64, data.size - off)
+            for (i in 0 until take)
+                out[off + i] = (data[off + i].toInt() xor
+                    block[i].toInt()).toByte()
+            off += take
+        }
+        return out
+    }
+
+    /** Poly1305 one-time MAC (RFC 8439 section 2.5), BigInteger. */
+    internal fun poly1305Mac(key: ByteArray, msg: ByteArray): ByteArray {
+        require(key.size == 32)
+        val p = java.math.BigInteger.ONE.shiftLeft(130)
+            .subtract(java.math.BigInteger.valueOf(5))
+        fun leNum(b: ByteArray, off: Int, len: Int):
+                java.math.BigInteger {
+            var v = java.math.BigInteger.ZERO
+            for (i in len - 1 downTo 0)
+                v = v.shiftLeft(8).or(java.math.BigInteger.valueOf(
+                    (b[off + i].toInt() and 0xff).toLong()))
+            return v
+        }
+        var r = leNum(key, 0, 16)
+        // clamp r
+        r = r.and(java.math.BigInteger("0ffffffc0ffffffc0ffffffc0fffffff", 16))
+        val s = leNum(key, 16, 16)
+        var acc = java.math.BigInteger.ZERO
+        var off = 0
+        while (off < msg.size) {
+            val take = minOf(16, msg.size - off)
+            val n = leNum(msg, off, take)
+                .add(java.math.BigInteger.ONE.shiftLeft(8 * take))
+            acc = acc.add(n).multiply(r).mod(p)
+            off += take
+        }
+        val tag = acc.add(s)
+        val out = ByteArray(16)
+        var v = tag
+        for (i in 0 until 16) {
+            out[i] = v.and(java.math.BigInteger.valueOf(0xff)).toByte()
+            v = v.shiftRight(8)
+        }
+        return out
     }
 }

@@ -52,7 +52,19 @@ object VpnGate {
                 countryCode = f.getOrNull(iCc)?.trim() ?: "",
                 openVpnConfig = cfg
             )
-        }.filter { it.hostName.isNotBlank() && it.ip.isNotBlank() }
+        }.filter {
+            // Hostname comes from a remote CSV and is interpolated
+            // into a DDNS host: accept only a plain label.
+            Regex("^[A-Za-z0-9][A-Za-z0-9-]{0,62}$")
+                .matches(it.hostName) &&
+                IpValidation.isValidIpv4(it.ip)
+        }.distinctBy { it.hostName.lowercase() }
+            .map { it.copy(
+                pingMs = it.pingMs?.takeIf { p -> p >= 0 },
+                speedBps = it.speedBps.coerceAtLeast(0),
+                countryCode = it.countryCode.uppercase()
+                    .takeIf { cc -> cc.length == 2 &&
+                        cc.all { ch -> ch in 'A'..'Z' } } ?: "") }
     }
 
     /** Minimal CSV split honoring double quotes. */

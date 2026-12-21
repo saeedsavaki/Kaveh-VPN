@@ -15,7 +15,8 @@ data class HistoryPoint(
 object History {
     fun serialize(points: List<HistoryPoint>): String =
         points.joinToString("\n") {
-            "${it.epochMs}\t${it.pingMs ?: ""}\t${it.speedMbps ?: ""}\t${it.city}"
+            "${it.epochMs}\t${it.pingMs ?: ""}\t${it.speedMbps ?: ""}\t" +
+            it.city.replace(Regex("[\\t\\r\\n]"), " ")
         }
 
     fun deserialize(text: String): List<HistoryPoint> =
@@ -23,12 +24,15 @@ object History {
             val f = line.split('\t')
             if (f.size < 4) null else HistoryPoint(
                 f[0].toLongOrNull() ?: return@mapNotNull null,
-                f[1].toLongOrNull(), f[2].toDoubleOrNull(), f[3])
+                f[1].toLongOrNull()?.takeIf { it >= 0 },
+                f[2].toDoubleOrNull()
+                    ?.takeIf { it.isFinite() && it >= 0 }, f[3])
         }.toList()
 
     /** Keep at most 30 days, cap points for low power/storage. */
     fun prune(points: List<HistoryPoint>, nowMs: Long): List<HistoryPoint> =
-        points.filter { nowMs - it.epochMs <= 30L * 24 * 3600 * 1000 }
+        points.filter { it.epochMs <= nowMs &&
+            nowMs - it.epochMs <= 30L * 24 * 3600 * 1000 }
             .takeLast(2000)
 
     fun today(points: List<HistoryPoint>, dayStartMs: Long): List<HistoryPoint> =

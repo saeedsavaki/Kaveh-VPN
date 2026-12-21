@@ -7,6 +7,7 @@ import android.content.Intent
 import android.net.VpnService
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -37,6 +38,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.kaveh.vpn.core.*
 import app.kaveh.vpn.service.KavehVpnService
+import app.kaveh.vpn.service.XrayEnv
 import app.kaveh.vpn.service.OpenVpnEngine
 import android.hardware.Sensor
 import android.hardware.SensorEvent
@@ -51,6 +53,7 @@ import java.util.Base64
 import java.util.zip.ZipInputStream
 import app.kaveh.vpn.service.VpnState
 import app.kaveh.vpn.service.RankingWorker
+import app.kaveh.vpn.service.SecureConfigStore
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.telephony.TelephonyManager
@@ -96,6 +99,7 @@ fun KavehApp() {
     }
     var selectedId by remember { mutableStateOf(prefs.getString("selected", null)) }
     var connected by remember { mutableStateOf(VpnState.connected) }
+    var connecting by remember { mutableStateOf(false) }
     var statusMsg by remember { mutableStateOf("") }
     var mode by remember {
         mutableStateOf(
@@ -109,27 +113,44 @@ fun KavehApp() {
     val scope = rememberCoroutineScope()
     val selected = configs.firstOrNull { it.id == selectedId } ?: configs.firstOrNull()
 
+    val saveMutex = remember { kotlinx.coroutines.sync.Mutex() }
     fun save(list: List<ServerConfig>) {
         configs = list
         // File store: holds thousands of provider configs + all fields.
+        // Mutex: rapid saves must not write out of order (audit bug).
         scope.launch(Dispatchers.IO) {
+            saveMutex.lock()
             try {
-                File(context.filesDir, "configs.txt")
-                    .writeText(ConfigStore.serializeAll(list))
-            } catch (e: Exception) { }
+                // Encrypted at rest (Keystore AES-GCM): the file
+                // holds provider passwords/private keys.
+                SecureConfigStore.writeConfigs(context, list)
+            } catch (e: Exception) { } finally { saveMutex.unlock() }
         }
     }
     fun addConfigs(newOnes: List<ServerConfig>) {
         if (newOnes.isEmpty()) { statusMsg = "کانفیگی پیدا نشد"; return }
-        save(configs + newOnes)
-        statusMsg = "${newOnes.size} کانفیگ اضافه شد"
+        // Merge by id: re-importing a provider with another
+        // account yields the same ids with NEW credentials — the
+        // new copy wins (stats preserved). Old dedupe-by-id
+        // silently kept the old account's credentials.
+        val result = ConfigMerge.merge(configs, newOnes)
+        save(result.configs)
+        statusMsg = when {
+            result.added > 0 && result.updated > 0 ->
+                "${result.added} کانفیگ اضافه شد، " +
+                    "${result.updated} کانفیگ به‌روز شد"
+            result.added > 0 -> "${result.added} کانفیگ اضافه شد"
+            else -> "${result.updated} کانفیگ به‌روز شد " +
+                "(یوزر/پسورد جدید اعمال شد)"
+        }
         screen = Screen.MAIN; tab = Tab.SERVERS
     }
 
     // Real traffic counters -> per-config usage on session end.
+    val configsState = rememberUpdatedState(configs)
     LaunchedEffect(Unit) {
         VpnState.onSessionEnd = { configId, bytes, avgMbps ->
-            val updated = configs.map {
+            val updated = configsState.value.map {
                 if (it.id == configId)
                     UsageStats.recordSession(it, bytes, avgMbps)
                 else it
@@ -138,6 +159,31 @@ fun KavehApp() {
         }
         RankingWorker.schedule(context,
             prefs.getBoolean("auto_ranking", false))
+        if (prefs.getBoolean("auto_sub", false)) {
+            val subUrl = prefs.getString("subscription_url", null)
+            val lastSub = prefs.getLong("subscription_updated_ms", 0)
+            if (!subUrl.isNullOrBlank() &&
+                System.currentTimeMillis() - lastSub > 6 * 3600_000L) {
+                val (body, header) = withContext(Dispatchers.IO) {
+                    fetchSubscription(subUrl)
+                }
+                if (body != null) {
+                    subInfo = SubscriptionInfoParser.parse(header)
+                    val fresh = ConfigParser.parseSubscription(
+                        body, "My Subscription")
+                    if (fresh.isNotEmpty()) {
+                        val others = configsState.value
+                            .filter { it.group != "My Subscription" }
+                        // distinctBy/merge: duplicate ids in the
+                        // subscription body crashed LazyColumn keys.
+                        save(ConfigMerge.merge(others, fresh).configs)
+                        prefs.edit().putLong(
+                            "subscription_updated_ms",
+                            System.currentTimeMillis()).apply()
+                    }
+                }
+            }
+        }
         if (prefs.getBoolean("auto_geo", false)) {
             val result = withContext(Dispatchers.IO) {
                 val dir = java.io.File(context.filesDir, "geo")
@@ -148,13 +194,40 @@ fun KavehApp() {
         }
     }
     // Keep UI in sync with the service (connect success/failure).
+    // Poll fast only while resumed; a backgrounded activity must
+    // not wake every 500ms forever (battery).
+    var uiResumed by remember { mutableStateOf(true) }
+    val lifecycleOwner = context as? androidx.lifecycle.LifecycleOwner
+    DisposableEffect(lifecycleOwner) {
+        if (lifecycleOwner == null) return@DisposableEffect onDispose { }
+        val observer = androidx.lifecycle.LifecycleEventObserver {
+                _, event ->
+            uiResumed = event ==
+                androidx.lifecycle.Lifecycle.Event.ON_RESUME ||
+                (uiResumed && event !=
+                    androidx.lifecycle.Lifecycle.Event.ON_PAUSE)
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
     LaunchedEffect(Unit) {
+        var wasConnected = VpnState.connected
         while (true) {
-            delay(2000)
+            delay(if (uiResumed) 500 else 5000)
             if (connected != VpnState.connected)
                 connected = VpnState.connected
+            // Tunnel dropped on its own: mock GPS must not stay.
+            if (wasConnected && !VpnState.connected)
+                clearLocationSpoof(context)
+            wasConnected = VpnState.connected
+            val isConnecting =
+                VpnState.phase == app.kaveh.vpn.service.VpnPhase.CONNECTING
+            if (connecting != isConnecting) connecting = isConnecting
             VpnState.lastError?.let {
-                if (statusMsg != it) statusMsg = it
+                // Show once, then clear: a stale error used to
+                // overwrite every newer status message forever.
+                statusMsg = it
+                VpnState.clearError()
             }
         }
     }
@@ -175,16 +248,61 @@ fun KavehApp() {
     }
 
     var pendingConnect by remember { mutableStateOf<ServerConfig?>(null) }
-    fun startConnect(cfg: ServerConfig) {
+    fun doStartConnect(cfg: ServerConfig) {
+        VpnState.clearError()
+        if (prefs.getBoolean("location_spoof", false))
+            applyLocationSpoof(context, cfg)
         if (cfg.protocol == Protocol.OPENVPN) {
+            // Stop the Xray/PPP service so two tunnels never fight.
+            context.startService(Intent(context, KavehVpnService::class.java)
+                .setAction(KavehVpnService.ACTION_STOP))
             OpenVpnEngine.connect(context, cfg) { msg -> statusMsg = msg }
             statusMsg = "در حال اتصال OpenVPN…"
         } else {
+            OpenVpnEngine.disconnect()
             context.startService(KavehVpnService.startIntent(context, cfg))
             statusMsg = "در حال اتصال ${cfg.protocol.label}…"
         }
-        scope.launch { leak = runLeakCheck(context) }
+        scope.launch {
+            // Leak check only makes sense once the tunnel is up;
+            // running it on a failed connect gave misleading results.
+            val deadline = System.currentTimeMillis() + 20_000
+            while (!VpnState.connected &&
+                System.currentTimeMillis() < deadline) delay(500)
+            if (VpnState.connected) leak = runLeakCheck(context)
+        }
     }
+
+    fun startConnect(cfgIn: ServerConfig) {
+        // DoH pinning (ovpn-pin pattern, code-only): resolve the
+        // server host via DoH and connect to the pinned IP, so
+        // poisoned DNS cannot redirect/block by name. SNI keeps
+        // the original hostname.
+        // Pinning replaces the hostname with an IP: only safe for
+        // Xray (SNI preserved). SSTP/OpenConnect/OpenVPN verify
+        // the cert against the hostname and would break.
+        if (prefs.getBoolean("doh_pin", false) &&
+            EngineRouter.engineFor(cfgIn.protocol) ==
+                EngineKind.XRAY &&
+            !DohPin.isIpLiteral(cfgIn.host)) {
+            statusMsg = "در حال گرفتن آدرس واقعی سرور با DoH…"
+            scope.launch {
+                val ip = withContext(Dispatchers.IO) {
+                    ResilientFetch.resolveViaDoh(cfgIn.host)
+                        .firstOrNull() }
+                if (ip != null) {
+                    statusMsg = "آدرس سرور پین شد: $ip"
+                    doStartConnect(DohPin.pinned(cfgIn, ip))
+                } else {
+                    statusMsg = "DoH جواب نداد؛ با اسم سرور وصل می‌شم"
+                    doStartConnect(cfgIn)
+                }
+            }
+            return
+        }
+        doStartConnect(cfgIn)
+    }
+
     val vpnPermission = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()) { result ->
         val cfg = pendingConnect
@@ -196,13 +314,18 @@ fun KavehApp() {
         ActivityResultContracts.StartActivityForResult()) { result ->
         val text = result.data?.getStringExtra(QrScanActivity.EXTRA_QR_TEXT)
         if (result.resultCode == Activity.RESULT_OK && !text.isNullOrBlank()) {
-            val sub = ConfigParser.parseSubscription(text, "QR")
-            addConfigs(if (sub.isNotEmpty()) sub
-                else listOfNotNull(ConfigParser.parseAny(text, "QR")))
+            addConfigs(ConfigParser.parseMany(text, "QR"))
         } else statusMsg = "اسکن QR انجام نشد"
     }
 
     fun connectTo(cfg: ServerConfig) {
+        // Idempotent: pressing connect again for the same config
+        // while connecting/connected does nothing (was: restart
+        // race, stuck with VPN icon but no tunnel).
+        if ((connecting || connected) &&
+            VpnState.connectedConfigId == cfg.id) return
+        if (connecting &&
+            VpnState.connectingConfigId == cfg.id) return
         selectedId = cfg.id
         prefs.edit().putString("selected", cfg.id).apply()
         val engine = EngineRouter.engineFor(cfg.protocol)
@@ -216,10 +339,11 @@ fun KavehApp() {
         else startConnect(cfg)
     }
     fun disconnect() {
+        clearLocationSpoof(context)
         OpenVpnEngine.disconnect()
         context.startService(Intent(context, KavehVpnService::class.java)
             .setAction(KavehVpnService.ACTION_STOP))
-        connected = false; statusMsg = "قطع شد"
+        connected = false; connecting = false; statusMsg = "قطع شد"
     }
 
     // Shake-to-switch: OFF by default, two strong shakes, screen-on
@@ -266,25 +390,52 @@ fun KavehApp() {
      */
     suspend fun testOneConfig(cfg: ServerConfig): HandshakeResult =
         withContext(Dispatchers.IO) {
-            if (EngineRouter.engineFor(cfg.protocol) == EngineKind.XRAY) {
-                try {
-                    val geoDir = java.io.File(context.filesDir, "geo")
-                    Libv2ray.initCoreEnv(geoDir.absolutePath,
-                        context.filesDir.absolutePath)
-                    val start = System.nanoTime()
-                    val delayMs = Libv2ray.measureOutboundDelay(
-                        XrayConfigBuilder.build(cfg),
-                        "https://www.gstatic.com/generate_204")
-                    if (delayMs > 0) return@withContext HandshakeResult(
-                        true, delayMs, "Xray HTTPS measureDelay")
-                    HandshakeResult(false, null,
-                        "Xray measureDelay جواب نداد")
-                } catch (e: Exception) {
-                    // Core unavailable (e.g. geo missing): fall back
-                    // to handshake probe, labelled as such.
-                    HandshakeTester.test(cfg)
+            // Per-protocol test engines (Saeid screenshot: OpenVPN
+            // configs were failed by Xray core-init and 208 configs
+            // marked dead). ONLY the Xray family touches the core.
+            when (cfg.protocol) {
+                Protocol.VLESS, Protocol.VMESS, Protocol.TROJAN,
+                Protocol.SHADOWSOCKS, Protocol.HYSTERIA2 -> {
+                    try {
+                        XrayEnv.init(context)
+                        val delayMs = Libv2ray.measureOutboundDelay(
+                            XrayConfigBuilder.build(cfg,
+                                fragment = prefs.getBoolean(
+                                    "fragment", false),
+                                iranDirect = prefs.getBoolean(
+                                    "iran_direct", true)),
+                            prefs.getString("test_url",
+                                "https://www.gstatic.com/generate_204")
+                                ?: "https://www.gstatic.com/generate_204")
+                        if (delayMs > 0) HandshakeResult(true, delayMs,
+                            "تست Xray (اتصال واقعی + HTTPS)")
+                        else HandshakeResult(false, null,
+                            "تست Xray جواب نداد")
+                    } catch (e: Exception) {
+                        // Core init failure is OUR bug/infra, never
+                        // the server's fault: do not mark dead.
+                        HandshakeResult(false, null,
+                            "هسته Xray شروع نشد: " +
+                                (e.message ?: e.javaClass.simpleName),
+                            infraError = true)
+                    }
                 }
-            } else HandshakeTester.test(cfg)
+                else -> {
+                    // UDP probes can lose one packet on mobile
+                    // networks (Lumen: attempts/retry); one retry
+                    // before declaring dead. TCP/TLS: no retry.
+                    val timeoutMs = prefs.getInt(
+                        "ping_timeout_ms", 4000)
+                    val first = HandshakeTester.test(cfg, timeoutMs)
+                    val udpBased = cfg.protocol in setOf(
+                        Protocol.WIREGUARD, Protocol.AMNEZIAWG,
+                        Protocol.L2TP) ||
+                        (cfg.protocol == Protocol.OPENVPN &&
+                            cfg.params["transport"] != "tcp")
+                    if (!first.ok && udpBased)
+                        HandshakeTester.test(cfg, timeoutMs) else first
+                }
+            }
         }
 
     var fullTestRunning by remember { mutableStateOf(false) }
@@ -299,6 +450,7 @@ fun KavehApp() {
             return
         }
         fullTestRunning = true
+        val wasConnected = VpnState.connected
         statusMsg = "تست اتصال کامل ${cfg.displayLocation}…"
         scope.launch {
             try {
@@ -314,10 +466,12 @@ fun KavehApp() {
                 val (pingMs, speedMbps) = withContext(Dispatchers.IO) {
                     // Latency: HTTPS 204 through tunnel.
                     val t0 = System.nanoTime()
-                    val c1 = URL("https://www.gstatic.com/generate_204")
+                    val c1 = URL(prefs.getString("test_url",
+                        "https://www.gstatic.com/generate_204")
+                        ?: "https://www.gstatic.com/generate_204")
                         .openConnection() as HttpURLConnection
                     c1.connectTimeout = 10000; c1.readTimeout = 10000
-                    c1.inputStream.readBytes()
+                    ResilientFetch.readCapped(c1.inputStream, 65536)
                     val ping = (System.nanoTime() - t0) / 1_000_000
                     // Speed: 5 MB download through tunnel.
                     val t1 = System.nanoTime()
@@ -325,7 +479,8 @@ fun KavehApp() {
                         "https://speed.cloudflare.com/__down?bytes=5000000")
                         .openConnection() as HttpURLConnection
                     c2.connectTimeout = 10000; c2.readTimeout = 30000
-                    val bytes = c2.inputStream.readBytes().size
+                    val bytes = ResilientFetch.readCapped(
+                        c2.inputStream, 16 * 1024 * 1024).size
                     val secs = (System.nanoTime() - t1) / 1e9
                     ping to (bytes * 8.0 / secs / 1e6)
                 }
@@ -345,30 +500,57 @@ fun KavehApp() {
                     (e.message ?: e.javaClass.simpleName)
             } finally {
                 fullTestRunning = false
+                // A test must not leave a tunnel running behind the
+                // user's back (audit bug).
+                if (!wasConnected && VpnState.connected) disconnect()
             }
         }
     }
 
+    var testGeneration by remember { mutableStateOf(0) }
     fun testAll(thenConnectBest: Boolean) {
         if (configs.isEmpty()) { statusMsg = "اول کانفیگ اضافه کن"; return }
-        statusMsg = "در حال تست هندشیک همه کانفیگ‌ها…"
+        // Generation: a newer test run supersedes an older one;
+        // stale results must never overwrite fresh ones.
+        val generation = ++testGeneration
+        statusMsg = "در حال تست همه کانفیگ‌ها بدون لاگین " +
+            "(هر پروتکل تست خودش؛ اکانت قفل نمی‌شه)…"
         scope.launch {
+            val infraIds = java.util.Collections
+                .synchronizedSet(mutableSetOf<String>())
             val tested = withContext(Dispatchers.IO) {
+                // Cap parallelism: testing thousands of provider
+                // configs at once exhausts sockets and races the core.
+                val sem = kotlinx.coroutines.sync.Semaphore(8)
                 configs.map { cfg ->
                     async {
-                        val r = testOneConfig(cfg)
-                        if (r.ok) cfg.copy(pingMs = r.ms,
-                            testLevel = TestLevel.HANDSHAKE)
-                        else cfg.copy(pingMs = null, testLevel = TestLevel.NONE)
+                        sem.acquire()
+                        try {
+                            val r = testOneConfig(cfg)
+                            when {
+                                r.ok -> cfg.copy(pingMs = r.ms,
+                                    testLevel = TestLevel.HANDSHAKE)
+                                // Infra failure (e.g. core init):
+                                // keep previous result, never dead.
+                                r.infraError -> {
+                                    infraIds += cfg.id; cfg
+                                }
+                                else -> cfg.copy(pingMs = null,
+                                    testLevel = TestLevel.NONE)
+                            }
+                        } finally { sem.release() }
                     }
                 }.awaitAll()
             }
+            if (generation != testGeneration) return@launch
             save(tested)
             tested.forEach { recordHistory(it) }
-            deadIds = DeadCleanup.deadConfigs(tested).map { it.id }.toSet()
+            deadIds = DeadCleanup.deadConfigs(tested, infraIds)
+                .map { it.id }.toSet()
             val best = BestPicker.pickBest(tested)
             statusMsg = if (best != null)
-                "بهترین: ${best.displayLocation} — ${best.pingMs} ms (هندشیک)"
+                "بهترین: ${best.displayLocation} — ${best.pingMs} ms " +
+                    "(${HandshakeTester.testLabelFa(best)})"
             else "هیچ سروری جواب نداد"
             if (thenConnectBest && best != null) connectTo(best)
         }
@@ -377,34 +559,54 @@ fun KavehApp() {
     MaterialTheme(colorScheme = darkColorScheme(
         background = Navy, surface = NavyCard, primary = Gold,
         onBackground = Cream, onSurface = Cream)) {
+        // System back navigates inside the app first (Saeid bug:
+        // back used to exit the app from every sub-screen).
+        BackHandler(enabled = screen != Screen.MAIN ||
+            tab != Tab.HOME) {
+            when (screen) {
+                Screen.MANUAL, Screen.PROVIDER, Screen.VPNGATE,
+                Screen.WARP -> screen = Screen.ADD
+                Screen.ADD, Screen.CHART, Screen.QR ->
+                    screen = Screen.MAIN
+                Screen.MAIN -> tab = Tab.HOME
+            }
+        }
         Surface(Modifier.fillMaxSize(), color = Navy) {
             Column(Modifier.fillMaxSize()) {
                 Box(Modifier.weight(1f)) {
                     when (screen) {
                         Screen.ADD -> AddScreen(
+                            statusMsg = statusMsg,
                             onBack = { screen = Screen.MAIN },
                             onPaste = { text ->
-                                addConfigs(listOfNotNull(
-                                    ConfigParser.parseAny(text)))
+                                addConfigs(ConfigParser.parseMany(text))
                             },
                             onClipboard = {
                                 val cm = context.getSystemService(
                                     ClipboardManager::class.java)
                                 val text = cm.primaryClip
                                     ?.getItemAt(0)?.text?.toString() ?: ""
-                                val sub = ConfigParser.parseSubscription(
-                                    text, "Clipboard")
-                                addConfigs(if (sub.isNotEmpty()) sub
-                                    else listOfNotNull(ConfigParser.parseAny(text)))
+                                addConfigs(ConfigParser.parseMany(
+                                    text, "Clipboard"))
                             },
                             onSubscription = { url ->
+                                prefs.edit().putString(
+                                    "subscription_url", url.trim()).apply()
                                 scope.launch {
                                     val (body, header) = withContext(Dispatchers.IO) {
-                                        fetchSubscription(url)
+                                        fetchSubscription(url.trim())
                                     }
-                                    subInfo = SubscriptionInfoParser.parse(header)
-                                    addConfigs(ConfigParser.parseSubscription(
-                                        body ?: "", "My Subscription"))
+                                    if (body == null) {
+                                        statusMsg = "سابسکریپشن نیومد؛ " +
+                                            "لینک یا اینترنت رو چک کن " +
+                                            "(ممکنه تموم شده باشه)"
+                                    } else {
+                                        subInfo = SubscriptionInfoParser
+                                            .parse(header)
+                                        addConfigs(ConfigParser
+                                            .parseSubscription(body,
+                                                "My Subscription"))
+                                    }
                                 }
                             },
                             onManual = { screen = Screen.MANUAL },
@@ -415,18 +617,28 @@ fun KavehApp() {
                                 qrLauncher.launch(Intent(context,
                                     QrScanActivity::class.java)) },
                             onFile = { text ->
-                                addConfigs(listOfNotNull(
-                                    ConfigParser.parseAny(text, "Manual")))
+                                addConfigs(ConfigParser.parseMany(
+                                    text, "Manual"))
                             }
                         )
                         Screen.MANUAL -> ManualScreen(
                             onBack = { screen = Screen.ADD },
                             onAdd = { cfg -> addConfigs(listOf(cfg)) })
                         Screen.PROVIDER -> ProviderScreen(
+                            statusMsg = statusMsg,
+                            prefs = prefs,
                             onBack = { screen = Screen.ADD },
                             onAdd = { list -> addConfigs(list) },
-                            onNote = { statusMsg = it })
+                            onNote = { statusMsg = it },
+                            onApplyAccount = { group, account ->
+                                val (next, changed) =
+                                    ProviderAccounts.applyToConfigs(
+                                        configs, group, account)
+                                if (changed > 0) save(next)
+                                changed
+                            })
                         Screen.VPNGATE -> VpnGateScreen(
+                            statusMsg = statusMsg,
                             onBack = { screen = Screen.ADD },
                             onAdd = { list -> addConfigs(list) },
                             onNote = { statusMsg = it })
@@ -437,17 +649,18 @@ fun KavehApp() {
                             history = history,
                             onBack = { screen = Screen.MAIN })
                         Screen.WARP -> WarpScreen(
+                            statusMsg = statusMsg,
                             onBack = { screen = Screen.ADD },
                             onAdd = { cfg -> addConfigs(listOf(cfg)) },
                             onNote = { statusMsg = it })
                         Screen.MAIN -> when (tab) {
                             Tab.HOME -> HomeScreen(
-                                connected = connected, selected = selected,
+                                connected = connected, selected = selected, connecting = connecting,
                                 mode = mode, leak = leak, subInfo = subInfo,
                                 statusMsg = statusMsg,
                                 livePing = livePing,
                                 onToggle = {
-                                    if (connected) disconnect()
+                                    if (connected || connecting) disconnect()
                                     else if (selected != null) connectTo(selected)
                                     else { screen = Screen.ADD }
                                 },
@@ -490,19 +703,35 @@ fun KavehApp() {
                                         "Amnezia اضافه شد؛ اتصالش باید تست زنده بشه"
                                 },
                                 onDelete = { cfg ->
+                                    // Deleting the live config must
+                                    // disconnect it, not leave a
+                                    // tunnel to a deleted profile.
+                                    if (cfg.id == VpnState.connectedConfigId ||
+                                        cfg.id == VpnState.connectingConfigId)
+                                        disconnect()
                                     save(configs.filter { it.id != cfg.id }) },
                                 onDeleteGroup = { group ->
+                                    if (configs.any { it.group == group &&
+                                            (it.id == VpnState.connectedConfigId ||
+                                                it.id == VpnState.connectingConfigId) })
+                                        disconnect()
                                     save(configs.filter { it.group != group })
                                     statusMsg = "همه کانفیگ‌های بخش $group پاک شد" },
                                 deadIds = deadIds,
                                 onDeleteDead = {
+                                    if (VpnState.connectedConfigId in deadIds ||
+                                        VpnState.connectingConfigId in deadIds)
+                                        disconnect()
                                     save(configs.filter { it.id !in deadIds })
                                     statusMsg = "${deadIds.size} کانفیگ مرده پاک شد"
                                     deadIds = emptySet() },
                                 statusMsg = statusMsg)
                             Tab.SETTINGS -> SettingsScreen(
+                                statusMsg = statusMsg,
                                 prefs = prefs, mode = mode,
                                 selectedConfig = selected,
+                                configs = configs,
+                                onImportConfigs = { addConfigs(it) },
                                 onStatus = { statusMsg = it },
                                 onModeChange = {
                                     mode = it
@@ -521,17 +750,20 @@ fun KavehApp() {
 private fun loadConfigs(context: Context,
                         prefs: android.content.SharedPreferences):
         List<ServerConfig> {
-    val file = File(context.filesDir, "configs.txt")
-    if (file.exists()) {
-        val list = ConfigStore.deserializeAll(file.readText())
+    // A corrupt/unreadable store must not crash startup.
+    try {
+        val list = SecureConfigStore.readConfigs(context)
         if (list.isNotEmpty()) return list
-    }
-    // Phase-1 migration: group + raw in SharedPreferences.
-    val raw = prefs.getStringSet("raw_configs", emptySet()) ?: emptySet()
-    return raw.mapNotNull { entry ->
-        val group = entry.substringBefore('\t', "Manual")
-        ConfigParser.parseAny(entry.substringAfter('\t'), group)
-    }
+    } catch (e: Exception) { /* fall through to migration */ }
+    return try {
+        // Phase-1 migration: group + raw in SharedPreferences.
+        val raw = prefs.getStringSet("raw_configs", emptySet())
+            ?: emptySet()
+        raw.mapNotNull { entry ->
+            val group = entry.substringBefore('\t', "Manual")
+            ConfigParser.parseAny(entry.substringAfter('\t'), group)
+        }.distinctBy { it.id }
+    } catch (e: Exception) { emptyList() }
 }
 
 private fun loadHistory(context: Context): List<HistoryPoint> = try {
@@ -547,14 +779,20 @@ private fun saveHistory(context: Context, points: List<HistoryPoint>) {
 }
 
 private fun fetchSubscription(url: String): Pair<String?, String?> {
-    return try {
+    try {
         val conn = URL(url).openConnection() as HttpURLConnection
         conn.connectTimeout = 10000; conn.readTimeout = 10000
-        conn.setRequestProperty("User-Agent", "Kaveh/0.1")
+        conn.setRequestProperty("User-Agent", "Kaveh/0.2")
         val header = conn.getHeaderField("subscription-userinfo")
-        val body = conn.inputStream.bufferedReader().readText()
-        body to header
-    } catch (e: Exception) { null to null }
+        if (conn.responseCode in 200..299) {
+            return ResilientFetch.readCapped(
+                conn.inputStream, ResilientFetch.MAX_BYTES)
+                .toString(Charsets.UTF_8) to header
+        }
+    } catch (e: Exception) { /* fall through to resilient */ }
+    // Filtered network: DoH resolution + direct-IP TLS.
+    val r = ResilientFetch.fetch(url, timeoutMs = 15000)
+    return (if (r.ok) r.text() else null) to null
 }
 
 /**
@@ -615,9 +853,7 @@ private fun runAntiFilterAutoTest(
     val operator = OperatorProfiles.detect(tm.networkOperatorName, isWifi)
     val preset = OperatorProfiles.forOperator(operator)
     return try {
-        val geoDir = java.io.File(context.filesDir, "geo")
-        Libv2ray.initCoreEnv(geoDir.absolutePath,
-            context.filesDir.absolutePath)
+        XrayEnv.init(context)
         val url = "https://www.gstatic.com/generate_204"
         val plain = Libv2ray.measureOutboundDelay(
             XrayConfigBuilder.build(cfg, fragment = false), url)
@@ -658,6 +894,7 @@ private fun BottomBar(tab: Tab, onTab: (Tab) -> Unit) {
 
 @Composable
 private fun HomeScreen(connected: Boolean, selected: ServerConfig?,
+                       connecting: Boolean = false,
                        mode: UiMode, leak: LeakCheckResult,
                        subInfo: SubscriptionInfo?, statusMsg: String,
                        livePing: Long? = null,
@@ -684,12 +921,17 @@ private fun HomeScreen(connected: Boolean, selected: ServerConfig?,
                     else listOf(NavyCard, Navy)))
                 .clickable { onToggle() }) {
             Image(painterResource(R.drawable.derafsh), contentDescription = "Connect",
-                modifier = Modifier.size(170.dp)
+                modifier = Modifier.size(170.dp).clip(CircleShape)
                     .alpha(if (connected) 1f else 0.45f))
         }
         Spacer(Modifier.height(16.dp))
-        Text(if (connected) "Connected" else "Disconnected",
-            color = if (connected) Green else Muted,
+        Text(when {
+                connected -> "Connected"
+                connecting -> "در حال اتصال… (برای لغو دوباره بزن)"
+                else -> "Disconnected"
+            },
+            color = if (connected) Green else if (connecting) Gold
+                else Muted,
             fontSize = 22.sp, fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(24.dp))
         InfoBox("Location") {
@@ -711,8 +953,10 @@ private fun HomeScreen(connected: Boolean, selected: ServerConfig?,
         InfoBox("Ping") {
             Text(selected?.pingMs?.let { "$it ms" } ?: "—",
                 color = Gold, fontSize = 24.sp, fontWeight = FontWeight.Bold)
-            if (selected?.testLevel == TestLevel.HANDSHAKE)
-                Text("هندشیک", color = Muted, fontSize = 12.sp)
+            if (selected?.testLevel == TestLevel.HANDSHAKE &&
+                selected != null)
+                Text(HandshakeTester.testLabelFa(selected.protocol),
+                    color = Muted, fontSize = 12.sp)
             if (selected?.testLevel == TestLevel.FULL_CONNECTION)
                 Text("اتصال کامل", color = Green, fontSize = 12.sp)
         }
@@ -780,9 +1024,10 @@ private fun ServersScreen(configs: List<ServerConfig>, selectedId: String?,
                           statusMsg: String) {
     var confirmDeleteGroup by remember { mutableStateOf<String?>(null) }
     var confirmDeleteDead by remember { mutableStateOf(false) }
-    var filter by remember { mutableStateOf<Protocol?>(null) }
-    val protocols = listOf(null) + Protocol.values()
-        .filter { p -> configs.any { it.protocol == p } }
+    var filter by remember {
+        mutableStateOf<ServerFilter>(ServerFilter.All) }
+    // OpenVPN UDP/TCP are separate chips: their ping tests differ.
+    val protocols = ServerFilters.options(configs)
     Column(Modifier.fillMaxSize().padding(20.dp)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween) {
@@ -795,7 +1040,7 @@ private fun ServersScreen(configs: List<ServerConfig>, selectedId: String?,
         Spacer(Modifier.height(12.dp))
         Row(Modifier.horizontalScroll(rememberScrollState())) {
             protocols.forEach { p ->
-                val label = p?.label ?: "All"
+                val label = "${p.label} (${ServerFilters.count(configs, p)})"
                 val active = filter == p
                 Text(label, color = if (active) Navy else Muted, fontSize = 14.sp,
                     modifier = Modifier.padding(end = 8.dp)
@@ -809,7 +1054,7 @@ private fun ServersScreen(configs: List<ServerConfig>, selectedId: String?,
         Button(onClick = onTestAll, modifier = Modifier.fillMaxWidth(),
             colors = ButtonDefaults.buttonColors(containerColor = NavyCard,
                 contentColor = Cream)) {
-            Text("Test all — تست هندشیک همه")
+            Text("Test all — تست همه (هر پروتکل تست خودش)")
         }
         if (deadIds.isNotEmpty()) {
             Spacer(Modifier.height(8.dp))
@@ -834,8 +1079,12 @@ private fun ServersScreen(configs: List<ServerConfig>, selectedId: String?,
         if (configs.isEmpty()) {
             Text("هنوز کانفیگی نیست. + Add رو بزن.", color = Muted)
         }
+        val shown = ServerFilters.apply(configs, filter)
+        if (configs.isNotEmpty() && shown.isEmpty()) {
+            Text("برای این فیلتر کانفیگی نیست؛ فیلتر دیگه‌ای رو بزن.",
+                color = Muted)
+        }
         LazyColumn {
-            val shown = configs.filter { filter == null || it.protocol == filter }
             shown.groupBy { it.group }.forEach { (group, list) ->
                 item {
                     Row(Modifier.fillMaxWidth().padding(vertical = 8.dp)
@@ -918,7 +1167,7 @@ private fun ConfigCard(cfg: ServerConfig, selected: Boolean,
             Column(Modifier.weight(1f)) {
                 Text(cfg.displayLocation, color = Cream, fontSize = 18.sp,
                     fontWeight = FontWeight.Bold)
-                Text(cfg.protocol.label +
+                Text(cfg.displayProtocolLabel +
                     if (cfg.isWarpGenerated) " — WARP" else "",
                     color = Muted, fontSize = 13.sp)
             }
@@ -974,7 +1223,8 @@ private fun MenuRow(text: String, onClick: () -> Unit) {
 }
 
 @Composable
-private fun AddScreen(onBack: () -> Unit, onPaste: (String) -> Unit,
+private fun AddScreen(statusMsg: String = "",
+                      onBack: () -> Unit, onPaste: (String) -> Unit,
                       onClipboard: () -> Unit,
                       onSubscription: (String) -> Unit,
                       onManual: () -> Unit, onProvider: () -> Unit,
@@ -998,6 +1248,7 @@ private fun AddScreen(onBack: () -> Unit, onPaste: (String) -> Unit,
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())
         .padding(20.dp)) {
         ScreenTitle("Add Config", onBack)
+        StatusLine(statusMsg)
         // ALL options stay; never drop one when adding another.
         AddRow("Paste link") { showPaste = !showPaste }
         if (showPaste) {
@@ -1043,6 +1294,19 @@ private fun ScreenTitle(title: String, onBack: () -> Unit) {
     Spacer(Modifier.height(16.dp))
 }
 
+/** Error/status line: every sub-screen renders it, otherwise
+ *  failures set into statusMsg were invisible there. */
+@Composable
+private fun StatusLine(statusMsg: String) {
+    if (statusMsg.isNotBlank()) {
+        Text(statusMsg, color = Gold, fontSize = 13.sp,
+            modifier = Modifier.fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(NavyCard).padding(12.dp))
+        Spacer(Modifier.height(12.dp))
+    }
+}
+
 @Composable
 private fun ManualScreen(onBack: () -> Unit, onAdd: (ServerConfig) -> Unit) {
     val protocols = listOf("SSTP", "L2TP", "OpenVPN", "OpenConnect",
@@ -1053,7 +1317,9 @@ private fun ManualScreen(onBack: () -> Unit, onAdd: (ServerConfig) -> Unit) {
     var username by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var code2fa by remember { mutableStateOf("") }
+    var psk by remember { mutableStateOf("") }
     var name by remember { mutableStateOf("") }
+    var manualError by remember { mutableStateOf("") }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())
         .padding(20.dp)) {
         ScreenTitle("Manual", onBack)
@@ -1088,9 +1354,13 @@ private fun ManualScreen(onBack: () -> Unit, onAdd: (ServerConfig) -> Unit) {
         Spacer(Modifier.height(16.dp))
         Field("Server", server) { server = it }
         Field("Username", username) { username = it }
-        Field("Password", password) { password = it }
+        Field("Password", password, isPassword = true) { password = it }
         Field("2FA code (if needed)", code2fa) { code2fa = it }
+        if (proto == "L2TP")
+            Field("IPsec pre-shared key (PSK)", psk, isPassword = true) { psk = it }
         Field("Name (optional)", name) { name = it }
+        if (manualError.isNotBlank())
+            Text(manualError, color = Color(0xFFF87171), fontSize = 13.sp)
         Spacer(Modifier.height(16.dp))
         Button(onClick = {
             val host = server.substringBefore(':').trim()
@@ -1110,12 +1380,28 @@ private fun ManualScreen(onBack: () -> Unit, onAdd: (ServerConfig) -> Unit) {
                 "SOCKS" -> Protocol.SOCKS; "HTTP" -> Protocol.HTTP
                 else -> Protocol.WIREGUARD
             }
-            if (host.isNotBlank()) onAdd(ServerConfig(
-                id = (proto + host + port).hashCode().toString(),
+            // Validate instead of silently saving a broken profile
+            // (audit: manual WireGuard had no keys, L2TP had no PSK
+            // field at all, 2FA code was collected and dropped).
+            manualError = when {
+                host.isBlank() || host.any { it.isWhitespace() } ->
+                    "آدرس سرور رو درست بزن"
+                port !in 1..65535 -> "پورت باید بین ۱ تا ۶۵۵۳۵ باشه"
+                proto == "WireGuard" ->
+                    "وایرگارد دستی کلید می‌خواد؛ کانفیگ .conf رو از " +
+                        "Import file بیار یا لینک wireguard:// پیست کن"
+                proto in listOf("SSTP", "L2TP", "OpenConnect") &&
+                    username.isBlank() -> "یوزرنیم رو بزن"
+                else -> ""
+            }
+            if (manualError.isBlank()) onAdd(ServerConfig(
+                id = (proto + host + port + username).hashCode()
+                    .toString(),
                 name = name.ifBlank { host }, protocol = protocol,
                 host = host, port = port, group = "Manual",
                 params = mapOf("username" to username,
                     "password" to password,
+                    "psk" to psk, "otp" to code2fa,
                     "transport" to transport)))
         }, modifier = Modifier.fillMaxWidth().height(52.dp),
             colors = ButtonDefaults.buttonColors(containerColor = Gold,
@@ -1126,26 +1412,140 @@ private fun ManualScreen(onBack: () -> Unit, onAdd: (ServerConfig) -> Unit) {
 }
 
 @Composable
-private fun Field(label: String, value: String, onChange: (String) -> Unit) {
+private fun Field(label: String, value: String,
+                  isPassword: Boolean = false,
+                  onChange: (String) -> Unit) {
+    var visible by remember { mutableStateOf(false) }
     OutlinedTextField(value, onChange, label = { Text(label) },
-        singleLine = true, modifier = Modifier.fillMaxWidth().padding(vertical = 5.dp))
+        singleLine = true,
+        // Passwords masked by default with show/hide toggle
+        // (Saeid screenshot: password was plain text).
+        visualTransformation = if (isPassword && !visible)
+            androidx.compose.ui.text.input.PasswordVisualTransformation()
+            else androidx.compose.ui.text.input.VisualTransformation.None,
+        keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
+            keyboardType = if (isPassword)
+                androidx.compose.ui.text.input.KeyboardType.Password
+                else androidx.compose.ui.text.input.KeyboardType.Text),
+        trailingIcon = if (isPassword) {
+            {
+                Text(if (visible) "🙈" else "👁", fontSize = 18.sp,
+                    modifier = Modifier.clickable { visible = !visible }
+                        .padding(8.dp))
+            }
+        } else null,
+        modifier = Modifier.fillMaxWidth().padding(vertical = 5.dp))
+}
+
+private fun expiryTextFa(acc: ProviderAccount): String {
+    if (acc.expiryMs <= 0) return "تاریخ انقضا: نامشخص"
+    val date = java.text.SimpleDateFormat("yyyy-MM-dd",
+        java.util.Locale.US).format(java.util.Date(acc.expiryMs))
+    val days = acc.remainingDays(System.currentTimeMillis()) ?: 0
+    val src = if (acc.expirySource == "manual") "دستی" else "از سرویس"
+    val plan = if (acc.plan.isNotBlank()) " — ${acc.plan}" else ""
+    return if (days < 0) "انقضا: $date (تموم شده، $src)$plan"
+        else "انقضا: $date — $days روز مونده ($src)$plan"
 }
 
 @Composable
-private fun ProviderScreen(onBack: () -> Unit,
+private fun ProviderScreen(statusMsg: String = "",
+                           prefs: android.content.SharedPreferences,
+                           onBack: () -> Unit,
                            onAdd: (List<ServerConfig>) -> Unit,
-                           onNote: (String) -> Unit) {
-    var selected by remember { mutableStateOf(Providers.enabled().first()) }
+                           onNote: (String) -> Unit,
+                           onApplyAccount: (String, ProviderAccount) -> Int) {
+    // Multi-account roster: several accounts per provider, one
+    // active; switching rewrites credentials on imported configs
+    // instead of re-importing the whole list.
+    var accounts by remember { mutableStateOf(
+        ProviderAccounts.deserializeAll(
+            SecureConfigStore.decryptText(
+                prefs.getString("provider_accounts", "") ?: "")
+                ?: "")) }
+    var activeAccounts by remember { mutableStateOf(
+        ProviderAccounts.decodeActive(
+            prefs.getString("provider_accounts_active", null))) }
+    fun persistAccounts() {
+        prefs.edit()
+            .putString("provider_accounts",
+                try {
+                    SecureConfigStore.encryptText(
+                        ProviderAccounts.serializeAll(accounts))
+                } catch (e: Exception) {
+                    ProviderAccounts.serializeAll(accounts)
+                })
+            .putString("provider_accounts_active",
+                ProviderAccounts.encodeActive(activeAccounts))
+            .apply()
+    }
+    fun saveAccount(providerId: String, user: String, pass: String,
+                    token: String = ""): ProviderAccount? {
+        val (next, nextActive) = ProviderAccounts.upsert(
+            accounts, activeAccounts, providerId, "", user, pass,
+            System.currentTimeMillis(), token)
+        accounts = next; activeAccounts = nextActive; persistAccounts()
+        return next.firstOrNull {
+            it.providerId == providerId && it.username == user.trim() }
+    }
+    var selected by remember { mutableStateOf(
+        Providers.enabled().firstOrNull() ?: Providers.all.first()) }
+    // Protocol selection per provider (Saeid: may want only one
+    // protocol imported, not all together). Default: all on.
+    // Persisted per provider in prefs.
+    var protoSel by remember(selected.id) {
+        mutableStateOf(ProviderProtocolSelection.decode(
+            prefs.getString("provider_protocols_${selected.id}", null),
+            selected.id))
+    }
+    fun toggleProto(choice: ProviderProtocolChoice) {
+        protoSel = if (choice in protoSel) protoSel - choice
+            else protoSel + choice
+        prefs.edit().putString(
+            "provider_protocols_${selected.id}",
+            ProviderProtocolSelection.encode(protoSel)).apply()
+    }
     var username by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var code2fa by remember { mutableStateOf("") }
     var surfHost by remember { mutableStateOf("") }
+    var nordToken by remember { mutableStateOf("") }
+    var manualExpiry by remember { mutableStateOf("") }
+    var expiryBusy by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
+    // Real expiry from the provider (Saeid: «تاریخ انقضا هم بگیر
+    // از سرویس»); where impossible, honest note + manual entry.
+    fun refreshExpiry(acc: ProviderAccount) {
+        if (!ProviderExpiry.canFetch(acc.providerId, acc)) {
+            onNote(ProviderExpiry.impossibleNoteFa(acc.providerId))
+            return
+        }
+        expiryBusy = true
+        scope.launch {
+            val info = withContext(Dispatchers.IO) {
+                ProviderExpiry.fetch(acc) }
+            expiryBusy = false
+            accounts = ProviderAccounts.applyExpiry(accounts, acc.id,
+                info.expiryMs, info.plan, "service",
+                System.currentTimeMillis(), info.refused,
+                authenticated = info.authenticated || info.found)
+            persistAccounts()
+            onNote(when {
+                info.found -> "تاریخ انقضا از سرویس گرفته شد: " +
+                    (accounts.firstOrNull { it.id == acc.id }
+                        ?.let { expiryTextFa(it) } ?: "")
+                info.noteFa.isNotBlank() -> info.noteFa
+                else -> "تاریخ انقضا گرفته نشد"
+            })
+        }
+    }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())
         .padding(20.dp)) {
         ScreenTitle("Username / Password VPN", onBack)
-        Text("سرویس رو انتخاب کن؛ همه سروراش با هم میان، دونه‌دونه نه.",
+        StatusLine(statusMsg)
+        Text("سرویس رو انتخاب کن و پروتکل‌هایی که می‌خوای رو تیک بزن؛ " +
+            "فقط همونا میان.",
             color = Muted, fontSize = 14.sp)
         Spacer(Modifier.height(12.dp))
         Providers.all.forEach { p ->
@@ -1160,87 +1560,328 @@ private fun ProviderScreen(onBack: () -> Unit,
                 Text(p.credentialKind.labelFa, color = Gold, fontSize = 13.sp)
             }
         }
+        val myAccounts = accounts.filter { it.providerId == selected.id }
+        if (myAccounts.isNotEmpty()) {
+            Spacer(Modifier.height(12.dp))
+            Text("اکانت‌های ${selected.displayName}",
+                color = Cream, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+            Text("چند اکانت می‌تونی نگه داری؛ هرکدوم تموم شد، " +
+                "با «سوییچ» برو رو بعدی، بدون آوردن دوباره‌ی سرورا.",
+                color = Muted, fontSize = 13.sp)
+            myAccounts.forEach { acc ->
+                val isActive = activeAccounts[selected.id] == acc.id
+                Row(Modifier.fillMaxWidth().padding(vertical = 4.dp)
+                    .clip(RoundedCornerShape(14.dp)).background(NavyCard)
+                    .border(1.dp, if (isActive) Gold else Color.Transparent,
+                        RoundedCornerShape(14.dp)).padding(12.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(acc.label, color = Cream, fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold)
+                        Text(when {
+                                acc.isExpired(System.currentTimeMillis()) ->
+                                    "تموم شده / رد شده"
+                                isActive -> "اکانت فعال"
+                                else -> "ذخیره، آماده‌ی سوییچ"
+                            }, color = if (acc.isExpired(
+                                    System.currentTimeMillis())) Gold
+                                else Muted, fontSize = 12.sp)
+                        Text(expiryTextFa(acc), color = Muted,
+                            fontSize = 12.sp)
+                    }
+                    TextButton(onClick = { refreshExpiry(acc) }) {
+                        Text(if (expiryBusy) "…" else "انقضا",
+                            color = Gold) }
+                    if (!isActive) TextButton(onClick = {
+                        activeAccounts = activeAccounts +
+                            (selected.id to acc.id)
+                        accounts = ProviderAccounts.markHealth(
+                            accounts, acc.id, "")
+                        persistAccounts()
+                        val changed = onApplyAccount(
+                            selected.displayName, acc)
+                        onNote(if (changed > 0)
+                            "سوییچ شد رو ${acc.label}؛ " +
+                                "$changed کانفیگ به‌روز شد"
+                            else "سوییچ شد رو ${acc.label}؛ " +
+                                "کانفیگی از این سرویس هنوز نیست")
+                        refreshExpiry(acc)
+                    }) { Text("سوییچ", color = Gold) }
+                    if (acc.health != "refused") TextButton(onClick = {
+                        accounts = ProviderAccounts.markHealth(
+                            accounts, acc.id, "refused")
+                        persistAccounts()
+                        val spare = ProviderAccounts.spares(
+                            accounts, activeAccounts, selected.id)
+                            .firstOrNull()
+                        onNote(if (spare != null)
+                            "علامت خورد تموم شده؛ اکانت بعدی " +
+                                "${spare.label} آماده‌ی سوییچه"
+                            else "علامت خورد تموم شده")
+                    }) { Text("تموم شد", color = Muted) }
+                    TextButton(onClick = {
+                        val wasActive =
+                            activeAccounts[selected.id] == acc.id
+                        val (next, nextActive) =
+                            ProviderAccounts.remove(
+                                accounts, activeAccounts, acc.id)
+                        accounts = next; activeAccounts = nextActive
+                        persistAccounts()
+                        // Deleting the active account must switch
+                        // imported configs to the spare that took
+                        // over, not leave deleted credentials in.
+                        if (wasActive) {
+                            val spare = next.firstOrNull {
+                                it.id == nextActive[selected.id] }
+                            if (spare != null) {
+                                val changed = onApplyAccount(
+                                    selected.displayName, spare)
+                                onNote("اکانت فعال حذف شد؛ سوییچ شد " +
+                                    "رو ${spare.label} و $changed " +
+                                    "کانفیگ به‌روز شد")
+                            } else {
+                                onNote("اکانت فعال حذف شد؛ اکانت " +
+                                    "دیگه‌ای نیست و کانفیگا هنوز " +
+                                    "یوزر/پسورد قبلی رو دارن")
+                            }
+                        }
+                    }) { Text("حذف", color = Muted) }
+                }
+            }
+        }
+        if (myAccounts.isNotEmpty()) {
+            if (myAccounts.firstOrNull()?.let {
+                    !ProviderExpiry.canFetch(selected.id, it)
+                } == true) {
+                Text(ProviderExpiry.impossibleNoteFa(selected.id),
+                    color = Muted, fontSize = 12.sp)
+            }
+            Field("تاریخ انقضای دستی اکانت فعال (2027-01-31)",
+                manualExpiry) { manualExpiry = it }
+            OutlinedButton(onClick = {
+                val ms = ProviderExpiry.parseDateMs(manualExpiry)
+                val target = myAccounts.firstOrNull {
+                    it.id == activeAccounts[selected.id] }
+                    ?: myAccounts.firstOrNull()
+                if (ms <= 0 || target == null)
+                    onNote("تاریخ رو مثل 2027-01-31 بزن")
+                else {
+                    accounts = ProviderAccounts.applyExpiry(
+                        accounts, target.id, ms, "", "manual",
+                        System.currentTimeMillis())
+                    persistAccounts()
+                    onNote("تاریخ انقضای دستی ذخیره شد: " +
+                        (accounts.firstOrNull { it.id == target.id }
+                            ?.let { expiryTextFa(it) } ?: ""))
+                }
+            }, modifier = Modifier.fillMaxWidth().height(44.dp)) {
+                Text("ذخیره‌ی تاریخ انقضای دستی", color = Cream)
+            }
+        }
+        Spacer(Modifier.height(12.dp))
+        Text("پروتکل‌ها — ${selected.displayName}",
+            color = Cream, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+        ProviderProtocolSelection.choicesFor(selected.id)
+            .forEach { choice ->
+                Row(Modifier.fillMaxWidth()
+                    .clickable { toggleProto(choice) }
+                    .padding(vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(checked = choice in protoSel,
+                        onCheckedChange = { toggleProto(choice) },
+                        colors = CheckboxDefaults.colors(
+                            checkedColor = Gold,
+                            uncheckedColor = Muted,
+                            checkmarkColor = Navy))
+                    Text(choice.label, color = Cream, fontSize = 15.sp)
+                }
+            }
+        Text(if (protoSel.isEmpty())
+                "هیچ پروتکلی انتخاب نشده؛ حداقل یکی رو تیک بزن."
+            else "${protoSel.size} پروتکل انتخاب شده: " +
+                protoSel.joinToString("، ") { it.label },
+            color = if (protoSel.isEmpty()) Gold else Muted,
+            fontSize = 13.sp)
         Spacer(Modifier.height(12.dp))
         Field(selected.credentialKind.labelEn + " — username", username) {
             username = it }
-        Field("Password", password) { password = it }
+        Field("Password", password, isPassword = true) { password = it }
         Field("2FA code (if needed)", code2fa) { code2fa = it }
-        if (selected.id == "surfshark") {
-            Text("لیست سرورای Surfshark پشت لاگین حسابه و عمومی نیست؛ " +
-                "هاست رو دستی بزن، مثل at-vie.prod.surfshark.com",
+        if (selected.id == "surfshark" ||
+            selected.id == "windscribe") {
+            Text(if (selected.id == "surfshark")
+                    "لیست سرورای Surfshark پشت لاگین حسابه و عمومی " +
+                        "نیست؛ هاست رو دستی بزن، مثل " +
+                        "at-vie.prod.surfshark.com"
+                else "لیست سرورای Windscribe پشت لاگین حسابه؛ هاست " +
+                    "رو از صفحه‌ی ساخت کانفیگ OpenVPN بردار، مثل " +
+                    "fra-123.windscribe.com و یوزر/پسورد همون صفحه " +
+                    "رو بزن (نه پسورد حساب)",
                 color = Muted, fontSize = 13.sp)
             Field("Server host", surfHost) { surfHost = it }
         }
+        if (selected.id == "pia") {
+            Text("SOCKS5 پیا یوزر/پسورد جدا و ساخته‌شده از پنل " +
+                "حساب می‌خواد، نه یوزر/پسورد حساب؛ برای همین " +
+                "خودکار ساخته نمی‌شه تا کانفیگ خراب تحویل نگیری.",
+                color = Muted, fontSize = 13.sp)
+        }
+        if (selected.id == "nordvpn") {
+            Text("برای گرفتن تاریخ انقضا از Nord، توکن دسترسی " +
+                "Nord Account لازمه (با یوزر/پسورد سرویس نمی‌شه).",
+                color = Muted, fontSize = 13.sp)
+            Field("Nord access token (اختیاری)", nordToken,
+                isPassword = true) { nordToken = it }
+        }
         Spacer(Modifier.height(12.dp))
         Button(onClick = {
+            if (protoSel.isEmpty()) {
+                onNote("حداقل یه پروتکل رو تیک بزن"); return@Button
+            }
             if (username.isBlank() || password.isBlank()) {
                 onNote("یوزر و پسورد رو بزن"); return@Button
             }
             busy = true
+            val wanted = protoSel
             scope.launch {
-                val result = withContext(Dispatchers.IO) {
+                val (fetched, errorFa) = withContext(Dispatchers.IO) {
                     fetchProviderConfigs(selected.id, username, password,
                         surfHost)
                 }
+                val result = ProviderProtocolSelection
+                    .filter(fetched, wanted)
                 busy = false
                 if (result.isEmpty())
-                    onNote("لیست سرور ${selected.displayName} نیومد؛ " +
-                        "اینترنت یا هاست رو چک کن")
-                else onAdd(result)
+                    onNote(errorFa.ifBlank {
+                        if (fetched.isEmpty())
+                            "لیست سرور ${selected.displayName} نیومد؛ " +
+                                "اینترنت یا هاست رو چک کن"
+                        else "برای پروتکل‌های انتخاب‌شده سروری " +
+                            "پیدا نشد" })
+                else {
+                    // Remember this account for later switching,
+                    // then fetch its real expiry from the service.
+                    val acc = saveAccount(selected.id, username,
+                        password, nordToken)
+                    if (acc != null) refreshExpiry(acc)
+                    onAdd(result)
+                }
             }
         }, modifier = Modifier.fillMaxWidth().height(52.dp),
             colors = ButtonDefaults.buttonColors(containerColor = Gold,
                 contentColor = Navy)) {
-            Text(if (busy) "در حال آوردن سرورا…" else "همه سرورا رو بیار",
+            Text(if (busy) "در حال آوردن سرورا…"
+                else "سرورای انتخاب‌شده رو بیار",
                 fontWeight = FontWeight.Bold)
+        }
+        Spacer(Modifier.height(8.dp))
+        OutlinedButton(onClick = {
+            if (username.isBlank() || password.isBlank())
+                onNote("یوزر و پسورد رو بزن")
+            else {
+                val acc = saveAccount(selected.id, username,
+                    password, nordToken)
+                onNote("اکانت ذخیره شد؛ بعداً می‌تونی روش سوییچ کنی")
+                if (acc != null) refreshExpiry(acc)
+            }
+        }, modifier = Modifier.fillMaxWidth().height(48.dp)) {
+            Text("فقط ذخیره‌ی اکانت (بدون آوردن سرور)", color = Cream)
         }
     }
 }
 
-/** Real bulk fetch: public lists/zips only, credentials applied. */
+/**
+ * Real bulk fetch: public lists/zips only, credentials applied.
+ * Returns configs + a precise Persian error (blocked vs HTTP vs
+ * empty list) so a filtered direct connection is diagnosable.
+ */
 private fun fetchProviderConfigs(providerId: String, username: String,
                                  password: String,
-                                 surfHost: String): List<ServerConfig> {
+                                 surfHost: String):
+        Pair<List<ServerConfig>, String> {
     return try {
         when (providerId) {
             "privatevpn" -> {
-                val html = httpGetText("https://privatevpn.com/serverlist/")
-                    ?: return emptyList()
-                ProviderImport.privateVpnFromHtml(html, username, password)
+                val r = ResilientFetch.fetch(
+                    "https://privatevpn.com/serverlist/")
+                val html = (if (r.ok) r.text() else null)
+                    ?: return emptyList<ServerConfig>() to
+                        r.messageFa().ifBlank {
+                            "لیست PrivateVPN نیومد (جواب ${r.httpCode})" }
+                val base = ProviderImport.privateVpnFromHtml(
+                    html, username, password)
+                ProviderImport.withExtras(base,
+                    ProviderImport.extraProtocolConfigs(
+                        "privatevpn", base, username, password),
+                    "لیست سرور PrivateVPN خونده نشد")            }
+            "surfshark" -> {
+                val cfg = ProviderImport.surfsharkManual(
+                    surfHost, username, password)
+                if (cfg == null) emptyList<ServerConfig>() to
+                    "هاست Surfshark درست نیست؛ مثل " +
+                        "at-vie.prod.surfshark.com بزن"
+                else listOf(cfg) to ""
             }
-            "surfshark" -> listOfNotNull(
-                ProviderImport.surfsharkManual(surfHost, username, password))
+            "windscribe" -> {
+                val cfgs = ProviderImport.windscribeManual(
+                    surfHost, username, password)
+                if (cfgs.isEmpty()) emptyList<ServerConfig>() to
+                    "هاست Windscribe درست نیست؛ مثل " +
+                        "fra-123.windscribe.com بزن"
+                else cfgs to ""
+            }
             else -> {
                 val urls = ProviderImport.zipUrls[providerId]
-                    ?: return emptyList()
-                val group = Providers.all.first { it.id == providerId }
-                    .displayName
-                urls.flatMap { url ->
-                    val entries = downloadZipOvpnEntries(url)
+                    ?: return emptyList<ServerConfig>() to
+                        "برای این سرویس لیست عمومی نداریم"
+                val group = Providers.all
+                    .firstOrNull { it.id == providerId }?.displayName
+                    ?: return emptyList<ServerConfig>() to
+                        "سرویس شناخته نشد"
+
+                var lastError = ""
+                val configs = urls.flatMap { url ->
+                    val (entries, err) = downloadZipOvpnEntries(url)
+                    if (err.isNotBlank()) lastError = err
                     ProviderImport.fromOvpnEntries(providerId, group,
                         entries, username, password)
                 }
-            }
+                // Extra protocols beyond OpenVPN zip (L2TP/SSTP/
+                // SOCKS/etc.) from the provider catalog. If the
+                // zip failed, extras (Nord's fixed SOCKS list)
+                // must not fake a successful import.
+                val extra = ProviderImport.extraProtocolConfigs(
+                    providerId, configs, username, password)
+                ProviderImport.withExtras(configs, extra,
+                    lastError.ifBlank {
+                        "لیست سرور نیومد؛ اینترنت رو چک کن" })            }
         }
-    } catch (e: Exception) { emptyList() }
+    } catch (e: Exception) {
+        emptyList<ServerConfig>() to
+            "آوردن سرورا نشد: ${e.message ?: e.javaClass.simpleName}"
+    }
 }
 
-private fun httpGetText(url: String): String? = try {
-    val conn = URL(url).openConnection() as HttpURLConnection
-    conn.connectTimeout = 15000; conn.readTimeout = 30000
-    conn.setRequestProperty("User-Agent", "Kaveh/0.2")
-    conn.inputStream.bufferedReader().readText()
-} catch (e: Exception) { null }
+private fun httpGetText(url: String): String? {
+    val r = ResilientFetch.fetch(url, timeoutMs = 30000)
+    return if (r.ok) r.text() else null
+}
 
 private fun downloadZipOvpnEntries(url: String):
-        List<Pair<String, String>> {
+        Pair<List<Pair<String, String>>, String> {
     val out = mutableListOf<Pair<String, String>>()
-    val conn = URL(url).openConnection() as HttpURLConnection
-    conn.connectTimeout = 15000; conn.readTimeout = 120000
-    conn.setRequestProperty("User-Agent", "Kaveh/0.2")
-    ZipInputStream(conn.inputStream).use { zip ->
+    val r = ResilientFetch.fetch(url, timeoutMs = 60000)
+    // Non-2xx bodies are returned too; parsing an error page as a
+    // zip silently produced zero configs with no error.
+    if (!r.ok) return out to r.messageFa().ifBlank {
+        "دانلود لیست نشد (جواب ${r.httpCode})" }
+    val bytes = r.bytes ?: return out to r.messageFa()
+    ZipInputStream(bytes.inputStream()).use { zip ->
         var entry = zip.nextEntry
         while (entry != null) {
+            // Nord's archive has ~30k files; cap before reading all
+            // into memory (audit bug: OOM / minutes-long import).
+            if (out.size >= 20000) break
             if (entry.name.endsWith(".ovpn", true) &&
                 !entry.name.contains("_2.6.")) {
                 out += entry.name to zip.readBytes()
@@ -1249,12 +1890,13 @@ private fun downloadZipOvpnEntries(url: String):
             entry = zip.nextEntry
         }
     }
-    return out
+    return out to ""
 }
 
 
 @Composable
-private fun VpnGateScreen(onBack: () -> Unit,
+private fun VpnGateScreen(statusMsg: String = "",
+                          onBack: () -> Unit,
                           onAdd: (List<ServerConfig>) -> Unit,
                           onNote: (String) -> Unit) {
     // Order is Saeid's: SSTP, L2TP, OpenVPN UDP, OpenVPN TCP.
@@ -1264,6 +1906,7 @@ private fun VpnGateScreen(onBack: () -> Unit,
     val scope = rememberCoroutineScope()
     Column(Modifier.fillMaxSize().padding(20.dp)) {
         ScreenTitle("Free VPN Gate servers", onBack)
+        StatusLine(statusMsg)
         Row(Modifier.horizontalScroll(rememberScrollState())) {
             order.forEach { p ->
                 val active = selected == p
@@ -1308,70 +1951,132 @@ private fun VpnGateScreen(onBack: () -> Unit,
 
 
 @Composable
-private fun WarpScreen(onBack: () -> Unit, onAdd: (ServerConfig) -> Unit,
+private fun WarpScreen(statusMsg: String = "",
+                       onBack: () -> Unit, onAdd: (ServerConfig) -> Unit,
                        onNote: (String) -> Unit) {
     var busy by remember { mutableStateOf(false) }
+    var progress by remember { mutableStateOf("") }
     val scope = rememberCoroutineScope()
     Column(Modifier.fillMaxSize().padding(20.dp)) {
         ScreenTitle("WARP", onBack)
+        StatusLine(statusMsg)
         Text("Free Cloudflare WARP", color = Cream, fontSize = 18.sp,
             fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(8.dp))
-        Text("اول آی‌پی تمیز با هندشیک واقعی وایرگارد اسکن می‌شه، " +
+        Text("اول آی‌پی‌های تمیز با هندشیک واقعی وایرگارد اسکن می‌شن، " +
             "بعد حساب WARP ساخته و کانفیگ آماده می‌شه؛ رندوم وصل " +
-            "نمی‌شیم. روی کانفیگ ساخته‌شده Add Amnezia هم هست.",
+            "نمی‌شیم. روی کانفیگ ساخته‌شده، گزینه‌ی Add Amnezia " +
+            "هم هست.",
             color = Muted, fontSize = 14.sp)
         Spacer(Modifier.height(20.dp))
         Button(onClick = {
+            if (busy) return@Button
             busy = true
+            progress = "در حال اسکن آی‌پی‌های تمیز…"
             scope.launch {
                 val result = withContext(Dispatchers.IO) {
-                    registerWarpWithCleanIp()
+                    registerWarpWithCleanIp { progress = it }
                 }
                 busy = false
-                if (result != null) onAdd(result)
-                else onNote("WARP ساخته نشد؛ آی‌پی تمیز پیدا نشد یا " +
-                    "ثبت کلودفلر جواب نداد. دوباره تلاش کن")
+                progress = ""
+                if (result.config != null) onAdd(result.config)
+                else onNote(result.errorFa)
             }
-        }, modifier = Modifier.fillMaxWidth().height(52.dp),
+        }, enabled = !busy,
+            modifier = Modifier.fillMaxWidth().height(52.dp),
             colors = ButtonDefaults.buttonColors(containerColor = Gold,
                 contentColor = Navy)) {
             Text(if (busy) "در حال اسکن و ساخت…" else
                 "اسکن آی‌پی تمیز و ساخت کانفیگ",
                 fontWeight = FontWeight.Bold)
         }
+        if (progress.isNotBlank()) {
+            Spacer(Modifier.height(12.dp))
+            Text(progress, color = Muted, fontSize = 13.sp)
+        }
     }
 }
 
-/** Clean-IP scan (real WG handshake) + real Cloudflare registration. */
-private fun registerWarpWithCleanIp(): ServerConfig? {
+private data class WarpResult(val config: ServerConfig?,
+                              val errorFa: String = "")
+
+/**
+ * Clean-IP scan (real WG handshake, parallel) + Cloudflare
+ * registration. BUG FIXED 2026-12-20 (Saeid: «اسکنت کار نمیکنه
+ * کانفیگ نمیسازه»): scan was sequential (12 x 2.5s), and if no
+ * handshake answered the whole thing silently gave up without even
+ * registering. Now: parallel probes with progress, alternate ports,
+ * and if UDP handshakes are all filtered we still register and use
+ * the default Cloudflare endpoint, clearly labelled untested.
+ * Registration errors surface with the real HTTP code.
+ */
+private fun registerWarpWithCleanIp(
+        onProgress: (String) -> Unit = {}): WarpResult {
     val (priv, pub) = X25519.generateKeyPair()
     val privB64 = Base64.getEncoder().encodeToString(priv)
     val pubB64 = Base64.getEncoder().encodeToString(pub)
     val peerPub = Base64.getDecoder().decode(Warp.PEER_PUBLIC_KEY)
-    // Scan candidates in parallel with real handshake initiations.
-    val best = Warp.candidateIps.map { ip ->
-        ip to warpHandshakeProbe(ip, 2408, priv, pub, peerPub)
-    }.filter { it.second != null }
-        .minByOrNull { it.second!! }
-    val endpointIp = best?.first ?: return null
-    val tos = java.time.Instant.now().toString()
-    val conn = URL(Warp.REG_URL).openConnection() as HttpURLConnection
-    conn.requestMethod = "POST"
-    conn.connectTimeout = 15000; conn.readTimeout = 15000
-    conn.doOutput = true
-    conn.setRequestProperty("Content-Type", "application/json")
-    conn.setRequestProperty("User-Agent", "okhttp/3.12.1")
-    conn.outputStream.use {
-        it.write(Warp.registrationBody(pubB64, tos)
-            .toByteArray(Charsets.UTF_8))
+    // Parallel scan: all candidates x main ports at once.
+    val probes = Warp.candidateIps.flatMap { ip ->
+        Warp.ENDPOINT_PORTS.map { port -> ip to port }
     }
-    if (conn.responseCode !in 200..299) return null
-    val json = conn.inputStream.bufferedReader().readText()
-    val reg = Warp.parseRegistration(json) ?: return null
-    val cfg = Warp.buildConfig(reg, privB64, endpointIp, 2408)
-    return cfg.copy(pingMs = best.second,
-        testLevel = TestLevel.HANDSHAKE)
+    val results = java.util.Collections.synchronizedList(
+        mutableListOf<Triple<String, Int, Long>>())
+    val threads = probes.map { (ip, port) ->
+        Thread {
+            warpHandshakeProbe(ip, port, priv, pub, peerPub)?.let { ms ->
+                results += Triple(ip, port, ms)
+            }
+        }.apply { isDaemon = true; start() }
+    }
+    val deadline = System.currentTimeMillis() + 6_000
+    for (t in threads) {
+        val wait = deadline - System.currentTimeMillis()
+        if (wait <= 0) break
+        t.join(wait)
+    }
+    val best = results.minByOrNull { it.third }
+    val endpointIp = best?.first ?: Warp.ENDPOINT_HOST
+    val endpointPort = best?.second ?: 2408
+    onProgress(if (best != null)
+        "آی‌پی تمیز پیدا شد: $endpointIp:$endpointPort " +
+            "(${best.third} ms) — در حال ساخت حساب…"
+        else "هندشیک UDP جواب نداد (احتمالاً فیلتره)؛ با اندپوینت " +
+            "پیش‌فرض کلودفلر کانفیگ ساخته می‌شه…")
+    return try {
+        val tos = java.time.Instant.now().toString()
+        val conn = URL(Warp.REG_URL).openConnection() as HttpURLConnection
+        conn.requestMethod = "POST"
+        conn.connectTimeout = 15000; conn.readTimeout = 15000
+        conn.doOutput = true
+        conn.setRequestProperty("Content-Type", "application/json")
+        conn.setRequestProperty("User-Agent", "okhttp/3.12.1")
+        conn.outputStream.use {
+            it.write(Warp.registrationBody(pubB64, tos)
+                .toByteArray(Charsets.UTF_8))
+        }
+        val code = conn.responseCode
+        if (code !in 200..299) {
+            val err = try {
+                conn.errorStream?.bufferedReader()?.readText()
+                    ?.take(200) ?: ""
+            } catch (e: Exception) { "" }
+            return WarpResult(null,
+                "ثبت WARP نشد؛ کلودفلر جواب $code داد. $err")
+        }
+        val json = conn.inputStream.bufferedReader().readText()
+        val reg = Warp.parseRegistration(json)
+            ?: return WarpResult(null,
+                "جواب کلودفلر خونده نشد؛ دوباره تلاش کن")
+        val cfg = Warp.buildConfig(reg, privB64, endpointIp, endpointPort)
+        WarpResult(cfg.copy(
+            pingMs = best?.third,
+            testLevel = if (best != null) TestLevel.HANDSHAKE
+                else TestLevel.NONE))
+    } catch (e: Exception) {
+        WarpResult(null, "ساخت WARP نشد: " +
+            (e.message ?: e.javaClass.simpleName))
+    }
 }
 
 private fun warpHandshakeProbe(ip: String, port: Int, priv: ByteArray,
@@ -1393,11 +2098,61 @@ private fun warpHandshakeProbe(ip: String, port: Int, priv: ByteArray,
 }
 
 
+/** Remove mock GPS providers (disconnect / toggle off / drop). */
+private fun clearLocationSpoof(context: Context) {
+    try {
+        val lm = context.getSystemService(
+            android.location.LocationManager::class.java) ?: return
+        for (provider in listOf(
+            android.location.LocationManager.GPS_PROVIDER,
+            android.location.LocationManager.NETWORK_PROVIDER)) {
+            try { lm.setTestProviderEnabled(provider, false) }
+            catch (e: Exception) { }
+            try { lm.removeTestProvider(provider) }
+            catch (e: Exception) { }
+        }
+    } catch (e: Exception) { }
+}
+
+private fun applyLocationSpoof(context: Context, cfg: ServerConfig) {
+    // Mock-location spoof to the server country capital. Needs
+    // Kaveh selected as mock-location app in Developer options;
+    // fails silently (honest: setting row explains this).
+    val (lat, lon) = LocationSpoof.forConfig(cfg) ?: return
+    try {
+        val lm = context.getSystemService(
+            android.location.LocationManager::class.java) ?: return
+        for (provider in listOf(
+            android.location.LocationManager.GPS_PROVIDER,
+            android.location.LocationManager.NETWORK_PROVIDER)) {
+            try {
+                lm.addTestProvider(provider, false, false, false,
+                    false, true, true, true, 0, 5)
+            } catch (e: Exception) { }
+            try { lm.setTestProviderEnabled(provider, true) }
+            catch (e: Exception) { }
+            val loc = android.location.Location(provider).apply {
+                latitude = lat; longitude = lon; altitude = 10.0
+                accuracy = 10f
+                time = System.currentTimeMillis()
+                elapsedRealtimeNanos =
+                    android.os.SystemClock.elapsedRealtimeNanos()
+            }
+            try { lm.setTestProviderLocation(provider, loc) }
+            catch (e: Exception) { }
+        }
+    } catch (e: Exception) { }
+}
+
 @Composable
-private fun SettingsScreen(prefs: android.content.SharedPreferences,
+private fun SettingsScreen(statusMsg: String = "",
+                           prefs: android.content.SharedPreferences,
                            mode: UiMode, onModeChange: (UiMode) -> Unit,
                            selectedConfig: ServerConfig? = null,
-                           onStatus: (String) -> Unit = {}) {
+                           onStatus: (String) -> Unit = {},
+                           configs: List<ServerConfig> = emptyList(),
+                           onImportConfigs: (List<ServerConfig>) -> Unit =
+                               {}) {
     val settingsContext = LocalContext.current
     val settingsScope = rememberCoroutineScope()
     var geoStatus by remember { mutableStateOf("") }
@@ -1419,12 +2174,16 @@ private fun SettingsScreen(prefs: android.content.SharedPreferences,
         "connection_sharing" to "Connection sharing (پروکسی SOCKS5)",
         "auto_ranking" to "Background auto-ranking (تست دوره‌ای)",
         "shake_switch" to "Shake to switch (دو تکون قوی، پیش‌فرض خاموش)",
+        "doh_pin" to "پین کردن آدرس سرور با DoH (ضد DNS مسموم)",
+        "location_spoof" to "جعل لوکیشن GPS روی کشور سرور " +
+            "(نیاز به انتخاب Kaveh به‌عنوان اپ لوکیشن ساختگی)",
     )
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())
         .padding(20.dp)) {
         Text("Settings", color = Cream, fontSize = 28.sp,
             fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(16.dp))
+        StatusLine(statusMsg)
         Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))
             .background(NavyCard).padding(16.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -1491,6 +2250,8 @@ private fun SettingsScreen(prefs: android.content.SharedPreferences,
                     prefs.edit().putBoolean(key, it).apply()
                     if (key == "auto_ranking")
                         RankingWorker.schedule(settingsContext, it)
+                    if (key == "location_spoof" && !it)
+                        clearLocationSpoof(settingsContext)
                     if (key == "auto_geo" && it) {
                         settingsScope.launch {
                             geoStatus = withContext(Dispatchers.IO) {
@@ -1540,18 +2301,205 @@ private fun SettingsScreen(prefs: android.content.SharedPreferences,
                     fontWeight = FontWeight.Bold, fontSize = 14.sp)
             }
         }
-        listOf("DNS", "Test URL", "Language", "About").forEach { label ->
-            Text(label, color = Cream, fontSize = 16.sp,
-                modifier = Modifier.fillMaxWidth().padding(vertical = 5.dp)
-                    .clip(RoundedCornerShape(16.dp)).background(NavyCard)
-                    .padding(16.dp))
+
+        // Size-neutral extras: ping timeout, proxy chain, backup,
+        // update check (pure code, no native libs).
+        var pingTimeout by remember { mutableStateOf(
+            prefs.getInt("ping_timeout_ms", 4000)) }
+        var chainId by remember { mutableStateOf(
+            prefs.getString("chain_config_id", "") ?: "") }
+        var backupText by remember { mutableStateOf("") }
+        var updateStatus by remember { mutableStateOf("") }
+        Column(Modifier.fillMaxWidth().padding(vertical = 5.dp)
+            .clip(RoundedCornerShape(16.dp)).background(NavyCard)
+            .padding(16.dp)) {
+            Text("تایم‌اوت تست پینگ", color = Cream, fontSize = 16.sp,
+                fontWeight = FontWeight.Bold)
+            Row(Modifier.padding(top = 8.dp)) {
+                listOf(2000, 4000, 8000, 15000).forEach { ms ->
+                    val active = pingTimeout == ms
+                    Text("${ms / 1000} ثانیه",
+                        color = if (active) Navy else Muted,
+                        fontWeight = FontWeight.Bold, fontSize = 13.sp,
+                        modifier = Modifier.padding(end = 8.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(if (active) Gold else Navy)
+                            .clickable {
+                                pingTimeout = ms
+                                prefs.edit().putInt(
+                                    "ping_timeout_ms", ms).apply()
+                            }.padding(horizontal = 12.dp,
+                                vertical = 8.dp))
+                }
+            }
+            Spacer(Modifier.height(14.dp))
+            Text("زنجیره‌ی پروکسی (Proxy chain)", color = Cream,
+                fontSize = 16.sp, fontWeight = FontWeight.Bold)
+            Text("کانفیگ اصلی از داخل این کانفیگ وصل می‌شه " +
+                "(فقط Xray). هیچ‌کدوم = خاموش.",
+                color = Muted, fontSize = 13.sp)
+            val chainCandidates = configs.filter {
+                EngineRouter.engineFor(it.protocol) ==
+                    EngineKind.XRAY }.take(30)
+            Text(if (chainId.isBlank()) "زنجیره: خاموش"
+                else "زنجیره: " + (configs.firstOrNull {
+                    it.id == chainId }?.displayLocation ?: chainId),
+                color = Gold, fontSize = 13.sp)
+            Row(Modifier.horizontalScroll(rememberScrollState())
+                .padding(top = 6.dp)) {
+                Text("خاموش", color = if (chainId.isBlank()) Navy
+                    else Muted, fontWeight = FontWeight.Bold,
+                    fontSize = 13.sp,
+                    modifier = Modifier.padding(end = 8.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(if (chainId.isBlank()) Gold
+                            else Navy)
+                        .clickable {
+                            chainId = ""
+                            prefs.edit().remove("chain_config_id")
+                                .apply()
+                        }.padding(horizontal = 12.dp,
+                            vertical = 8.dp))
+                chainCandidates.forEach { c ->
+                    val active = chainId == c.id
+                    Text(c.displayLocation + " " +
+                        c.displayProtocolLabel,
+                        color = if (active) Navy else Muted,
+                        fontSize = 13.sp,
+                        modifier = Modifier.padding(end = 8.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(if (active) Gold else Navy)
+                            .clickable {
+                                chainId = c.id
+                                prefs.edit().putString(
+                                    "chain_config_id", c.id).apply()
+                            }.padding(horizontal = 12.dp,
+                                vertical = 8.dp))
+                }
+            }
+            Spacer(Modifier.height(14.dp))
+            Text("بکاپ کانفیگ‌ها", color = Cream, fontSize = 16.sp,
+                fontWeight = FontWeight.Bold)
+            Text("بکاپ شامل یوزر/پسورد کانفیگ‌هاست؛ جایی نفرستش " +
+                "که امن نیست.",
+                color = Muted, fontSize = 13.sp)
+            Row(Modifier.padding(top = 8.dp)) {
+                Box(Modifier.clip(RoundedCornerShape(12.dp))
+                    .background(Gold).clickable {
+                        val cm = settingsContext.getSystemService(
+                            ClipboardManager::class.java)
+                        cm.setPrimaryClip(android.content.ClipData
+                            .newPlainText("kaveh-backup",
+                                ConfigStore.serializeAll(configs)))
+                        onStatus("بکاپ ${configs.size} کانفیگ " +
+                            "کپی شد")
+                    }.padding(horizontal = 16.dp, vertical = 10.dp)) {
+                    Text("کپی بکاپ", color = Navy,
+                        fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                }
+                Spacer(Modifier.width(10.dp))
+                Box(Modifier.clip(RoundedCornerShape(12.dp))
+                    .background(Navy).clickable {
+                        val restored = ConfigStore.deserializeAll(
+                            backupText)
+                        if (restored.isEmpty())
+                            onStatus("بکاپ معتبر نیست")
+                        else onImportConfigs(restored)
+                    }.padding(horizontal = 16.dp, vertical = 10.dp)) {
+                    Text("بازیابی از متن زیر", color = Cream,
+                        fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                }
+            }
+            Field("متن بکاپ برای بازیابی", backupText) {
+                backupText = it }
+            Spacer(Modifier.height(14.dp))
+            Text("چک آپدیت", color = Cream, fontSize = 16.sp,
+                fontWeight = FontWeight.Bold)
+            Text(updateStatus.ifBlank {
+                "نسخه‌ی فعلی ${UpdateCheck.CURRENT}" },
+                color = Muted, fontSize = 13.sp)
+            Box(Modifier.padding(top = 8.dp)
+                .clip(RoundedCornerShape(12.dp)).background(Gold)
+                .clickable {
+                    updateStatus = "در حال چک…"
+                    settingsScope.launch {
+                        updateStatus = withContext(Dispatchers.IO) {
+                            val r = ResilientFetch.fetch(
+                                UpdateCheck.LATEST_URL)
+                            val rel = r.text()?.let {
+                                UpdateCheck.parseLatest(it) }
+                            when {
+                                rel == null ->
+                                    "چک آپدیت نشد؛ اینترنت رو چک کن"
+                                UpdateCheck.isNewer(rel.tag) ->
+                                    "نسخه‌ی جدید ${rel.tag} اومده: " +
+                                        rel.url
+                                else -> "همین نسخه آخریشه " +
+                                    "(${rel.tag})"
+                            }
+                        }
+                    }
+                }.padding(horizontal = 16.dp, vertical = 10.dp)) {
+                Text("چک کن", color = Navy,
+                    fontWeight = FontWeight.Bold, fontSize = 14.sp)
+            }
+        }
+        // DNS + Test URL are real editable settings now (they were
+        // dead rows); About shows version; Language is honest.
+        var dnsText by remember { mutableStateOf(
+            prefs.getString("dns_server", "1.1.1.1") ?: "1.1.1.1") }
+        var testUrlText by remember { mutableStateOf(
+            prefs.getString("test_url",
+                "https://www.gstatic.com/generate_204")
+                ?: "https://www.gstatic.com/generate_204") }
+        Column(Modifier.fillMaxWidth().padding(vertical = 5.dp)
+            .clip(RoundedCornerShape(16.dp)).background(NavyCard)
+            .padding(16.dp)) {
+            Text("DNS", color = Cream, fontSize = 16.sp)
+            Field("DNS server", dnsText) { v ->
+                dnsText = v
+                // Only a complete valid IP is saved; saving
+                // mid-typing text crashed addDnsServer later.
+                if (IpValidation.isValidIp(v.trim())) prefs.edit()
+                    .putString("dns_server", v.trim()).apply()
+            }
+            if (dnsText.isNotBlank() &&
+                !IpValidation.isValidIp(dnsText.trim()))
+                Text("DNS معتبر نیست؛ ذخیره نشد (مثل 1.1.1.1)",
+                    color = Gold, fontSize = 12.sp)
+            Text("Test URL", color = Cream, fontSize = 16.sp)
+            Field("Test URL", testUrlText) { v ->
+                testUrlText = v
+                if (v.startsWith("http")) prefs.edit()
+                    .putString("test_url", v.trim()).apply()
+            }
+        }
+        SplitAppsRow(prefs)
+        Column(Modifier.fillMaxWidth().padding(vertical = 5.dp)
+            .clip(RoundedCornerShape(16.dp)).background(NavyCard)
+            .padding(16.dp)) {
+            Text("Language", color = Cream, fontSize = 16.sp)
+            Text("فعلاً فارسی/انگلیسی ترکیبیه؛ انتخاب زبان جدا بعداً.",
+                color = Muted, fontSize = 13.sp)
+            Spacer(Modifier.height(8.dp))
+            Text("About", color = Cream, fontSize = 16.sp)
+            Text("Kaveh v0.2 beta — کلاینت VPN اندروید، " +
+                "متن‌باز. Xray + OpenVPN + SSTP + L2TP + OpenConnect.",
+                color = Muted, fontSize = 13.sp)
+            if (prefs.getBoolean("connection_sharing", false)) {
+                Spacer(Modifier.height(8.dp))
+                Text("اشتراک اتصال روشنه: دستگاه دیگه رو به " +
+                    "هات‌اسپات/وای‌فای وصل کن و پروکسی SOCKS5 " +
+                    "آی‌پی گوشی:10808 رو روش ست کن.",
+                    color = Gold, fontSize = 13.sp)
+            }
         }
         Spacer(Modifier.height(12.dp))
         if (geoStatus.isNotBlank()) {
             Text(geoStatus, color = Muted, fontSize = 13.sp)
             Spacer(Modifier.height(8.dp))
         }
-        Text("Kaveh v0.1 beta — Xray + OpenVPN + SSTP + L2TP + " +
+        Text("Kaveh v0.2 beta — Xray + OpenVPN + SSTP + L2TP + " +
             "OpenConnect، جئوی کامل FDeghy فشرده تو APK",
             color = Muted, fontSize = 12.sp)
     }
@@ -1670,6 +2618,63 @@ private fun SettingToggle(prefs: android.content.SharedPreferences,
             value = it
             prefs.edit().putBoolean(key, it).apply()
         })
+    }
+}
+
+/** Split-tunnel app picker: chosen apps bypass the VPN. */
+@Composable
+private fun SplitAppsRow(prefs: android.content.SharedPreferences) {
+    val context = LocalContext.current
+    var expanded by remember { mutableStateOf(false) }
+    var selected by remember {
+        mutableStateOf(prefs.getStringSet("split_packages",
+            emptySet())?.toSet() ?: emptySet()) }
+    val apps = remember {
+        try {
+            val intent = Intent(Intent.ACTION_MAIN)
+                .addCategory(Intent.CATEGORY_LAUNCHER)
+            context.packageManager.queryIntentActivities(intent, 0)
+                .map { it.activityInfo.packageName to
+                    it.loadLabel(context.packageManager).toString() }
+                .distinctBy { it.first }
+                .filter { it.first != context.packageName }
+                .sortedBy { it.second.lowercase() }
+        } catch (e: Exception) { emptyList() }
+    }
+    Column(Modifier.fillMaxWidth().padding(vertical = 5.dp)
+        .clip(RoundedCornerShape(16.dp)).background(NavyCard)
+        .padding(16.dp)) {
+        Text("برنامه‌های خارج از VPN (Split tunnel)",
+            color = Cream, fontSize = 16.sp,
+            modifier = Modifier.fillMaxWidth()
+                .clickable { expanded = !expanded })
+        Text("${selected.size} برنامه انتخاب شده؛ Split tunnel رو " +
+            "روشن کن تا اینا مستقیم وصل شن.",
+            color = Muted, fontSize = 12.sp)
+        if (expanded) {
+            Column(Modifier.heightIn(max = 320.dp)
+                .verticalScroll(rememberScrollState())) {
+                apps.forEach { (pkg, label) ->
+                    Row(Modifier.fillMaxWidth()
+                        .clickable {
+                            selected = if (pkg in selected)
+                                selected - pkg else selected + pkg
+                            prefs.edit().putStringSet(
+                                "split_packages", selected).apply()
+                        }.padding(vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(checked = pkg in selected,
+                            onCheckedChange = { checked ->
+                                selected = if (checked) selected + pkg
+                                    else selected - pkg
+                                prefs.edit().putStringSet(
+                                    "split_packages", selected).apply()
+                            })
+                        Text(label, color = Cream, fontSize = 15.sp)
+                    }
+                }
+            }
+        }
     }
 }
 

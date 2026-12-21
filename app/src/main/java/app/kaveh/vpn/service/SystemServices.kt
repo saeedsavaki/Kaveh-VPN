@@ -26,11 +26,28 @@ class KavehTileService : TileService() {
 
     override fun onClick() {
         super.onClick()
+        if (VpnState.connected ||
+            VpnState.phase == VpnPhase.CONNECTING) {
+            // Tile actually toggles off; connecting needs the app
+            // (config choice + VPN permission flow).
+            OpenVpnEngine.disconnect()
+            startService(Intent(this, KavehVpnService::class.java)
+                .setAction(KavehVpnService.ACTION_STOP))
+            qsTile?.apply { state = Tile.STATE_INACTIVE; updateTile() }
+            return
+        }
         val intent = Intent(this, MainActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        val pending = PendingIntent.getActivity(
-            this, 0, intent, PendingIntent.FLAG_IMMUTABLE)
-        startActivityAndCollapse(pending)
+        // PendingIntent overload is API 34+; minSdk is 26, calling
+        // it unconditionally crashed the tile on older Android.
+        if (android.os.Build.VERSION.SDK_INT >= 34) {
+            val pending = PendingIntent.getActivity(
+                this, 0, intent, PendingIntent.FLAG_IMMUTABLE)
+            startActivityAndCollapse(pending)
+        } else {
+            @Suppress("DEPRECATION")
+            startActivityAndCollapse(intent)
+        }
     }
 }
 

@@ -54,7 +54,7 @@ object Amnezia {
             "H1", "H2", "H3", "H4")
         val cleaned = conf.lineSequence().filter { line ->
             val k = line.substringBefore('=').trim()
-            k !in keys
+            keys.none { it.equals(k, ignoreCase = true) }
         }.joinToString("\n")
         val lines = cleaned.lines().toMutableList()
         val idx = lines.indexOfFirst { it.trim().equals("[Interface]", true) }

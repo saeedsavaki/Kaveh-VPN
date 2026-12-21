@@ -69,6 +69,7 @@ class L2tpClient(
     private var espInAuthKey = ByteArray(0)
     private var espTransform = 12 // AES
     private var espSeq = 0
+    private var espInLastSeq = 0L
     private val sendLock = Any()
 
     // L2TP state
@@ -123,15 +124,15 @@ class L2tpClient(
         var lastKeepalive = System.currentTimeMillis()
         try {
             while (!closed) {
-                try {
-                    pumpOne()
-                } catch (e: java.net.SocketTimeoutException) {
-                    // NAT keepalive so the mapping stays open.
-                    if (floated &&
-                        System.currentTimeMillis() - lastKeepalive > 20_000) {
-                        sendRaw(byteArrayOf(0xff.toByte()))
-                        lastKeepalive = System.currentTimeMillis()
-                    }
+                // pumpOne swallows socket timeouts, so keepalive
+                // is checked here on a 10s pump cadence (the old
+                // catch-based keepalive could never fire).
+                pumpOne(10_000)
+                if (floated && !closed &&
+                    System.currentTimeMillis() - lastKeepalive >= 20_000) {
+                    try { sendRaw(byteArrayOf(0xff.toByte())) }
+                    catch (e: Exception) { }
+                    lastKeepalive = System.currentTimeMillis()
                 }
             }
         } catch (e: Exception) {
@@ -144,6 +145,7 @@ class L2tpClient(
     }
 
     fun sendIpPacket(packet: ByteArray) {
+        if (closed || !::ppp.isInitialized) return
         bytesOut += packet.size
         ppp.sendIpPacket(packet)
     }
@@ -443,13 +445,16 @@ class L2tpClient(
         if (packet.size < 8 + 8 + 12) return null
         val spi = u32At(packet, 0)
         if (spi != espInSpi) return null
+        // Anti-replay: sequence must strictly increase.
+        val seq = u32At(packet, 4).toLong() and 0xffffffffL
+        if (seq <= espInLastSeq) return null
         val block = if (espTransform == 12) 16 else 8
         val mac = Mac.getInstance("HmacSHA1")
         mac.init(SecretKeySpec(espInAuthKey, "HmacSHA1"))
         val expected = mac.doFinal(
             packet.copyOfRange(0, packet.size - 12)).copyOf(12)
         val actual = packet.copyOfRange(packet.size - 12, packet.size)
-        if (!expected.contentEquals(actual)) {
+        if (!MessageDigest.isEqual(expected, actual)) {
             log("ESP ICV mismatch; dropping packet")
             return null
         }
@@ -470,6 +475,7 @@ class L2tpClient(
         if (nextHeader != 17 || padLen + 2 > plain.size) return null
         val udp = plain.copyOfRange(0, plain.size - 2 - padLen)
         if (udp.size < 8) return null
+        espInLastSeq = seq
         return udp.copyOfRange(8, udp.size) // L2TP packet
     }
 
@@ -484,7 +490,7 @@ class L2tpClient(
             avp(9, u16(ourTunnelId)),                // assigned tunnel id
             avp(10, u16(8)),                         // receive window
         ), deadline, expectMsg = 2)
-        peerTunnelId = avpValue(resp, 9)?.let { u16At(it, 0) }
+        peerTunnelId = avpU16(resp, 9)
             ?: throw IllegalStateException("L2TP: no tunnel id in SCCRP")
         log("L2TP tunnel up: peer tunnel $peerTunnelId")
         sendL2tpControl(3, emptyList()) // SCCCN
@@ -493,7 +499,7 @@ class L2tpClient(
             avp(14, u16(ourSessionId)),
             avp(15, u32(1)),
         ), deadline, expectMsg = 11)
-        peerSessionId = avpValue(resp, 14)?.let { u16At(it, 0) }
+        peerSessionId = avpU16(resp, 14)
             ?: throw IllegalStateException("L2TP: no session id in ICRP")
         sendL2tpControl(12, listOf(avp(24, u32(100_000_000)))) // ICCN
         log("L2TP session up: peer session $peerSessionId")
@@ -512,8 +518,7 @@ class L2tpClient(
                 val parsed = parseL2tp(pkt) ?: continue
                 if (!parsed.control) continue
                 l2tpNr = (parsed.ns + 1) and 0xffff
-                val type = avpValue(parsed.avps, 0)
-                    ?.let { u16At(it, 0) }
+                val type = avpU16(parsed.avps, 0)
                 if (type == expectMsg) {
                     sendL2tpAck()
                     return parsed.avps
@@ -541,6 +546,7 @@ class L2tpClient(
         var off = 2
         if (hasLength) off += 2
         off += 4 // tunnel + session
+        if (off > pkt.size) return null
         var ns = 0
         if (hasSeq) {
             if (pkt.size < off + 4) return null
@@ -594,13 +600,18 @@ class L2tpClient(
                          type: Int): ByteArray? =
         avps.firstOrNull { it.first == type }?.second
 
+    private fun avpU16(avps: List<Pair<Int, ByteArray>>,
+                       type: Int): Int? =
+        avpValue(avps, type)?.takeIf { it.size >= 2 }
+            ?.let { u16At(it, 0) }
+
     // ================= packet pump =================
-    private fun pumpOne() {
-        val pkt = receiveEsp(20_000) ?: return
+    private fun pumpOne(timeoutMs: Int = 20_000) {
+        val pkt = receiveEsp(timeoutMs) ?: return
         val parsed = parseL2tp(pkt) ?: return
         if (parsed.control) {
             l2tpNr = (parsed.ns + 1) and 0xffff
-            val type = avpValue(parsed.avps, 0)?.let { u16At(it, 0) }
+            val type = avpU16(parsed.avps, 0)
             if (type == 4 || type == 14) { // StopCCN / CDN
                 close()
                 onClosed("L2TP disconnected by server")
@@ -650,7 +661,8 @@ class L2tpClient(
         } catch (e: java.net.SocketTimeoutException) {
             return null
         } finally {
-            sock.soTimeout = oldTimeout
+            try { sock.soTimeout = oldTimeout }
+            catch (e: Exception) { }
         }
     }
 
@@ -694,7 +706,8 @@ class L2tpClient(
         } catch (e: java.net.SocketTimeoutException) {
             return null
         } finally {
-            sock.soTimeout = oldTimeout
+            try { sock.soTimeout = oldTimeout }
+            catch (e: Exception) { }
         }
     }
 

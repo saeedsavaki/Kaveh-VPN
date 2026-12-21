@@ -30,6 +30,7 @@ import java.util.EnumMap
  * throttled, camera released on pause/finish.
  */
 class QrScanActivity : Activity() {
+    private var previewRef: TextureView? = null
     private var camera: CameraDevice? = null
     private var session: CameraCaptureSession? = null
     private var reader: ImageReader? = null
@@ -42,6 +43,7 @@ class QrScanActivity : Activity() {
         super.onCreate(savedInstanceState)
         val root = FrameLayout(this)
         val preview = TextureView(this)
+        previewRef = preview
         root.addView(preview, FrameLayout.LayoutParams(-1, -1))
         val label = TextView(this).apply {
             text = "QR کانفیگ رو جلوی دوربین بگیر"
@@ -78,11 +80,18 @@ class QrScanActivity : Activity() {
             permissions: Array<out String>, grantResults: IntArray) {
         if (grantResults.firstOrNull() != PackageManager.PERMISSION_GRANTED) {
             setResult(RESULT_CANCELED); finish()
+        } else {
+            // Granted just now: actually start the camera (audit bug:
+            // first-time QR scan sat on a black preview forever).
+            previewRef?.let { startCamera(it) }
         }
     }
 
     private fun startCamera(preview: TextureView) {
-        if (camera != null || !preview.isAvailable) return
+        // Guard thread too: permission grant + surface-available
+        // both call this and leaked a thread/reader pair.
+        if (camera != null || thread != null ||
+            !preview.isAvailable) return
         thread = HandlerThread("qr").also { it.start() }
         handler = Handler(thread!!.looper)
         val manager = getSystemService(CameraManager::class.java)
@@ -112,6 +121,9 @@ class QrScanActivity : Activity() {
         try {
             manager.openCamera(camId, object : CameraDevice.StateCallback() {
                 override fun onOpened(device: CameraDevice) {
+                    if (done || isFinishing) {
+                        device.close(); return
+                    }
                     camera = device
                     val st = preview.surfaceTexture ?: return
                     st.setDefaultBufferSize(1280, 720)
@@ -145,7 +157,9 @@ class QrScanActivity : Activity() {
     }
 
     private fun decode(image: android.media.Image): String? {
+        if (image.planes.isEmpty()) return null
         val plane = image.planes[0]
+        if (plane.rowStride < image.width) return null
         val buffer = plane.buffer
         val data = ByteArray(buffer.remaining())
         buffer.get(data)
@@ -161,11 +175,22 @@ class QrScanActivity : Activity() {
         } catch (e: Exception) { null }
     }
 
+    override fun onResume() {
+        super.onResume()
+        // Camera was released in onPause; restart on return
+        // instead of a permanent black preview.
+        if (!done && checkSelfPermission(
+                Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED)
+            previewRef?.let { startCamera(it) }
+    }
+
     override fun onPause() {
         super.onPause()
         try { session?.close() } catch (e: Exception) { }
         try { camera?.close() } catch (e: Exception) { }
-        camera = null; session = null
+        try { reader?.close() } catch (e: Exception) { }
+        camera = null; session = null; reader = null; handler = null
         thread?.quitSafely(); thread = null
     }
 

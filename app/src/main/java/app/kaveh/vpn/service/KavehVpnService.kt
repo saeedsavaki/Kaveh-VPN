@@ -10,6 +10,7 @@ import android.net.VpnService
 import android.os.ParcelFileDescriptor
 import android.os.Process
 import app.kaveh.vpn.core.EngineKind
+import app.kaveh.vpn.core.IpValidation
 import app.kaveh.vpn.core.EngineRouter
 import app.kaveh.vpn.core.GeoUpdater
 import app.kaveh.vpn.core.Protocol
@@ -48,6 +49,11 @@ class KavehVpnService : VpnService() {
     private var l2tp: L2tpClient? = null
     private var openConnect: LibOpenConnect? = null
     @Volatile private var running = false
+    // Generation counter: every start/stop bumps it; stale engine
+    // threads from a cancelled attempt must not flip state back
+    // (Saeid: second connect press stuck, VPN icon up, not
+    // actually connected).
+    @Volatile private var generation = 0
     private var sessionConfigId: String? = null
     private var sessionStartMs = 0L
     private var uidRxStart = 0L
@@ -57,7 +63,24 @@ class KavehVpnService : VpnService() {
                                 startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> { stopTunnel(); stopSelf() }
+            null -> { stopTunnel(); stopSelf() }
             ACTION_START -> {
+                // Switching servers/engines: tear the old tunnel down
+                // first (audit bug: old controller/TUN leaked and the
+                // new core fought it for the TUN fd).
+                // Idempotent: same config already connecting/
+                // connected -> ignore the extra press instead of
+                // tearing down and racing a restart.
+                val reqId = intent.getStringExtra(EXTRA_CONFIG_ID)
+                if (reqId != null && reqId == sessionConfigId &&
+                    (VpnState.phase == VpnPhase.CONNECTING ||
+                     VpnState.phase == VpnPhase.CONNECTED)) {
+                    return START_NOT_STICKY
+                }
+                stopTunnel()
+                val gen = ++generation
+                VpnState.clearError()
+                VpnState.setConnecting(reqId)
                 val protocol = intent.getStringExtra(EXTRA_PROTOCOL)
                     ?.let { runCatching { Protocol.valueOf(it) }.getOrNull() }
                     ?: Protocol.VLESS
@@ -66,18 +89,32 @@ class KavehVpnService : VpnService() {
                 uidRxStart = TrafficStats.getUidRxBytes(Process.myUid())
                 uidTxStart = TrafficStats.getUidTxBytes(Process.myUid())
                 startForeground(NOTIF_ID, buildNotification())
+                // Watchdog: connecting longer than 35s = stuck.
+                // Roll back TUN/core, report honestly, no zombie
+                // VPN icon with no tunnel behind it.
+                Thread {
+                    Thread.sleep(35000)
+                    if (gen == generation &&
+                        VpnState.phase == VpnPhase.CONNECTING) {
+                        VpnState.setError(
+                            "اتصال طول کشید و لغو شد؛ دوباره تلاش کن")
+                        stopTunnel()
+                        stopSelf()
+                    }
+                }.start()
                 when (EngineRouter.engineFor(protocol)) {
                     EngineKind.XRAY ->
                         intent.getStringExtra(EXTRA_XRAY_JSON)
-                            ?.let { startXray(it) }
-                    EngineKind.SSTP -> startSstp(intent)
-                    EngineKind.L2TP -> startL2tp(intent)
-                    EngineKind.OPENCONNECT -> startOpenConnect(intent)
+                            ?.let { startXray(it, gen) }
+                    EngineKind.SSTP -> startSstp(intent, gen)
+                    EngineKind.L2TP -> startL2tp(intent, gen)
+                    EngineKind.OPENCONNECT ->
+                        startOpenConnect(intent, gen)
                     else -> VpnState.setError("موتور پشتیبانی نمی‌شه")
                 }
             }
         }
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     // ---------- geo (FDeghy, bundled + auto-update) ----------
@@ -87,50 +124,105 @@ class KavehVpnService : VpnService() {
      * bundled FDeghy assets. Fixes the old extract-if-missing logic
      * that would have kept stale geo forever.
      */
-    fun ensureGeo(): File {
-        val dir = File(filesDir, "geo").apply { mkdirs() }
-        val installed = GeoUpdater.installedTag(dir)
-        val haveFiles = GeoUpdater.FILES.all {
-            File(dir, it).length() > 0
-        }
-        if (haveFiles && installed >= GeoUpdater.BUNDLED_TAG) return dir
-        for (name in GeoUpdater.FILES) {
-            try {
-                assets.open(name).use { input ->
-                    File(dir, name).outputStream().use { input.copyTo(it) }
-                }
-            } catch (e: Exception) { /* core reports missing geo */ }
-        }
-        File(dir, "tag.txt").writeText(GeoUpdater.BUNDLED_TAG)
-        return dir
-    }
+    fun ensureGeo(): File = XrayEnv.ensureGeo(this)
 
     // ---------- Xray ----------
-    private fun startXray(xrayJson: String) {
-        val assetDir = ensureGeo()
-        Libv2ray.initCoreEnv(assetDir.absolutePath, filesDir.absolutePath)
-        val builder = Builder()
-            .setSession("Kaveh")
-            .setMtu(1500)
-            .addAddress("172.19.0.1", 30)
-            .addRoute("0.0.0.0", 0)
-            .addDnsServer("1.1.1.1")
-            .addDisallowedApplication(packageName)
-        tunFd = builder.establish()
+    private fun startXray(xrayJson: String, gen: Int) {
+        val prefs = getSharedPreferences("kaveh", Context.MODE_PRIVATE)
+        val proxyMode = prefs.getBoolean("proxy_mode", false)
+        try {
+            XrayEnv.init(this)
+        } catch (e: Exception) {
+            VpnState.setError("هسته Xray شروع نشد: " +
+                (e.message ?: e.javaClass.simpleName))
+            if (gen == generation) { stopTunnel(); stopSelf() }
+            return
+        }
+        if (!proxyMode) {
+            val builder = Builder()
+                .setSession("Kaveh")
+                .setMtu(1500)
+                .addAddress("172.19.0.1", 30)
+                .addRoute("0.0.0.0", 0)
+                .addDisallowedApplication(packageName)
+            // A half-typed/invalid DNS value must not crash
+            // addDnsServer; fall back to 1.1.1.1.
+            val dnsPref = prefs.getString("dns_server", "1.1.1.1")
+                ?.trim() ?: "1.1.1.1"
+            val dnsOk = IpValidation.isValidIp(dnsPref) &&
+                runCatching { builder.addDnsServer(dnsPref) }.isSuccess
+            if (!dnsOk) runCatching { builder.addDnsServer("1.1.1.1") }
+            if (prefs.getBoolean("ipv6", false)) {
+                runCatching {
+                    builder.addAddress("fd00:1::1", 64)
+                    builder.addRoute("::", 0)
+                }
+            }
+            // Split tunnel: chosen apps bypass the VPN entirely.
+            if (prefs.getBoolean("split_tunnel", false)) {
+                val bypass = prefs.getStringSet("split_packages",
+                    emptySet()) ?: emptySet()
+                for (pkg in bypass) {
+                    if (pkg != packageName)
+                        runCatching { builder.addDisallowedApplication(pkg) }
+                }
+            }
+            tunFd = try { builder.establish() } catch (e: Exception) {
+                VpnState.setError("TUN ساخته نشد: " +
+                    (e.message ?: e.javaClass.simpleName))
+                null
+            }
+            if (tunFd == null) {
+                VpnState.setError(VpnState.lastError
+                    ?: "اجازه VPN نیست یا VPN دیگه‌ای فعاله")
+                // No zombie foreground service without a TUN.
+                if (gen == generation) { stopTunnel(); stopSelf() }
+                return
+            }
+        }
         val ctrl = Libv2ray.newCoreController(object : CoreCallbackHandler {
-            override fun startup(): Long = 0
+            // startLoop BLOCKS for the life of the core; the old
+            // code set connected=true only after it returned, i.e.
+            // never while running — UI showed disconnected, second
+            // press restarted and got stuck. startup() is the real
+            // "core is up" signal.
+            override fun startup(): Long {
+                if (gen == generation)
+                    VpnState.setConnected(true, sessionConfigId)
+                return 0
+            }
             override fun shutdown(): Long = 0
             override fun onEmitStatus(code: Long, message: String?): Long = 0
         })
         controller = ctrl
         running = true
+        val fd = tunFd?.fd ?: 0
         Thread {
             try {
-                ctrl.startLoop(xrayJson, tunFd?.fd ?: 0)
-                VpnState.setConnected(true, sessionConfigId)
+                ctrl.startLoop(xrayJson, fd)
+                // startLoop returned: core stopped (normal stop or
+                // it died). Only report if still current generation
+                // and we thought we were connected/connecting.
+                if (gen == generation &&
+                    VpnState.phase != VpnPhase.IDLE) {
+                    if (VpnState.phase == VpnPhase.CONNECTING)
+                        VpnState.setError(
+                            "هسته Xray قبل از اتصال کامل متوقف شد")
+                    stopTunnel()
+                    stopSelf()
+                }
             } catch (e: Exception) {
+                if (gen != generation) return@Thread
                 VpnState.setError(e.message ?: e.javaClass.simpleName)
                 VpnState.setConnected(false)
+                // Kill switch: keep the TUN up (blackhole) instead of
+                // leaking traffic outside a dead tunnel.
+                if (!prefs.getBoolean("kill_switch", false)) {
+                    stopTunnel()
+                } else {
+                    running = false
+                    controller = null
+                }
             }
         }.start()
     }
@@ -151,14 +243,15 @@ class KavehVpnService : VpnService() {
     }
 
     /** Pump TUN -> PPP. PPP -> TUN happens in onIpPacket. */
-    private fun startTunPump(send: (ByteArray) -> Unit) {
+    private fun startTunPump(gen: Int, send: (ByteArray) -> Unit) {
         val fd = tunFd ?: return
+        if (gen != generation) return
         running = true
         Thread {
             val input = FileInputStream(fd.fileDescriptor)
             val buf = ByteArray(32767)
             try {
-                while (running) {
+                while (running && gen == generation) {
                     val n = input.read(buf)
                     if (n <= 0) break
                     send(buf.copyOf(n))
@@ -167,89 +260,150 @@ class KavehVpnService : VpnService() {
         }.start()
     }
 
-    private fun writeToTun(packet: ByteArray) {
+    private fun writeToTun(gen: Int, packet: ByteArray) {
+        if (gen != generation) return
         val fd = tunFd ?: return
         try {
             FileOutputStream(fd.fileDescriptor).write(packet)
         } catch (e: Exception) { }
     }
 
-    private fun startSstp(intent: Intent) {
+    private fun startSstp(intent: Intent, gen: Int) {
         val host = intent.getStringExtra(EXTRA_HOST) ?: return
         val port = intent.getIntExtra(EXTRA_PORT, 443)
         val user = intent.getStringExtra(EXTRA_USERNAME) ?: ""
         val pass = intent.getStringExtra(EXTRA_PASSWORD) ?: ""
         Thread {
+            var client: SstpClient? = null
             try {
-                val client = SstpClient(
+                val c = SstpClient(
                     host = host, port = port,
                     username = user, password = pass,
                     protect = { sock -> protect(sock) },
-                    log = { VpnState.setLog(it) },
+                    log = { if (gen == generation) VpnState.setLog(it) },
                     onIpConfig = { cfg ->
-                        tunFd = establishPppTun(cfg)
+                        // Generation check: a cancelled/switched
+                        // attempt must not establish a zombie TUN
+                        // or flip state for the new session.
+                        if (gen != generation)
+                            throw IllegalStateException("cancelled")
+                        val fd = try {
+                            establishPppTun(cfg)
+                        } catch (e: Exception) {
+                            throw IllegalStateException(
+                                "TUN ساخته نشد: " +
+                                    (e.message
+                                        ?: e.javaClass.simpleName))
+                        }
+                        if (fd == null) throw IllegalStateException(
+                            "TUN ساخته نشد؛ اجازه VPN نیست یا " +
+                                "VPN دیگه‌ای فعاله")
+                        if (gen != generation) {
+                            try { fd.close() } catch (e: Exception) { }
+                            throw IllegalStateException("cancelled")
+                        }
+                        tunFd = fd
                         VpnState.setConnected(true, sessionConfigId)
                     },
-                    onIpPacket = { pkt -> writeToTun(pkt) },
+                    onIpPacket = { pkt -> writeToTun(gen, pkt) },
                     onClosed = { reason ->
-                        VpnState.setError(reason)
-                        stopTunnel()
+                        if (gen == generation) {
+                            VpnState.setError(reason)
+                            stopTunnel()
+                        }
                     },
                 )
-                sstp = client
-                client.connect()
-                startTunPump { pkt -> client.sendIpPacket(pkt) }
-                client.runLoop()
+                client = c
+                if (gen != generation) { c.close(); return@Thread }
+                sstp = c
+                c.connect()
+                if (gen != generation) { c.close(); return@Thread }
+                startTunPump(gen) { pkt -> c.sendIpPacket(pkt) }
+                c.runLoop()
             } catch (e: Exception) {
+                if (gen != generation) {
+                    try { client?.close() } catch (ignored: Exception) { }
+                    return@Thread
+                }
                 VpnState.setError(
                     "SSTP وصل نشد: ${e.message ?: e.javaClass.simpleName}")
-                VpnState.setConnected(false)
+                stopTunnel()
+                stopSelf()
             }
         }.start()
     }
 
-    private fun startL2tp(intent: Intent) {
+    private fun startL2tp(intent: Intent, gen: Int) {
         val host = intent.getStringExtra(EXTRA_HOST) ?: return
         val user = intent.getStringExtra(EXTRA_USERNAME) ?: ""
         val pass = intent.getStringExtra(EXTRA_PASSWORD) ?: ""
         val psk = intent.getStringExtra(EXTRA_PSK) ?: ""
         Thread {
+            var client: L2tpClient? = null
             try {
-                val client = L2tpClient(
+                val c = L2tpClient(
                     host = host, username = user, password = pass,
                     psk = psk,
                     protect = { sock -> protect(sock) },
-                    log = { VpnState.setLog(it) },
+                    log = { if (gen == generation) VpnState.setLog(it) },
                     onIpConfig = { cfg ->
-                        tunFd = establishPppTun(cfg)
+                        if (gen != generation)
+                            throw IllegalStateException("cancelled")
+                        val fd = try {
+                            establishPppTun(cfg)
+                        } catch (e: Exception) {
+                            throw IllegalStateException(
+                                "TUN ساخته نشد: " +
+                                    (e.message
+                                        ?: e.javaClass.simpleName))
+                        }
+                        if (fd == null) throw IllegalStateException(
+                            "TUN ساخته نشد؛ اجازه VPN نیست یا " +
+                                "VPN دیگه‌ای فعاله")
+                        if (gen != generation) {
+                            try { fd.close() } catch (e: Exception) { }
+                            throw IllegalStateException("cancelled")
+                        }
+                        tunFd = fd
                         VpnState.setConnected(true, sessionConfigId)
                     },
-                    onIpPacket = { pkt -> writeToTun(pkt) },
+                    onIpPacket = { pkt -> writeToTun(gen, pkt) },
                     onClosed = { reason ->
-                        VpnState.setError(reason)
-                        stopTunnel()
+                        if (gen == generation) {
+                            VpnState.setError(reason)
+                            stopTunnel()
+                        }
                     },
                 )
-                l2tp = client
-                client.connect()
-                startTunPump { pkt -> client.sendIpPacket(pkt) }
-                client.runLoop()
+                client = c
+                if (gen != generation) { c.close(); return@Thread }
+                l2tp = c
+                c.connect()
+                if (gen != generation) { c.close(); return@Thread }
+                startTunPump(gen) { pkt -> c.sendIpPacket(pkt) }
+                c.runLoop()
             } catch (e: Exception) {
+                if (gen != generation) {
+                    try { client?.close() } catch (ignored: Exception) { }
+                    return@Thread
+                }
                 VpnState.setError(
                     "L2TP وصل نشد: ${e.message ?: e.javaClass.simpleName}")
-                VpnState.setConnected(false)
+                stopTunnel()
+                stopSelf()
             }
         }.start()
     }
 
     // ---------- OpenConnect (native) ----------
-    private fun startOpenConnect(intent: Intent) {
+    private fun startOpenConnect(intent: Intent, gen: Int) {
         val host = intent.getStringExtra(EXTRA_HOST) ?: return
         val port = intent.getIntExtra(EXTRA_PORT, 443)
         val user = intent.getStringExtra(EXTRA_USERNAME) ?: ""
         val pass = intent.getStringExtra(EXTRA_PASSWORD) ?: ""
         val otp = intent.getStringExtra(EXTRA_OTP) ?: ""
         Thread {
+            var oc: LibOpenConnect? = null
             try {
                 System.loadLibrary("openconnect")
                 // CA bundle: OpenSSL default paths don't exist on
@@ -260,7 +414,7 @@ class KavehVpnService : VpnService() {
                         caFile.outputStream().use { input.copyTo(it) }
                     }
                 }
-                val oc = object : LibOpenConnect("Kaveh") {
+                val conn = object : LibOpenConnect("Kaveh") {
                     override fun onProcessAuthForm(
                         authForm: AuthForm): Int {
                         for (opt in authForm.opts) {
@@ -273,14 +427,15 @@ class KavehVpnService : VpnService() {
                         return OC_FORM_RESULT_OK
                     }
                     override fun onProgress(level: Int, msg: String?) {
-                        if (level <= PRG_INFO && msg != null)
+                        if (gen == generation && level <= PRG_INFO &&
+                            msg != null)
                             VpnState.setLog(msg)
                     }
                     // Upstream default accepts ANY cert (returns 0).
                     // We reject unless CA verification already passed:
                     // this callback only fires on verification failure.
                     override fun onValidatePeerCert(msg: String?): Int {
-                        VpnState.setError(
+                        if (gen == generation) VpnState.setError(
                             "گواهی سرور OpenConnect تأیید نشد: $msg")
                         return -1
                     }
@@ -288,63 +443,104 @@ class KavehVpnService : VpnService() {
                         protect(fd)
                     }
                     override fun onSetupTun() {
+                        if (gen != generation) return
                         val info = ipInfo ?: return
-                        val builder = Builder()
-                            .setSession("Kaveh")
-                            .setMtu(if (info.MTU > 0) info.MTU else 1400)
-                        info.addr?.let { addr ->
-                            val prefix = netmaskToPrefix(info.netmask)
-                            builder.addAddress(addr, prefix)
-                        }
-                        if (info.splitIncludes.isNullOrEmpty()) {
-                            builder.addRoute("0.0.0.0", 0)
-                        } else {
-                            for (route in info.splitIncludes) {
-                                val parts = route.split("/")
-                                if (parts.size == 2) runCatching {
-                                    builder.addRoute(parts[0],
-                                        parts[1].toInt())
+                        try {
+                            val builder = Builder()
+                                .setSession("Kaveh")
+                                .setMtu(if (info.MTU > 0) info.MTU
+                                    else 1400)
+                            info.addr?.let { addr ->
+                                val prefix =
+                                    netmaskToPrefix(info.netmask)
+                                builder.addAddress(addr, prefix)
+                            }
+                            if (info.splitIncludes.isNullOrEmpty()) {
+                                builder.addRoute("0.0.0.0", 0)
+                            } else {
+                                for (route in info.splitIncludes) {
+                                    val parts = route.split("/")
+                                    if (parts.size == 2) runCatching {
+                                        builder.addRoute(parts[0],
+                                            parts[1].toInt())
+                                    }
                                 }
                             }
-                        }
-                        val dns = info.DNS?.filterNotNull()?.filter { it.isNotBlank() }
-                        if (dns.isNullOrEmpty()) builder.addDnsServer("1.1.1.1")
-                        else dns.forEach {
-                            runCatching { builder.addDnsServer(it) }
-                        }
-                        val pfd = builder.establish()
-                        if (pfd != null) {
+                            val dns = info.DNS?.filterNotNull()
+                                ?.filter { it.isNotBlank() }
+                            if (dns.isNullOrEmpty())
+                                runCatching {
+                                    builder.addDnsServer("1.1.1.1") }
+                            else dns.forEach {
+                                runCatching { builder.addDnsServer(it) }
+                            }
+                            val pfd = builder.establish()
+                            if (pfd == null) {
+                                if (gen == generation) {
+                                    VpnState.setError(
+                                        "TUN ساخته نشد؛ اجازه VPN " +
+                                            "نیست یا VPN دیگه‌ای فعاله")
+                                    cancel()
+                                }
+                                return
+                            }
+                            if (gen != generation) {
+                                try { pfd.close() }
+                                catch (e: Exception) { }
+                                return
+                            }
                             tunFd = pfd
                             setupTunFD(pfd.detachFd())
                             VpnState.setConnected(true, sessionConfigId)
+                        } catch (e: Exception) {
+                            if (gen == generation) {
+                                VpnState.setError(
+                                    "TUN ساخته نشد: " +
+                                        (e.message
+                                            ?: e.javaClass.simpleName))
+                                try { cancel() }
+                                catch (ignored: Exception) { }
+                            }
                         }
                     }
                 }
-                openConnect = oc
-                oc.setCAFile(caFile.absolutePath)
+                oc = conn
+                if (gen != generation) return@Thread
+                openConnect = conn
+                conn.setCAFile(caFile.absolutePath)
                 val url = if (port == 443) "https://$host"
                     else "https://$host:$port"
-                var rc = oc.parseURL(url)
+                var rc = conn.parseURL(url)
                 if (rc != 0) throw IllegalStateException("parseURL rc=$rc")
-                rc = oc.obtainCookie()
+                rc = conn.obtainCookie()
                 if (rc != 0) throw IllegalStateException(
                     "احراز هویت OpenConnect نشد (rc=$rc)")
-                rc = oc.makeCSTPConnection()
+                if (gen != generation) return@Thread
+                rc = conn.makeCSTPConnection()
                 if (rc != 0) throw IllegalStateException(
                     "اتصال CSTP نشد (rc=$rc)")
-                oc.setupDTLS(60)
-                running = true
-                rc = oc.mainloop(30, 10)
-                if (running) VpnState.setError(
-                    "OpenConnect قطع شد (rc=$rc)")
+                conn.setupDTLS(60)
+                if (gen == generation) running = true
+                rc = conn.mainloop(30, 10)
+                if (gen == generation && running) {
+                    VpnState.setError("OpenConnect قطع شد (rc=$rc)")
+                    stopTunnel()
+                    stopSelf()
+                }
             } catch (e: Exception) {
-                VpnState.setError(
-                    "OpenConnect وصل نشد: " +
-                    (e.message ?: e.javaClass.simpleName))
-                VpnState.setConnected(false)
+                if (gen == generation) {
+                    VpnState.setError(
+                        "OpenConnect وصل نشد: " +
+                        (e.message ?: e.javaClass.simpleName))
+                    stopTunnel()
+                    stopSelf()
+                }
             } finally {
-                try { openConnect?.destroy() } catch (e: Exception) { }
-                openConnect = null
+                // Destroy ONLY this attempt's instance; the old
+                // finally destroyed whatever openConnect pointed
+                // at, i.e. the NEW session after a switch.
+                try { oc?.destroy() } catch (e: Exception) { }
+                if (openConnect === oc) openConnect = null
             }
         }.start()
     }
@@ -368,6 +564,7 @@ class KavehVpnService : VpnService() {
 
     @Synchronized
     private fun stopTunnel() {
+        generation++
         val wasRunning = running || controller != null ||
             sstp != null || l2tp != null || openConnect != null
         running = false
@@ -388,6 +585,7 @@ class KavehVpnService : VpnService() {
         try { l2tp?.close() } catch (e: Exception) { }
         l2tp = null
         try { openConnect?.cancel() } catch (e: Exception) { }
+        openConnect = null
         try { tunFd?.close() } catch (e: Exception) { }
         tunFd = null
         VpnState.setConnected(false)
@@ -405,7 +603,17 @@ class KavehVpnService : VpnService() {
         return Notification.Builder(this, CHANNEL)
             .setContentTitle("Kaveh")
             .setContentText("Connected")
-            .setSmallIcon(android.R.drawable.stat_sys_warning)
+            .addAction(Notification.Action.Builder(
+                android.graphics.drawable.Icon.createWithResource(
+                    this, app.kaveh.vpn.R.drawable.derafsh),
+                "قطع اتصال",
+                android.app.PendingIntent.getService(
+                    this, 2,
+                    Intent(this, KavehVpnService::class.java)
+                        .setAction(ACTION_STOP),
+                    android.app.PendingIntent.FLAG_IMMUTABLE))
+                .build())
+            .setSmallIcon(app.kaveh.vpn.R.drawable.derafsh)
             .build()
     }
 
@@ -439,26 +647,74 @@ class KavehVpnService : VpnService() {
                 putExtra(EXTRA_OTP, config.params["otp"] ?: "")
                 if (EngineRouter.engineFor(config.protocol) ==
                     EngineKind.XRAY) {
-                    putExtra(EXTRA_XRAY_JSON,
-                        XrayConfigBuilder.build(config))
+                    // Settings toggles actually reach the core now
+                    // (audit bug: fragment/mux/iran-direct/noise/
+                    // sharing/DNS were dead switches).
+                    val prefs = context.getSharedPreferences(
+                        "kaveh", Context.MODE_PRIVATE)
+                    val antiAuto = prefs.getBoolean(
+                        "antifilter_auto", false)
+                    putExtra(EXTRA_XRAY_JSON, XrayConfigBuilder.build(
+                        config,
+                        fragment = prefs.getBoolean("fragment", false) ||
+                            antiAuto,
+                        mux = prefs.getBoolean("mux", false),
+                        iranDirect = prefs.getBoolean(
+                            "iran_direct", true),
+                        noise = prefs.getBoolean("noise", false),
+                        sharing = prefs.getBoolean(
+                            "connection_sharing", false),
+                        dnsServer = prefs.getString(
+                            "dns_server", "1.1.1.1") ?: "1.1.1.1",
+                        chain = loadChainConfig(context, prefs,
+                            config.id)))
                 }
             }
+
+        private fun loadChainConfig(
+            context: Context,
+            prefs: android.content.SharedPreferences,
+            mainId: String): ServerConfig? {
+            val chainId = prefs.getString("chain_config_id", "")
+                ?: return null
+            if (chainId.isBlank() || chainId == mainId) return null
+            return try {
+                SecureConfigStore.readConfigs(context)
+                    .firstOrNull { it.id == chainId }
+            } catch (e: Exception) { null }
+        }
     }
 }
 
+enum class VpnPhase { IDLE, CONNECTING, CONNECTED }
+
 object VpnState {
-    @Volatile var connected: Boolean = false; private set
+    @Volatile var phase: VpnPhase = VpnPhase.IDLE; private set
+    val connected: Boolean get() = phase == VpnPhase.CONNECTED
+    @Volatile var connectingConfigId: String? = null; private set
+
+    @Synchronized
+    fun setConnecting(configId: String?) {
+        phase = VpnPhase.CONNECTING
+        connectingConfigId = configId
+        // Stale connected id from the previous session must not
+        // make connectTo() ignore taps for that config.
+        connectedConfigId = null
+    }
     @Volatile var connectedConfigId: String? = null; private set
     @Volatile var lastError: String? = null; private set
     @Volatile var lastLog: String? = null; private set
     /** (configId, sessionBytes, avgMbps) — set by the UI. */
     @Volatile var onSessionEnd: ((String, Long, Double) -> Unit)? = null
 
+    @Synchronized
     fun setConnected(v: Boolean, configId: String? = null) {
-        connected = v
+        phase = if (v) VpnPhase.CONNECTED else VpnPhase.IDLE
         connectedConfigId = if (v) configId else null
+        if (!v) connectingConfigId = null
         if (v) lastError = null
     }
     fun setError(e: String) { lastError = e }
+    fun clearError() { lastError = null }
     fun setLog(s: String) { lastLog = s }
 }

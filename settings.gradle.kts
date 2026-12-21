@@ -7,14 +7,19 @@ pluginManagement {
 dependencyResolutionManagement {
     repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
     repositories {
-        // Local caching mirror (toolchain/local_maven.py) that fetches
-        // from Google Maven / Maven Central via curl. Direct Gradle
-        // HTTPS through this environment's egress proxy resets
-        // connections during parallel dependency resolution.
-        // On a normal network, replace with google() + mavenCentral().
-        maven {
-            url = uri("file:///home/hatch/workspace/toolchain/local-maven-cache")
-            isAllowInsecureProtocol = true
+        // Normal builds: Google Maven + Maven Central. The
+        // maintainer's build VM sets KAVEH_LOCAL_MAVEN to a local
+        // caching mirror (its egress proxy resets Gradle HTTPS);
+        // unset everywhere else.
+        val localMaven = System.getenv("KAVEH_LOCAL_MAVEN")
+        if (!localMaven.isNullOrBlank()) {
+            maven {
+                url = uri("file://$localMaven")
+                isAllowInsecureProtocol = true
+            }
+        } else {
+            google()
+            mavenCentral()
         }
     }
 }

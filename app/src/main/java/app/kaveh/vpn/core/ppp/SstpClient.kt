@@ -115,6 +115,7 @@ class SstpClient(
     }
 
     fun sendIpPacket(packet: ByteArray) {
+        if (closed || !::ppp.isInitialized) return
         bytesOut += packet.size
         ppp.sendIpPacket(packet)
     }
@@ -135,6 +136,15 @@ class SstpClient(
     private fun tlsSocket(): Socket {
         val factory = SSLSocketFactory.getDefault()
         val sock = factory.createSocket() as SSLSocket
+        try {
+            return tlsSocketConnected(sock)
+        } catch (e: Exception) {
+            try { sock.close() } catch (ignored: Exception) { }
+            throw e
+        }
+    }
+
+    private fun tlsSocketConnected(sock: SSLSocket): Socket {
         sock.connect(java.net.InetSocketAddress(host, port), 15_000)
         // SNI + hostname verification parameters.
         val params = sock.sslParameters
@@ -321,6 +331,11 @@ class SstpClient(
                 close(); onClosed("SSTP disconnected by server")
             }
             0x0007 -> { close(); onClosed("SSTP disconnect ack") }
+            0x0008 -> { // Echo Request -> Echo Response, else the
+                // server may drop an apparently-dead client.
+                try { sendControlMessage(0x0009, ByteArray(0)) }
+                catch (e: Exception) { }
+            }
             else -> log("SSTP control message $type ignored")
         }
     }

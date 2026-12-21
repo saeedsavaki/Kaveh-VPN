@@ -7,10 +7,8 @@ import android.content.Context
 import android.content.Intent
 import android.os.IBinder
 import app.kaveh.vpn.core.BestPicker
-import app.kaveh.vpn.core.ConfigStore
 import app.kaveh.vpn.core.EngineRouter
 import app.kaveh.vpn.core.Protocol
-import java.io.File
 import kotlin.concurrent.thread
 
 /**
@@ -24,6 +22,7 @@ import kotlin.concurrent.thread
 class AutoConnectService : Service() {
     @Volatile private var running = false
     private var connectedByUs = false
+    private var connectedConfigId: String? = null
     private var leaveAtMs: Long = 0
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -36,7 +35,16 @@ class AutoConnectService : Service() {
         return START_STICKY
     }
 
-    override fun onDestroy() { running = false; super.onDestroy() }
+    override fun onDestroy() {
+        running = false
+        // Don't leave our tunnel up with no service watching it;
+        // never kill a tunnel the user started manually.
+        if (connectedByUs && connectedConfigId != null &&
+            (VpnState.connectedConfigId == connectedConfigId ||
+                VpnState.connectingConfigId == connectedConfigId))
+            disconnect()
+        super.onDestroy()
+    }
 
     private fun loop() {
         val usm = getSystemService(UsageStatsManager::class.java)
@@ -65,7 +73,12 @@ class AutoConnectService : Service() {
                     onForeground(foreground, selected)
                 }
                 if (leaveAtMs in 1..now && connectedByUs) {
-                    disconnect()
+                    if (VpnState.connectedConfigId ==
+                            connectedConfigId ||
+                        VpnState.connectingConfigId ==
+                            connectedConfigId)
+                        disconnect()
+                    else connectedByUs = false
                     leaveAtMs = 0
                 }
                 Thread.sleep(2000)
@@ -91,14 +104,18 @@ class AutoConnectService : Service() {
     }
 
     private fun connectBest() {
-        val file = File(filesDir, "configs.txt")
-        if (!file.exists()) return
-        val configs = ConfigStore.deserializeAll(file.readText())
+        val configs = try {
+            SecureConfigStore.readConfigs(this)
+        } catch (e: Exception) { return }
             .filter { EngineRouter.isImplemented(
                 EngineRouter.engineFor(it.protocol)) }
         val best = BestPicker.pickBest(configs)
             ?: configs.firstOrNull() ?: return
+        // Without VPN permission a background service cannot
+        // establish a tunnel; don't pretend it connected.
+        if (android.net.VpnService.prepare(this) != null) return
         connectedByUs = true
+        connectedConfigId = best.id
         if (best.protocol == Protocol.OPENVPN) {
             OpenVpnEngine.connect(this, best) { }
         } else {
@@ -111,6 +128,7 @@ class AutoConnectService : Service() {
         startService(Intent(this, KavehVpnService::class.java)
             .setAction(KavehVpnService.ACTION_STOP))
         connectedByUs = false
+        connectedConfigId = null
     }
 
     companion object {

@@ -83,6 +83,7 @@ object Md4 {
 
 object Rc4 {
     fun crypt(key: ByteArray, data: ByteArray): ByteArray {
+        require(key.isNotEmpty()) { "RC4 key must not be empty" }
         val s = IntArray(256) { it }
         var j = 0
         for (i in 0..255) {
@@ -290,6 +291,11 @@ class MppeDirection(
         val encrypted = header and 0x1000 != 0
         val count = header and 0x0fff
         if (!encrypted) return frame.copyOfRange(2, frame.size)
+        // Duplicate/replayed packet: drop WITHOUT advancing the
+        // key schedule (advancing ~4095 steps desyncs the session).
+        if (packetsDone > 0 &&
+            count == ((packetsDone - 1) and 0xfff).toInt())
+            return null
         // Skip lost packets: advance key schedule to this count.
         var guard = 0
         while ((packetsDone and 0xfff).toInt() != count) {

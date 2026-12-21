@@ -141,6 +141,31 @@ object ProviderImport {
         return out
     }
 
+    /**
+     * Extra protocols beyond the OpenVPN zip / serverlist page,
+     * generated per host from the provider catalog (filled from
+     * official tutorials research 2026-12-20).
+     */
+    /**
+     * Base list + catalog extras. If the base fetch failed (empty
+     * base), extras must NOT turn the import into a fake success:
+     * Nord's fixed SOCKS list exists independently of its zip, so
+     * a failed zip download used to import SOCKS-only and report
+     * success. Empty base = honest error, no configs.
+     */
+    fun withExtras(base: List<ServerConfig>,
+                   extra: List<ServerConfig>,
+                   baseError: String):
+            Pair<List<ServerConfig>, String> =
+        if (base.isEmpty()) emptyList<ServerConfig>() to baseError
+        else (base + extra) to ""
+
+    fun extraProtocolConfigs(providerId: String,
+                             base: List<ServerConfig>,
+                             username: String,
+                             password: String): List<ServerConfig> =
+        ProviderCatalog.extraConfigs(providerId, base, username, password)
+
     /** Surfshark: location list is behind account login (not public),
      *  so bulk fetch is honestly impossible; user enters one host like
      *  at-vie.prod.surfshark.com with MANUAL credentials. */
@@ -157,6 +182,24 @@ object ProviderImport {
             countryCode = m.groupValues[1].uppercase(),
             params = mapOf("username" to username, "password" to password,
                 "transport" to "udp"))
+    }
+
+    /** Windscribe: config generator is behind account login, so
+     *  like Surfshark the user enters one *.windscribe.com host
+     *  with the OpenVPN credentials from the generator page. */
+    fun windscribeManual(host: String, username: String,
+                         password: String): List<ServerConfig> {
+        val h = host.trim().lowercase()
+        if (Regex("""^[a-z0-9-]+\.windscribe\.com$""")
+                .matchEntire(h) == null) return emptyList()
+        val label = h.substringBefore('.')
+        fun cfg(port: Int, transport: String) = ServerConfig(
+            id = "windscribe-$h-$transport", name = label,
+            protocol = Protocol.OPENVPN, host = h, port = port,
+            group = "Windscribe", city = label,
+            params = mapOf("username" to username,
+                "password" to password, "transport" to transport))
+        return listOf(cfg(1194, "udp"), cfg(443, "tcp"))
     }
 
     // Common city codes (PrivateVPN/Surfshark host prefixes).

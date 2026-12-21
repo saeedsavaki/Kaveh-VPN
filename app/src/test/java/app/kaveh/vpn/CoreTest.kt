@@ -253,6 +253,7 @@ class ShakeSwitchTest {
     @org.junit.Test fun twoStrongShakesTrigger() {
         val d = ShakeSwitch.Detector()
         org.junit.Assert.assertFalse(d.onSample(0, 3.0f, true))
+        org.junit.Assert.assertFalse(d.onSample(300, 1.0f, true))
         org.junit.Assert.assertTrue(d.onSample(600, 3.2f, true))
     }
     @org.junit.Test fun safeguards() {

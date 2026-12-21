@@ -15,10 +15,12 @@ object BestPicker {
     /** Fastest healthy config: full-connection results outrank handshake
      *  estimates; among same level, higher speed then lower ping wins. */
     fun pickBest(configs: List<ServerConfig>): ServerConfig? =
-        configs.filter { it.pingMs != null }
+        configs.filter { (it.pingMs ?: -1) >= 0 }
             .sortedWith(
                 compareByDescending<ServerConfig> { it.testLevel.ordinal }
-                    .thenByDescending { it.speedMbps ?: 0.0 }
+                    .thenByDescending {
+                        it.speedMbps?.takeIf { v -> v.isFinite() }
+                            ?: 0.0 }
                     .thenBy { it.pingMs ?: Long.MAX_VALUE }
             ).firstOrNull()
 
@@ -100,10 +102,10 @@ object SubscriptionInfoParser {
         }.toMap()
         if (map.isEmpty()) return null
         return SubscriptionInfo(
-            uploadBytes = map["upload"] ?: 0,
-            downloadBytes = map["download"] ?: 0,
-            totalBytes = map["total"] ?: 0,
-            expireEpochSec = map["expire"] ?: 0
+            uploadBytes = (map["upload"] ?: 0).coerceAtLeast(0),
+            downloadBytes = (map["download"] ?: 0).coerceAtLeast(0),
+            totalBytes = (map["total"] ?: 0).coerceAtLeast(0),
+            expireEpochSec = (map["expire"] ?: 0).coerceAtLeast(0)
         )
     }
 }
@@ -191,10 +193,12 @@ object UsageStats {
      *  in phase 2. */
     fun recordSession(cfg: ServerConfig, sessionBytes: Long,
                       sessionAvgMbps: Double?): ServerConfig {
+        val cleanAvg = sessionAvgMbps
+            ?.takeIf { it.isFinite() && it >= 0 }
         val newAvg = when {
-            sessionAvgMbps == null -> cfg.avgSpeedMbps
-            cfg.avgSpeedMbps == null -> sessionAvgMbps
-            else -> (cfg.avgSpeedMbps * cfg.sessions + sessionAvgMbps) /
+            cleanAvg == null -> cfg.avgSpeedMbps
+            cfg.avgSpeedMbps == null -> cleanAvg
+            else -> (cfg.avgSpeedMbps * cfg.sessions + cleanAvg) /
                 (cfg.sessions + 1)
         }
         return cfg.copy(
@@ -216,8 +220,12 @@ object UsageStats {
 object DeadCleanup {
     /** Dead = tested (level set by a test run) and no answer.
      *  Callers pass only configs that went through Test-all. */
-    fun deadConfigs(tested: List<ServerConfig>): List<ServerConfig> =
-        tested.filter { it.pingMs == null }
+    fun deadConfigs(tested: List<ServerConfig>,
+                    excludeIds: Set<String> = emptySet()):
+            List<ServerConfig> =
+        // excludeIds: infra-error configs (our core failed, not
+        // the server) must never be offered for deletion.
+        tested.filter { it.pingMs == null && it.id !in excludeIds }
 }
 
 // 9) Game mode -------------------------------------------------------------
@@ -310,20 +318,90 @@ object ShakeSwitch {
     /** Pure detector: feed (timestampMs, gForce, screenOn) samples. */
     class Detector {
         private var firstShakeAt: Long? = null
-        /** Returns true exactly when second strong shake lands. */
+        private var dipped = false
+        /** Returns true exactly when second strong shake lands.
+         *  Requires a dip below threshold between shakes, so one
+         *  long shake (many strong samples) cannot count as two. */
         fun onSample(nowMs: Long, gForce: Float, screenOn: Boolean): Boolean {
-            if (!screenOn || gForce < STRONG_SHAKE_G) return false
-            val first = firstShakeAt
-            return if (first != null && nowMs - first <= SHAKE_WINDOW_MS &&
-                nowMs - first > 250) {
-                firstShakeAt = null; true
-            } else {
-                firstShakeAt = nowMs; false
+            if (!screenOn) return false
+            if (gForce < STRONG_SHAKE_G) {
+                if (firstShakeAt != null) dipped = true
+                return false
             }
+            val first = firstShakeAt
+            return if (first != null && dipped &&
+                nowMs - first <= SHAKE_WINDOW_MS &&
+                nowMs - first > 250) {
+                firstShakeAt = null; dipped = false; true
+            } else if (first == null ||
+                nowMs - first > SHAKE_WINDOW_MS) {
+                firstShakeAt = nowMs; dipped = false; false
+            } else false
         }
     }
 
     fun listenerShouldRun(enabled: Boolean, connected: Boolean,
                           screenOn: Boolean): Boolean =
         enabled && connected && screenOn
+}
+
+/** Strict IP-literal validation (no DNS lookup). Used for the
+ *  DNS setting: a half-typed value must never be saved, because
+ *  VpnService.Builder.addDnsServer throws on invalid input. */
+object IpValidation {
+    fun isValidIp(s: String): Boolean = isValidIpv4(s) || isValidIpv6(s)
+
+    fun isValidIpv4(s: String): Boolean {
+        val parts = s.split('.')
+        if (parts.size != 4) return false
+        return parts.all { part ->
+            part.isNotEmpty() && part.length <= 3 &&
+                part.all { it.isDigit() } &&
+                (part.length == 1 || part[0] != '0') &&
+                (part.toIntOrNull() ?: 999) in 0..255
+        }
+    }
+
+    fun isValidIpv6(s: String): Boolean {
+        if (':' !in s) return false
+        if (s.count { it == ':' } > 7) return false
+        val halves = s.split("::")
+        if (halves.size > 2) return false
+        fun groups(part: String): List<String> =
+            if (part.isEmpty()) emptyList() else part.split(':')
+        val all = groups(halves[0]) +
+            (if (halves.size == 2) groups(halves[1]) else emptyList())
+        if (halves.size == 1 && all.size != 8 &&
+            !(all.size == 7 && isValidIpv4(all.last()))) return false
+        if (all.size > 8) return false
+        return all.withIndex().all { (i, g) ->
+            if (i == all.lastIndex && '.' in g) isValidIpv4(g)
+            else g.isNotEmpty() && g.length <= 4 &&
+                g.all { it in '0'..'9' || it in 'a'..'f' ||
+                    it in 'A'..'F' }
+        }
+    }
+}
+
+/** Background-ranking merge rule: the worker has no Xray core, so
+ *  for the Xray family its "test" is a plain TCP connect — that
+ *  must never overwrite a real Xray/full-connection ping, and a
+ *  failed probe must not erase a full-connection result. */
+object RankingMerge {
+    private val XRAY_FAMILY = setOf(
+        Protocol.VLESS, Protocol.VMESS, Protocol.TROJAN,
+        Protocol.SHADOWSOCKS, Protocol.HYSTERIA2)
+
+    fun isXrayFamily(p: Protocol): Boolean = p in XRAY_FAMILY
+
+    fun merge(cfg: ServerConfig, r: HandshakeResult): ServerConfig =
+        when {
+            cfg.protocol in XRAY_FAMILY -> cfg
+            r.infraError -> cfg
+            r.ok -> cfg.copy(pingMs = r.ms,
+                testLevel = TestLevel.HANDSHAKE)
+            cfg.testLevel == TestLevel.FULL_CONNECTION -> cfg
+            else -> cfg.copy(pingMs = null,
+                testLevel = TestLevel.NONE)
+        }
 }

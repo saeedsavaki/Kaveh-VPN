@@ -10,26 +10,61 @@ object XrayConfigBuilder {
     private fun esc(s: String): String =
         s.replace("\\", "\\\\").replace("\"", "\\\"")
 
+    /** Blank param = absent. VMess links routinely carry
+     *  "net":""/"sni":""/"scy":"" — emitting them verbatim gave
+     *  Xray "network":"" and the core refused the config. */
+    private fun Map<String, String>.nb(key: String): String? =
+        this[key]?.trim()?.takeIf { it.isNotEmpty() }
+
     fun build(config: ServerConfig, socksPort: Int = 10808,
               fragment: Boolean = false, mux: Boolean = false,
-              iranDirect: Boolean = true): String {
-        val outbound = outboundJson(config, mux)
+              iranDirect: Boolean = true, noise: Boolean = false,
+              sharing: Boolean = false,
+              dnsServer: String = "1.1.1.1",
+              chain: ServerConfig? = null): String {
+        // Proxy chain: main outbound dials through the chain
+        // outbound (dialerProxy). Fragment, if on, applies to the
+        // chain hop instead of the main one.
+        val outbound = outboundJson(config, mux,
+            dialerTag = when {
+                chain != null -> "chain"
+                fragment || noise -> "fragment"
+                else -> null
+            })
+        val chainOut = if (chain != null) ",\n            " +
+            outboundJson(chain, mux,
+                dialerTag = if (fragment || noise) "fragment"
+                    else null)
+                .replaceFirst("\"tag\": \"proxy\"",
+                    "\"tag\": \"chain\"")
+            else ""
         val routing = if (iranDirect) """
             "routing": {"domainStrategy": "IPIfNonMatch", "rules": [
               {"type": "field", "domain": ["geosite:category-ir"], "outboundTag": "direct"},
               {"type": "field", "ip": ["geoip:ir", "geoip:private"], "outboundTag": "direct"}
             ]},
         """.trimIndent() else ""
-        val fragmentOut = if (fragment) """,
+        // Fragment + noise live on a freedom outbound that the proxy
+        // outbound dials through (sockopt dialerProxy). Without the
+        // dialerProxy link the fragment outbound is dead weight and
+        // fragmenting silently does nothing (audit bug 2026-12-20).
+        val noiseJson = if (noise)
+            """, "noises": [{"type": "rand", "packet": "10-20",
+               "delay": "10-20"}]""" else ""
+        val fragmentOut = if (fragment || noise) """,
             {"tag": "fragment", "protocol": "freedom",
              "settings": {"fragment": {"packets": "tlshello",
-               "length": "10-20", "interval": "10-20"}}}
+               "length": "10-20", "interval": "10-20"}$noiseJson}}
         """.trimIndent() else ""
         return """
         {
           "log": {"loglevel": "warning"},
+          "dns": {"servers": ["${esc(
+              if (IpValidation.isValidIp(dnsServer.trim()))
+                  dnsServer.trim() else "1.1.1.1")}", "localhost"]},
           "inbounds": [
-            {"tag": "socks", "port": $socksPort, "listen": "127.0.0.1",
+            {"tag": "socks", "port": $socksPort,
+             "listen": "${if (sharing) "0.0.0.0" else "127.0.0.1"}",
              "protocol": "socks", "settings": {"udp": true}},
             {"tag": "tun", "protocol": "tun",
              "settings": {"name": "kaveh-tun", "MTU": 1500}}
@@ -38,73 +73,107 @@ object XrayConfigBuilder {
           "outbounds": [
             $outbound,
             {"tag": "direct", "protocol": "freedom"},
-            {"tag": "block", "protocol": "blackhole"}$fragmentOut
+            {"tag": "block", "protocol": "blackhole"}$fragmentOut$chainOut
           ]
         }
         """.trimIndent()
     }
 
-    private fun streamSettings(c: ServerConfig): String {
+    private fun streamSettings(c: ServerConfig,
+                               dialerTag: String? = null): String {
         val p = c.params
-        val net = p["type"] ?: p["net"] ?: "tcp"
-        val security = p["security"] ?: if (p["tls"] == "tls") "tls" else "none"
-        val sni = p["sni"] ?: p["host"] ?: c.host
+        val net = (p.nb("type") ?: p.nb("net") ?: "tcp").lowercase()
+        // Hysteria2 is always TLS (QUIC); links rarely say security=tls.
+        val security = p.nb("security")?.lowercase() ?: when {
+            p.nb("tls") == "tls" -> "tls"
+            c.protocol == Protocol.HYSTERIA2 -> "tls"
+            else -> "none"
+        }
+        val sni = p.nb("sni") ?: p.nb("host") ?: c.host
         val parts = mutableListOf(""""network": "${esc(net)}"""")
         if (security == "tls" || security == "reality") {
             parts += """"security": "$security""""
             if (security == "tls") {
                 parts += """"tlsSettings": {"serverName": "${esc(sni)}",
-                    "allowInsecure": ${p["allowInsecure"] == "1"}}"""
+                    "allowInsecure": ${p["allowInsecure"] == "1" ||
+                        p["insecure"] == "1"},
+                    "alpn": [${if (c.protocol == Protocol.HYSTERIA2)
+                        "\"h3\"" else "\"h2\", \"http/1.1\""}]}}"""
             } else {
                 parts += """"realitySettings": {"serverName": "${esc(sni)}",
-                    "publicKey": "${esc(p["pbk"] ?: "")}",
-                    "shortId": "${esc(p["sid"] ?: "")}",
-                    "fingerprint": "${esc(p["fp"] ?: "chrome")}"}"""
+                    "publicKey": "${esc(p.nb("pbk") ?: "")}",
+                    "shortId": "${esc(p.nb("sid") ?: "")}",
+                    "fingerprint": "${esc(p.nb("fp") ?: "chrome")}"}"""
             }
         }
         when (net) {
-            "ws" -> parts += """"wsSettings": {"path": "${esc(p["path"] ?: "/")}",
-                "headers": {"Host": "${esc(p["host"] ?: c.host)}"}}"""
+            "ws" -> parts += """"wsSettings": {"path": "${esc(p.nb("path") ?: "/")}",
+                "headers": {"Host": "${esc(p.nb("host") ?: c.host)}"}}"""
             "grpc" -> parts += """"grpcSettings":
-                {"serviceName": "${esc(p["serviceName"] ?: "")}"}"""
+                {"serviceName": "${esc(p.nb("serviceName") ?: "")}"}"""
             "xhttp" -> parts += """"xhttpSettings":
-                {"path": "${esc(p["path"] ?: "/")}", "host": "${esc(p["host"] ?: c.host)}"}"""
+                {"path": "${esc(p.nb("path") ?: "/")}", "host": "${esc(p.nb("host") ?: c.host)}"}"""
         }
+        if (dialerTag != null)
+            parts += """"sockopt": {"dialerProxy": "$dialerTag"}"""
         return "{${parts.joinToString(",")}}"
     }
 
-    private fun outboundJson(c: ServerConfig, mux: Boolean): String {
+    /** SOCKS/HTTP credentials: userinfo in link or manual fields. */
+    private fun authUsersJson(c: ServerConfig): String {
+        val p = c.params
+        val user = p["username"] ?: p["userinfo"]
+            ?.substringBefore(':') ?: ""
+        val pass = p["password"] ?: p["userinfo"]
+            ?.substringAfter(':', "") ?: ""
+        if (user.isBlank()) return ""
+        return """, "users": [{"user": "${esc(user)}",
+            "pass": "${esc(pass)}"}]"""
+    }
+
+    private fun dialerJson(c: ServerConfig, dialerTag: String?): String =
+        if (dialerTag == null) ""
+        else ", \"streamSettings\": " + streamSettings(c, dialerTag)
+
+    private fun outboundJson(c: ServerConfig, mux: Boolean,
+                             dialerTag: String? = null): String {
         val p = c.params
         val muxJson = if (mux) """, "mux": {"enabled": true, "concurrency": 8}""" else ""
         return when (c.protocol) {
             Protocol.VLESS -> """{"tag": "proxy", "protocol": "vless",
                 "settings": {"vnext": [{"address": "${esc(c.host)}", "port": ${c.port},
                   "users": [{"id": "${esc(p["userinfo"] ?: "")}",
-                    "encryption": "${esc(p["encryption"] ?: "none")}",
-                    "flow": "${esc(p["flow"] ?: "")}"}]}]},
-                "streamSettings": ${streamSettings(c)}$muxJson}"""
+                    "encryption": "${esc(p.nb("encryption") ?: "none")}"${
+                        if (p["flow"].isNullOrBlank()) ""
+                        else ", \"flow\": \"${esc(p["flow"]!!)}\""}}}]}]},
+                "streamSettings": ${streamSettings(c, dialerTag)}$muxJson}"""
             Protocol.VMESS -> """{"tag": "proxy", "protocol": "vmess",
                 "settings": {"vnext": [{"address": "${esc(c.host)}", "port": ${c.port},
                   "users": [{"id": "${esc(p["id"] ?: "")}",
                     "alterId": ${p["aid"]?.toIntOrNull() ?: 0},
-                    "security": "${esc(p["scy"] ?: "auto")}"}]}]},
-                "streamSettings": ${streamSettings(c)}$muxJson}"""
+                    "security": "${esc(p.nb("scy") ?: "auto")}"}]}]},
+                "streamSettings": ${streamSettings(c, dialerTag)}$muxJson}"""
             Protocol.TROJAN -> """{"tag": "proxy", "protocol": "trojan",
                 "settings": {"servers": [{"address": "${esc(c.host)}", "port": ${c.port},
                   "password": "${esc(p["userinfo"] ?: "")}"}]},
-                "streamSettings": ${streamSettings(c)}$muxJson}"""
+                "streamSettings": ${streamSettings(c, dialerTag)}$muxJson}"""
             Protocol.SHADOWSOCKS -> """{"tag": "proxy", "protocol": "shadowsocks",
                 "settings": {"servers": [{"address": "${esc(c.host)}", "port": ${c.port},
-                  "method": "${esc(p["method"] ?: "aes-256-gcm")}",
-                  "password": "${esc(p["password"] ?: "")}"}]}$muxJson}"""
+                  "method": "${esc(p.nb("method") ?: "aes-256-gcm")}",
+                  "password": "${esc(p["password"] ?: "")}"}]}$muxJson${
+                    if (dialerTag != null)
+                        ", \"streamSettings\": " +
+                        streamSettings(c, dialerTag) else ""}}"""
             Protocol.SOCKS -> """{"tag": "proxy", "protocol": "socks",
-                "settings": {"servers": [{"address": "${esc(c.host)}", "port": ${c.port}}]}}"""
+                "settings": {"servers": [{"address": "${esc(c.host)}",
+                  "port": ${c.port}${authUsersJson(c)}}]}${dialerJson(c, dialerTag)}}"""
             Protocol.HTTP -> """{"tag": "proxy", "protocol": "http",
-                "settings": {"servers": [{"address": "${esc(c.host)}", "port": ${c.port}}]}}"""
+                "settings": {"servers": [{"address": "${esc(c.host)}",
+                  "port": ${c.port}${authUsersJson(c)}}]}${dialerJson(c, dialerTag)}}"""
             Protocol.HYSTERIA2 -> """{"tag": "proxy", "protocol": "hysteria2",
                 "settings": {"servers": [{"address": "${esc(c.host)}", "port": ${c.port},
                   "password": "${esc(p["userinfo"] ?: "")}"}]},
-                "streamSettings": ${streamSettings(c)}}"""
+                "streamSettings": ${streamSettings(c, dialerTag)}}"""
             Protocol.WIREGUARD, Protocol.AMNEZIAWG -> {
                 val reserved = p["reserved"]?.split(',')
                     ?.mapNotNull { it.trim().toIntOrNull() } ?: emptyList()
@@ -121,14 +190,25 @@ object XrayConfigBuilder {
                 }
                 val amnJson = if (amn.isEmpty()) ""
                     else ", " + amn.joinToString(",")
+                // wireguard:// links carry the private key as
+                // userinfo; .conf imports use privateKey. Query
+                // keys may be publickey/presharedkey (lowercase).
+                val secretKey = p.nb("privateKey") ?: p.nb("userinfo") ?: ""
+                val peerKey = p.nb("publicKey") ?: p.nb("publickey") ?: ""
+                val psk = p.nb("presharedKey") ?: p.nb("presharedkey")
+                val pskJson = if (psk != null)
+                    ", \"preSharedKey\": \"${esc(psk)}\"" else ""
+                val endpoint = if (':' in c.host)
+                    "[${c.host}]:${c.port}" else "${c.host}:${c.port}"
                 """{"tag": "proxy",
                 "protocol": "wireguard",
-                "settings": {"secretKey": "${esc(p["privateKey"] ?: "")}",
-                  "address": ["${esc(p["address"]?.substringBefore(',') ?: "172.16.0.2/32")}"],
-                  "peers": [{"publicKey": "${esc(p["publicKey"] ?: "")}",
-                    "endpoint": "${esc(c.host)}:${c.port}",
+                "settings": {"secretKey": "${esc(secretKey)}",
+                  "address": ["${esc(p.nb("address")?.substringBefore(',')?.trim() ?: "172.16.0.2/32")}"],
+                  "peers": [{"publicKey": "${esc(peerKey)}"$pskJson,
+                    "endpoint": "${esc(endpoint)}",
                     "allowedIPs": ["0.0.0.0/0", "::/0"]}],
-                  "mtu": 1280$reservedJson$amnJson}}"""
+                  "mtu": ${p.nb("mtu")?.toIntOrNull()
+                      ?.takeIf { it in 576..9000 } ?: 1280}$reservedJson$amnJson}}"""
             }
             else -> """{"tag": "proxy", "protocol": "freedom"}"""
         }

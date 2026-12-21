@@ -12,3 +12,6 @@ app/src/main/jniLibs/**/*.so
 build-env.sh
 seed-loop.sh
 icon-preview.png
+*.jks
+*.keystore
+keystore.properties

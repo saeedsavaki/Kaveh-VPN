@@ -8,14 +8,12 @@ import androidx.work.NetworkType
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
-import app.kaveh.vpn.core.ConfigStore
 import app.kaveh.vpn.core.HandshakeTester
-import app.kaveh.vpn.core.TestLevel
+import app.kaveh.vpn.core.RankingMerge
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.withContext
-import java.io.File
 import java.util.concurrent.TimeUnit
 
 /**
@@ -30,26 +28,36 @@ class RankingWorker(context: Context, params: WorkerParameters) :
 
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
         try {
-            val file = File(applicationContext.filesDir, "configs.txt")
-            if (!file.exists()) return@withContext Result.success()
-            val configs = ConfigStore.deserializeAll(file.readText())
+            val configs = SecureConfigStore
+                .readConfigs(applicationContext)
             if (configs.isEmpty()) return@withContext Result.success()
             // Cap work per run for battery: test at most 200 configs,
-            // previously-responsive ones first.
-            val toTest = configs.sortedByDescending { it.pingMs != null }
+            // previously-responsive ones first. Xray-family configs
+            // are skipped: without the core their probe is a plain
+            // TCP connect, which must not overwrite a real Xray
+            // ping (or erase it with null on failure).
+            val toTest = configs
+                .filter { !RankingMerge.isXrayFamily(it.protocol) }
+                .sortedByDescending { it.pingMs != null }
                 .take(200)
+            val sem = kotlinx.coroutines.sync.Semaphore(8)
             val tested = toTest.map { cfg ->
                 async {
+                    sem.acquire()
+                    try {
                     val r = HandshakeTester.test(cfg, timeoutMs = 3000)
-                    if (r.ok) cfg.copy(pingMs = r.ms,
-                        testLevel = TestLevel.HANDSHAKE)
-                    else cfg.copy(pingMs = null,
-                        testLevel = TestLevel.NONE)
+                    RankingMerge.merge(cfg, r)
+                    } finally { sem.release() }
                 }
             }.awaitAll()
             val byId = tested.associateBy { it.id }
-            val merged = configs.map { byId[it.id] ?: it }
-            file.writeText(ConfigStore.serializeAll(merged))
+            // Re-read before writing so configs the user deleted or
+            // added during the run are not resurrected/lost.
+            val current = SecureConfigStore
+                .readConfigs(applicationContext)
+                .ifEmpty { configs }
+            val merged = current.map { byId[it.id] ?: it }
+            SecureConfigStore.writeConfigs(applicationContext, merged)
             Result.success()
         } catch (e: Exception) {
             Result.retry()

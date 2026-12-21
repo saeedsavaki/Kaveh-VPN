@@ -65,8 +65,13 @@ object OpenVpnProfile {
         else buildString {
             appendLine("client")
             appendLine("dev tun")
-            appendLine("proto ${config.params["transport"] ?: "udp"}")
-            appendLine("remote ${config.host} ${config.port}")
+            val transport = (config.params["transport"] ?: "udp")
+                .lowercase()
+            appendLine("proto $transport")
+            // remote host port [proto]: explicit transport arg so
+            // TCP profiles cannot silently fall back to UDP.
+            appendLine("remote ${config.host} ${config.port}" +
+                if (transport == "tcp") " tcp" else "")
             appendLine("resolv-retry infinite")
             appendLine("nobind")
             appendLine("persist-key")

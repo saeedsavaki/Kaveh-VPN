@@ -85,6 +85,16 @@ object Providers {
             protocols = listOf(Protocol.OPENVPN),
             enabledByDefault = false
         ),
+        ProviderProfile(
+            id = "windscribe", displayName = "Windscribe",
+            credentialKind = CredentialKind.MANUAL,
+            serverListSource = "OpenVPN config generator behind account " +
+                "login (not public); host like fra-123.windscribe.com",
+            hostPatternNote = "OpenVPN username/password from " +
+                "windscribe.com/getconfig/openvpn (not account password)",
+            protocols = listOf(Protocol.OPENVPN),
+            enabledByDefault = false
+        ),
     )
 
     fun enabled(): List<ProviderProfile> = all.filter { it.enabledByDefault }

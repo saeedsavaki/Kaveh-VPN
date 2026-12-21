@@ -63,7 +63,8 @@ object ConfigStore {
 
     fun deserializeAll(text: String): List<ServerConfig> =
         text.lineSequence().filter { it.isNotBlank() }
-            .mapNotNull { deserialize(it) }.toList()
+            .mapNotNull { deserialize(it) }
+            .distinctBy { it.id }.toList()
 }
 
 /** Emoji flag from ISO country code (complete flags, never placeholders).
@@ -74,5 +75,43 @@ object Flags {
         if (cc.length != 2 || !cc.all { it in 'A'..'Z' }) return ""
         return cc.map { Character.toChars(0x1F1E6 + (it - 'A')) }
             .joinToString("") { String(it) }
+    }
+}
+
+/** Merge incoming configs into the existing list by id.
+ *  Re-importing a provider with a different account produces the
+ *  same ids with new credentials — the new copy must WIN (old
+ *  dedupe-by-id silently kept the old credentials), while stats
+ *  recorded against the config (ping/speed/usage) survive. */
+object ConfigMerge {
+    data class Result(val configs: List<ServerConfig>,
+                      val added: Int, val updated: Int)
+
+    fun merge(existing: List<ServerConfig>,
+              incoming: List<ServerConfig>): Result {
+        val byId = existing.associateBy { it.id }.toMutableMap()
+        var added = 0; var updated = 0
+        for (cfg in incoming.distinctBy { it.id }) {
+            val old = byId[cfg.id]
+            if (old == null) { byId[cfg.id] = cfg; added++ }
+            else {
+                byId[cfg.id] = cfg.copy(
+                    pingMs = cfg.pingMs ?: old.pingMs,
+                    speedMbps = cfg.speedMbps ?: old.speedMbps,
+                    testLevel = if (cfg.testLevel != TestLevel.NONE)
+                        cfg.testLevel else old.testLevel,
+                    usedBytes = old.usedBytes,
+                    avgSpeedMbps = old.avgSpeedMbps,
+                    sessions = old.sessions)
+                updated++
+            }
+        }
+        // Keep existing order, append genuinely new at the end.
+        val existingIds = existing.map { it.id }.toSet()
+        val merged = existing.map { byId[it.id] ?: it } +
+            incoming.distinctBy { it.id }
+                .filter { it.id !in existingIds }
+                .map { byId[it.id] ?: it }
+        return Result(merged.distinctBy { it.id }, added, updated)
     }
 }

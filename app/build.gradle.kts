@@ -1,3 +1,6 @@
+import java.io.File
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -12,16 +15,58 @@ android {
         applicationId = "app.kaveh.vpn"
         minSdk = 26
         targetSdk = 34
-        versionCode = 4
-        versionName = "0.1-beta"
-        // Phase 1 targets arm64 (primary). Xray AAR ships other ABIs too;
-        // filtering keeps the APK light (Xray light decision).
-        ndk { abiFilters += "arm64-v8a" }
+        // Base versionCode; per-ABI splits override it below as
+        // base * 10 + abiCode (armeabi-v7a = 51, arm64-v8a = 52).
+        versionCode = 6
+        versionName = "0.2-beta"
+        // Only these two ABIs ship; keeps x86/x86_64 native libs (from the
+        // Xray/OpenVPN AARs) out of the universal APK.
+        ndk { abiFilters += listOf("armeabi-v7a", "arm64-v8a") }
     }
 
+    // Three APKs: armeabi-v7a + arm64-v8a splits (each light, own native
+    // libs only) + universal APK carrying both ABIs (Saeid asked for all).
+    splits {
+        abi {
+            isEnable = true
+            reset()
+            include("armeabi-v7a", "arm64-v8a")
+            isUniversalApk = true
+        }
+    }
+
+    // Release signing: dedicated keystore OUTSIDE the repo
+    // (~/workspace/kaveh-signing/, git-ignored, never committed).
+    // Debug-signed APKs triggered Android "unsafe app" warnings.
+    signingConfigs {
+        create("release") {
+            val propsFile = File(
+                System.getenv("HOME") ?: System.getProperty("user.home"),
+                "workspace/kaveh-signing/keystore.properties")
+            if (propsFile.exists()) {
+                val props = Properties()
+                propsFile.inputStream().use { props.load(it) }
+                storeFile = File(props.getProperty("storeFile"))
+                storePassword = props.getProperty("storePassword")
+                keyAlias = props.getProperty("keyAlias")
+                keyPassword = props.getProperty("keyPassword")
+            }
+        }
+    }
+    lint {
+        // lint-gradle artifact is not in the offline local cache;
+        // vital lint would fail the release build for infra
+        // reasons, not code reasons.
+        checkReleaseBuilds = false
+    }
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro")
+            signingConfig = signingConfigs.getByName("release")
         }
     }
     compileOptions {
@@ -37,6 +82,21 @@ android {
         // Legacy packaging compresses libgojni.so inside the APK
         // (extracted at install) — much smaller download size.
         jniLibs.useLegacyPackaging = true
+    }
+}
+
+// Distinct versionCode per output: base (6) * 10 + abiCode.
+// Universal (no ABI filter) gets 60, lower than splits (61/62) so a
+// split APK update always wins over the universal one.
+val abiVersionCodes = mapOf("armeabi-v7a" to 1, "arm64-v8a" to 2)
+androidComponents {
+    onVariants { variant ->
+        variant.outputs.forEach { output ->
+            val abi = output.filters
+                .firstOrNull { it.filterType.name == "ABI" }?.identifier
+            val abiCode = abiVersionCodes[abi] ?: 0
+            output.versionCode.set(6 * 10 + abiCode)
+        }
     }
 }
 

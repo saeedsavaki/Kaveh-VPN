@@ -1,8 +1,6 @@
 package app.kaveh.vpn.core
 
 import java.io.File
-import java.net.HttpURLConnection
-import java.net.URL
 import java.security.MessageDigest
 
 /**
@@ -49,19 +47,21 @@ object GeoUpdater {
      */
     fun checkAndUpdate(geoDir: File, currentTag: String): UpdateResult {
         return try {
-            val api = URL(
-                "https://api.github.com/repos/$REPO/releases/latest")
-            val conn = api.openConnection() as HttpURLConnection
-            conn.connectTimeout = 15_000
-            conn.readTimeout = 15_000
-            conn.setRequestProperty("User-Agent", "Kaveh")
-            conn.setRequestProperty("Accept",
-                "application/vnd.github+json")
-            val json = conn.inputStream.bufferedReader().readText()
+            // ResilientFetch: capped body, redirect credential
+            // rules, DoH fallback on filtered networks.
+            val api = ResilientFetch.request("GET",
+                "https://api.github.com/repos/$REPO/releases/latest",
+                mapOf("Accept" to "application/vnd.github+json"),
+                timeoutMs = 15_000)
+            val json = if (api.ok) api.text() ?: "" else ""
             val tag = parseLatestTag(json)
+                ?.takeIf { Regex("^[A-Za-z0-9._-]{1,64}$").matches(it) }
                 ?: return UpdateResult(false, null,
                     "نسخه جئو پیدا نشد؛ همون قبلی موند")
-            if (tag <= currentTag) {
+            val newer = (tag.toLongOrNull() ?: 0) >
+                (currentTag.toLongOrNull() ?: 0) ||
+                (tag.toLongOrNull() == null && tag > currentTag)
+            if (!newer) {
                 return UpdateResult(false, tag,
                     "جئو به‌روزه ($tag)")
             }
@@ -98,19 +98,17 @@ object GeoUpdater {
     }
 
     private fun download(url: String): ByteArray {
-        val conn = URL(url).openConnection() as HttpURLConnection
-        conn.connectTimeout = 20_000
-        conn.readTimeout = 60_000
-        conn.setRequestProperty("User-Agent", "Kaveh")
-        conn.instanceFollowRedirects = true
-        return conn.inputStream.use { it.readBytes() }
+        val r = ResilientFetch.fetch(url, timeoutMs = 60_000)
+        if (!r.ok) throw IllegalStateException(
+            "geo download HTTP ${r.httpCode}")
+        return r.bytes ?: throw IllegalStateException("geo empty")
     }
 
     /** Tag of geo files in [geoDir], or bundled tag if none. */
-    fun installedTag(geoDir: File): String {
+    fun installedTag(geoDir: File): String = try {
         val tagFile = File(geoDir, "tag.txt")
-        return if (tagFile.exists()) tagFile.readText().trim()
+        if (tagFile.exists()) tagFile.readText().trim()
             .ifBlank { BUNDLED_TAG }
         else BUNDLED_TAG
-    }
+    } catch (e: Exception) { BUNDLED_TAG }
 }

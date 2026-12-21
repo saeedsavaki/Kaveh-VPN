@@ -34,8 +34,8 @@ object Warp {
     )
 
     fun registrationBody(publicKeyB64: String, tosIso: String): String =
-        """{"key":"$publicKeyB64","install_id":"","fcm_token":"",""" +
-        """"tos":"$tosIso","model":"Android","serial_number":"",""" +
+        """{"key":"${ProviderExpiry.jsonEscape(publicKeyB64)}","install_id":"","fcm_token":"",""" +
+        """"tos":"${ProviderExpiry.jsonEscape(tosIso)}","model":"Android","serial_number":"",""" +
         """"locale":"en_US"}"""
 
     data class Registration(
@@ -49,8 +49,13 @@ object Warp {
             Regex(""""$name"\s*:\s*"([^"]*)"""").find(json)
                 ?.groupValues?.get(1)
         val peer = field("public_key") ?: return null
+        val peerBytes = try {
+            Base64.getDecoder().decode(peer)
+        } catch (e: Exception) { return null }
+        if (peerBytes.size != 32) return null
         val host = field("host") ?: "$ENDPOINT_HOST:2408"
-        val v4 = field("v4") ?: return null
+        val v4 = field("v4")?.takeIf { IpValidation.isValidIpv4(it) }
+            ?: return null
         val v6 = field("v6") ?: ""
         val clientId = field("client_id") ?: ""
         return Registration(peer, host, v4, v6, clientId)
@@ -63,7 +68,9 @@ object Warp {
     } catch (e: Exception) { emptyList() }
 
     fun buildConfig(reg: Registration, privateKeyB64: String,
-                    endpointIp: String, endpointPort: Int): ServerConfig {
+                    endpointIp: String, endpointPortIn: Int): ServerConfig {
+        val endpointPort = endpointPortIn
+            .takeIf { it in 1..65535 } ?: 2408
         val reserved = reservedBytes(reg.clientIdB64)
         val conf = buildString {
             appendLine("[Interface]")

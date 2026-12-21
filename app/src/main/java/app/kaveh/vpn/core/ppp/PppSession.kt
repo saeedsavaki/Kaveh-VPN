@@ -86,6 +86,11 @@ class PppSession(
     private var dns1: String? = null
     private var dns2: String? = null
     private var ipcpStarted = false
+    // Configure Nak/Reject loops from a hostile/broken peer must
+    // terminate, not spin resending forever (battery/DoS).
+    private var lcpConfigureRounds = 0
+    private var ipcpConfigureRounds = 0
+    private var ccpConfigureRounds = 0
 
     fun start() {
         lcpOptions = mutableListOf(
@@ -192,6 +197,9 @@ class PppSession(
             }
             2 -> { ourLcpAcked = true; maybeStartAuth() } // Ack
             3 -> { // Nak: adopt suggested MRU, resend
+                if (++lcpConfigureRounds > 10) {
+                    failAuth("LCP negotiation loop"); return
+                }
                 for ((type, value) in parseOptions(data)) {
                     if (type == 1 && value.size == 2) {
                         val mru = u16At(value, 0)
@@ -204,6 +212,9 @@ class PppSession(
                 sendLcpRequest()
             }
             4 -> { // Reject: drop those options, resend
+                if (++lcpConfigureRounds > 10) {
+                    failAuth("LCP negotiation loop"); return
+                }
                 val rejectedTypes = parseOptions(data).map { it.first }.toSet()
                 lcpOptions = lcpOptions.filter {
                     (it[0].toInt() and 0xff) !in rejectedTypes
@@ -268,6 +279,10 @@ class PppSession(
             PROTO_PAP -> {
                 val user = username.toByteArray(Charsets.UTF_8)
                 val pass = password.toByteArray(Charsets.UTF_8)
+                if (user.size > 255 || pass.size > 255) {
+                    failAuth("PAP username/password too long")
+                    return
+                }
                 val payload = byteArrayOf(user.size.toByte()) + user +
                     byteArrayOf(pass.size.toByte()) + pass
                 sendControl(PROTO_PAP, 1, nextId(), payload)
@@ -324,15 +339,20 @@ class PppSession(
                         .find(msg)?.groupValues?.get(1)
                     val peer = peerChallenge; val auth = authChallenge
                     val nt = ntResponse
-                    if (sValue != null && peer != null && auth != null &&
-                        nt != null) {
-                        val expected = MsChapV2.authenticatorResponse(
-                            password, nt, peer, auth, username)
-                        if (!expected.equals(sValue, ignoreCase = true)) {
-                            failAuth("MS-CHAPv2 authenticator response " +
-                                "mismatch (possible MITM)")
-                            return
-                        }
+                    // S= verification is mandatory: accepting a
+                    // bare Success lets a MITM fake the server.
+                    if (sValue == null || peer == null ||
+                        auth == null || nt == null) {
+                        failAuth("MS-CHAPv2 success without " +
+                            "authenticator response")
+                        return
+                    }
+                    val expected = MsChapV2.authenticatorResponse(
+                        password, nt, peer, auth, username)
+                    if (!expected.equals(sValue, ignoreCase = true)) {
+                        failAuth("MS-CHAPv2 authenticator response " +
+                            "mismatch (possible MITM)")
+                        return
                     }
                     val keys = nt?.let { MppeKeys(password, it) }
                     mppeKeys = keys
@@ -398,10 +418,14 @@ class PppSession(
                 if (ack) {
                     sendControl(PROTO_CCP, 2, id, data)
                     peerCcpAcked = true
-                    // We will receive MPPE from now on.
-                    mppeReceive = MppeDirection(
-                        mppeKeys!!.initialSessionKey(false, mppeKeyBits),
-                        mppeKeyBits, mppeStateless)
+                    // We will receive MPPE from now on. Set once:
+                    // a repeated Configure-Request must not reset
+                    // the coherency count / key schedule.
+                    if (mppeReceive == null) mppeReceive =
+                        MppeDirection(
+                            mppeKeys!!.initialSessionKey(
+                                false, mppeKeyBits),
+                            mppeKeyBits, mppeStateless)
                     checkCcpDone()
                 } else {
                     sendControl(PROTO_CCP, 4, id, data) // Reject
@@ -417,7 +441,10 @@ class PppSession(
                 }
                 checkCcpDone()
             }
-            3 -> { // Nak: adopt suggested bits and resend once
+            3 -> { // Nak: adopt suggested bits and resend
+                if (++ccpConfigureRounds > 5) {
+                    ccpDone = true; maybeStartIpcp(); return
+                }
                 for ((type, value) in parseOptions(data)) {
                     if (type == 18 && value.size == 4) {
                         mppeStateless = value[0].toInt() and 0x01 != 0
@@ -497,6 +524,9 @@ class PppSession(
             }
             2 -> { ourIpcpAcked = true; checkIpConfig() }
             3 -> { // Nak: adopt assigned IP/DNS
+                if (++ipcpConfigureRounds > 10) {
+                    failAuth("IPCP negotiation loop"); return
+                }
                 for ((type, value) in parseOptions(data)) {
                     if (value.size != 4) continue
                     when (type) {
@@ -508,6 +538,9 @@ class PppSession(
                 sendIpcpRequest()
             }
             4 -> { // Reject: drop DNS options if rejected, retry IP only
+                if (++ipcpConfigureRounds > 10) {
+                    failAuth("IPCP negotiation loop"); return
+                }
                 val rejected = parseOptions(data).map { it.first }.toSet()
                 if (129 in rejected) dns1 = null
                 if (131 in rejected) dns2 = null
@@ -531,7 +564,7 @@ class PppSession(
                 remoteIp = remoteIp,
                 dns1 = dns1?.takeIf { it != "0.0.0.0" },
                 dns2 = dns2?.takeIf { it != "0.0.0.0" },
-                mtu = minOf(peerMru, 1500),
+                mtu = peerMru.coerceIn(576, 1500),
             )
             ipConfig = cfg
             log("IPCP up: local=${cfg.localIp} remote=${cfg.remoteIp} " +
