@@ -2,11 +2,16 @@ package app.kaveh.vpn
 
 import app.kaveh.vpn.core.*
 import org.junit.Assert.*
+import org.junit.BeforeClass
 import org.junit.Test
 import java.util.Base64
 
 /** Regression tests for Saeid's 2026-12-20 live-test bugs + audit. */
 class BugfixTest {
+    companion object {
+        @BeforeClass @JvmStatic fun loadAssets() =
+            OfflineImportTest.loadAssets()
+    }
 
     // Bug 5: xudp basekey must be 32 bytes RawURL base64.
     @Test fun xudpKeyGeneratedValid() {
@@ -83,7 +88,11 @@ class BugfixTest {
             "hysteria2://pass@1.2.3.4:443?sni=example.com&insecure=1#H")!!
         val json = XrayConfigBuilder.build(cfg)
         assertTrue(json.contains("\"security\": \"tls\""))
-        assertTrue(json.contains("\"allowInsecure\": true"))
+        // Core 26.x removed allowInsecure (true = config refused);
+        // insecure=1 must NOT be emitted anymore.
+        assertFalse(json.contains("allowInsecure"))
+        assertTrue(json.contains("\"protocol\": \"hysteria\""))
+        assertTrue(json.contains("\"hysteriaSettings\""))
         assertTrue(json.contains("\"h3\""))
     }
 
@@ -107,14 +116,23 @@ class BugfixTest {
         assertTrue(json.contains("\"pass\": \"pass1\""))
     }
 
-    // Audit: sharing binds socks on 0.0.0.0, otherwise localhost.
+    // Audit: sharing binds socks on 0.0.0.0 ONLY with required
+    // credentials; without them it fails closed to localhost
+    // (unauthenticated LAN SOCKS + geoip:private direct exposed
+    // the local network).
     @Test fun sharingBindAddress() {
         val cfg = ConfigParser.parseLink(
             "vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443#A")!!
         assertTrue(XrayConfigBuilder.build(cfg)
             .contains("\"listen\": \"127.0.0.1\""))
         assertTrue(XrayConfigBuilder.build(cfg, sharing = true)
-            .contains("\"listen\": \"0.0.0.0\""))
+            .contains("\"listen\": \"127.0.0.1\""))
+        val shared = XrayConfigBuilder.build(cfg, sharing = true,
+            sharingUser = "kaveh", sharingPass = "s3cret")
+        assertTrue(shared.contains("\"listen\": \"0.0.0.0\""))
+        assertTrue(shared.contains("\"auth\": \"password\""))
+        assertTrue(shared.contains("\"user\": \"kaveh\""))
+        assertTrue(shared.contains("\"pass\": \"s3cret\""))
     }
 
     // Audit: blank flow omitted, real flow kept.
@@ -127,18 +145,6 @@ class BugfixTest {
             "vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443?flow=xtls-rprx-vision#A")!!
         assertTrue(XrayConfigBuilder.build(flow)
             .contains("xtls-rprx-vision"))
-    }
-
-    // WARP: registration parse + config shape still sane.
-    @Test fun warpFallbackConfigBuilds() {
-        val reg = Warp.Registration(Warp.PEER_PUBLIC_KEY,
-            "engage.cloudflareclient.com:2408",
-            "172.16.0.2", "2606:4700:110::2", "AAEC")
-        val cfg = Warp.buildConfig(reg, "privkey",
-            Warp.ENDPOINT_HOST, 2408)
-        assertEquals(Protocol.WIREGUARD, cfg.protocol)
-        assertTrue(cfg.isWarpGenerated)
-        assertEquals("0,1,2", cfg.params["reserved"])
     }
 
     // History city with tab cannot corrupt the file format.
@@ -184,12 +190,12 @@ class BugfixTest {
             .filter { it != Protocol.UNKNOWN }
             .map { HandshakeTester.testLabelFa(it) }
         // Xray family shares one label; others must be distinct.
-        assertTrue(labels.contains("هندشیک WireGuard"))
-        assertTrue(labels.contains("هندشیک IKE/IPsec"))
-        assertTrue(labels.contains("هندشیک OpenVPN"))
-        assertTrue(labels.contains("هندشیک SSTP (TLS+HTTP)"))
-        assertTrue(labels.contains("هندشیک OpenConnect (TLS+HTTPS)"))
-        assertTrue(labels.contains("هندشیک SOCKS5"))
+        assertTrue(labels.contains("پینگ WireGuard"))
+        assertTrue(labels.contains("پینگ L2TP"))
+        assertTrue(labels.contains("پینگ OpenVPN"))
+        assertTrue(labels.contains("پینگ SSTP"))
+        assertTrue(labels.contains("پینگ OpenConnect"))
+        assertTrue(labels.contains("پینگ SOCKS5"))
     }
 
     @Test fun ikePacketStructure() {
@@ -266,6 +272,10 @@ class BugfixTest {
 
 /** Saeid: provider import must allow picking ONE protocol. */
 class ProviderProtocolSelectionTest {
+    companion object {
+        @BeforeClass @JvmStatic fun loadAssets() =
+            OfflineImportTest.loadAssets()
+    }
 
     private fun cfg(proto: Protocol, host: String, port: Int,
                     transport: String? = null) = ServerConfig(
@@ -312,8 +322,12 @@ class ProviderProtocolSelectionTest {
     }
 
     @Test fun choicesMatchProviderCatalog() {
-        assertTrue(ProviderProtocolChoice.OPENCONNECT in
+        // Official PrivateVPN list has no OpenConnect hosts
+        // anymore (2026-12-21): choice would import zero.
+        assertFalse(ProviderProtocolChoice.OPENCONNECT in
             ProviderProtocolSelection.choicesFor("privatevpn"))
+        assertFalse(ProviderProtocolChoice.OPENVPN_TCP in
+            ProviderProtocolSelection.choicesFor("ipvanish"))
         assertTrue(ProviderProtocolChoice.L2TP in
             ProviderProtocolSelection.choicesFor("torguard"))
         assertFalse(ProviderProtocolChoice.L2TP in
@@ -378,9 +392,9 @@ class ServerFilterTest {
             .displayProtocolLabel)
         assertEquals("OpenVPN TCP", ovpn("tcp", 443)
             .displayProtocolLabel)
-        assertEquals("هندشیک OpenVPN UDP",
+        assertEquals("پینگ OpenVPN UDP",
             HandshakeTester.testLabelFa(ovpn("udp", 1194)))
-        assertEquals("هندشیک OpenVPN TCP",
+        assertEquals("پینگ OpenVPN TCP",
             HandshakeTester.testLabelFa(ovpn("tcp", 443)))
     }
 

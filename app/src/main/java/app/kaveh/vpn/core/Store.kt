@@ -61,6 +61,37 @@ object ConfigStore {
     fun serializeAll(list: List<ServerConfig>): String =
         list.joinToString("\n") { serialize(it) }
 
+    /** Storage packing: thousands of provider configs (Nord!)
+     *  repeat the same .ovpn CA/key text per config, so the
+     *  serialized store was tens of MB rewritten on every save.
+     *  GZIP before encryption collapses that repetition; the
+     *  marker keeps legacy uncompressed stores readable. */
+    private const val GZ_PREFIX = "KAVEHGZ1:"
+
+    fun packForStorage(list: List<ServerConfig>): String {
+        val raw = serializeAll(list).toByteArray(Charsets.UTF_8)
+        val out = java.io.ByteArrayOutputStream()
+        // Best-speed: saves happen on ping/import updates, and
+        // level 1 already collapses the repeated CA text ~10x.
+        val gz = object : java.util.zip.GZIPOutputStream(out) {
+            init { def.setLevel(java.util.zip.Deflater.BEST_SPEED) }
+        }
+        gz.use { it.write(raw) }
+        return GZ_PREFIX + Base64.getEncoder()
+            .encodeToString(out.toByteArray())
+    }
+
+    fun unpackFromStorage(text: String): List<ServerConfig> {
+        if (!text.startsWith(GZ_PREFIX))
+            return deserializeAll(text)
+        val gz = Base64.getDecoder()
+            .decode(text.removePrefix(GZ_PREFIX).trim())
+        val plain = java.util.zip.GZIPInputStream(
+            gz.inputStream()).readBytes()
+            .toString(Charsets.UTF_8)
+        return deserializeAll(plain)
+    }
+
     fun deserializeAll(text: String): List<ServerConfig> =
         text.lineSequence().filter { it.isNotBlank() }
             .mapNotNull { deserialize(it) }

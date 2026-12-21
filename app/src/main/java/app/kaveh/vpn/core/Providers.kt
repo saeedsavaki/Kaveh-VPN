@@ -6,9 +6,15 @@ package app.kaveh.vpn.core
  * the UI label MUST say so, otherwise users type their account email
  * where service credentials are required and it fails.
  *
- * Open choice (Saeid, pending): PrivateVPN+PIA first vs all four.
- * Mechanism supports either; default enabled = PrivateVPN + PIA.
+ * Default enabled = PrivateVPN + PIA + IPVanish (account
+ * credentials); the rest are available in the same form.
  * No account has been live-tested yet.
+ *
+ * Server lists ship inside the APK (ProviderCatalog bundled
+ * snapshot 2026-12-21) so import works with no other VPN from a
+ * filtered network; the official URLs below are only the
+ * optional online refresh source. Surfshark/Windscribe lists
+ * are behind login, so they stay manual-host (already offline).
  */
 enum class CredentialKind(val labelFa: String, val labelEn: String) {
     ACCOUNT("یوزر/پسورد حساب", "Account username / password"),
@@ -24,7 +30,9 @@ data class ProviderProfile(
     val hostPatternNote: String,
     val protocols: List<Protocol>,
     val enabledByDefault: Boolean,
-    val needs2faField: Boolean = true,
+    // Saeid removed the 2FA field (2026-12-21): no provider
+    // form asks for a 2FA code anymore.
+    val needs2faField: Boolean = false,
 )
 
 object Providers {
@@ -32,48 +40,52 @@ object Providers {
         ProviderProfile(
             id = "privatevpn", displayName = "PrivateVPN",
             credentialKind = CredentialKind.ACCOUNT,
-            serverListSource = "https://privatevpn.com/serverlist/",
-            hostPatternNote = "*.pvdata.host OpenVPN 1194 UDP/443 TCP, SOCKS5 1080, " +
-                "HTTP 8080; OpenConnect *.ipdatafone.net",
+            serverListSource = "Bundled catalog 2026-12-21 (83 hosts); refresh: https://privatevpn.com/serverlist/",
+            hostPatternNote = "*.pvdata.host OpenVPN 1194 UDP/443 TCP, L2TP/IPsec, " +
+                "SOCKS5 1080, HTTP 8080. OpenConnect *.ipdatafone.net list is " +
+                "not on the official page anymore (checked 2026-12-21), so " +
+                "OpenConnect currently imports 0.",
             protocols = listOf(Protocol.OPENVPN, Protocol.OPENCONNECT,
-                Protocol.SOCKS, Protocol.HTTP),
+                Protocol.L2TP, Protocol.SOCKS, Protocol.HTTP),
             enabledByDefault = true
         ),
         ProviderProfile(
             id = "pia", displayName = "PIA",
             credentialKind = CredentialKind.ACCOUNT,
-            serverListSource = "PIA public .ovpn files (openvpn.zip), *.privacy.network",
-            hostPatternNote = "OpenVPN UDP/TCP from official .ovpn bundle",
+            serverListSource = "Bundled catalog 2026-12-21 (166 hosts); refresh: PIA openvpn.zip + openvpn-tcp.zip",
+            hostPatternNote = "OpenVPN UDP 1198 / TCP 502, *.privacy.network",
             protocols = listOf(Protocol.OPENVPN),
             enabledByDefault = true
         ),
         ProviderProfile(
             id = "ipvanish", displayName = "IPVanish",
             credentialKind = CredentialKind.ACCOUNT,
-            serverListSource = "https://configs.ipvanish.com/configs/configs.zip " +
-                "(public all-servers OpenVPN configs)",
-            hostPatternNote = "OpenVPN bulk import from official configs zip",
+            serverListSource = "Bundled catalog 2026-12-21 (3619 hosts); " +
+                "refresh: https://configs.ipvanish.com/configs/configs.zip",
+            hostPatternNote = "OpenVPN UDP 443 only in official bundle (no TCP list published)",
             protocols = listOf(Protocol.OPENVPN),
             enabledByDefault = true
         ),
         ProviderProfile(
             id = "torguard", displayName = "TorGuard",
             credentialKind = CredentialKind.SERVICE,
-            serverListSource = "https://torguard.net/downloads/OpenVPN-TCP-Linux.zip " +
-                "and OpenVPN-UDP-Linux.zip (public)",
+            serverListSource = "Bundled catalog 2026-12-21 (52 hosts); refresh: " +
+                "torguard.net OpenVPN-TCP/UDP-Linux zips",
             hostPatternNote = "VPN service credentials separate from website login " +
                 "(client area; username may need @torguard). WireGuard only via " +
-                "config generator behind login, so OpenVPN bulk import only.",
-            protocols = listOf(Protocol.OPENVPN),
+                "config generator behind login. OpenVPN UDP/TCP 1195 plus " +
+                "OpenConnect/L2TP/SSTP on the same hosts.",
+            protocols = listOf(Protocol.OPENVPN, Protocol.OPENCONNECT,
+                Protocol.L2TP, Protocol.SSTP),
             enabledByDefault = false
         ),
         ProviderProfile(
             id = "nordvpn", displayName = "NordVPN",
             credentialKind = CredentialKind.SERVICE,
-            serverListSource = "Nord public .ovpn archive (ovpn.zip), e.g. de978.nordvpn.com",
+            serverListSource = "Bundled catalog 2026-12-21 (7671 servers); refresh: Nord ovpn.zip",
             hostPatternNote = "Service credentials from Nord Account > Manual setup; " +
-                "OpenVPN UDP 1194 / TCP 443",
-            protocols = listOf(Protocol.OPENVPN),
+                "OpenVPN UDP/TCP remote IP ports 1231-1234, SOCKS5 1080",
+            protocols = listOf(Protocol.OPENVPN, Protocol.SOCKS),
             enabledByDefault = false
         ),
         ProviderProfile(

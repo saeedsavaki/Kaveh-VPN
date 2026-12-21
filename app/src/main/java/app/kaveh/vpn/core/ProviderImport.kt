@@ -15,12 +15,28 @@ package app.kaveh.vpn.core
  * Credentials are applied to every imported config. City only in UI:
  * where the source has no city (PIA/Nord), display the server host
  * label, never a country name.
+ *
+ * OFFLINE IMPORT (Saeid 2026-12-21): the list domains above are
+ * filtered in Iran, so the default import builds configs from the
+ * bundled static catalog in [ProviderCatalog] (official lists
+ * snapshotted 2026-12-21) + the user's own username/password.
+ * No fetch, and credentials never leave the phone for import.
+ * [fetchOnlineConfigs] is the optional refresh; if it fails the
+ * bundled import still works. ResilientFetch.fetch serves the
+ * bundled bytes for these exact list URLs so the current UI
+ * import flow works offline with no UI change.
  */
 object ProviderImport {
 
+    const val PRIVATEVPN_LIST_URL =
+        "https://privatevpn.com/serverlist/"
+
     val zipUrls: Map<String, List<String>> = mapOf(
+        // PIA TCP is a separate official zip (port 502); without
+        // it the OpenVPN TCP checkbox imported nothing.
         "pia" to listOf(
-            "https://www.privateinternetaccess.com/openvpn/openvpn.zip"),
+            "https://www.privateinternetaccess.com/openvpn/openvpn.zip",
+            "https://www.privateinternetaccess.com/openvpn/openvpn-tcp.zip"),
         "ipvanish" to listOf(
             "https://configs.ipvanish.com/configs/configs.zip"),
         "nordvpn" to listOf(
@@ -29,6 +45,166 @@ object ProviderImport {
             "https://torguard.net/downloads/OpenVPN-UDP-Linux.zip",
             "https://torguard.net/downloads/OpenVPN-TCP-Linux.zip"),
     )
+
+    /**
+     * Bundled-catalog bytes for a known provider list URL, or
+     * null for any other URL. Lets ResilientFetch answer the
+     * existing import flow locally (zip/html shaped exactly like
+     * the official response) instead of hitting a filtered
+     * domain. Never contains credentials.
+     */
+    fun bundledResponseFor(url: String): ByteArray? = when (url) {
+        PRIVATEVPN_LIST_URL ->
+            ProviderCatalog.bundledPrivateVpnHtml()
+                ?.toByteArray(Charsets.UTF_8)
+        "https://www.privateinternetaccess.com/openvpn/openvpn.zip" ->
+            ProviderCatalog.bundledZipBytes("pia", "udp")
+        "https://www.privateinternetaccess.com/openvpn/openvpn-tcp.zip" ->
+            ProviderCatalog.bundledZipBytes("pia", "tcp")
+        "https://configs.ipvanish.com/configs/configs.zip" ->
+            ProviderCatalog.bundledZipBytes("ipvanish", "udp")
+        "https://downloads.nordcdn.com/configs/archives/servers/ovpn.zip" ->
+            ProviderCatalog.bundledZipBytes("nordvpn")
+        "https://torguard.net/downloads/OpenVPN-UDP-Linux.zip" ->
+            ProviderCatalog.bundledZipBytes("torguard", "udp")
+        "https://torguard.net/downloads/OpenVPN-TCP-Linux.zip" ->
+            ProviderCatalog.bundledZipBytes("torguard", "tcp")
+        else -> null
+    }
+
+    /**
+     * Full offline import for one provider: bundled catalog +
+     * user credentials + extra protocols, zero network.
+     * Surfshark/Windscribe have no public static list, so they
+     * return empty here and stay manual-host (already offline).
+     */
+    fun bundledConfigs(providerId: String, group: String,
+                       username: String,
+                       password: String): List<ServerConfig> {
+        val base = when (providerId) {
+            "privatevpn" -> ProviderCatalog.bundledPrivateVpnHtml()
+                ?.let { privateVpnFromHtml(it, username, password) }
+                ?: emptyList()
+            "pia", "torguard" -> listOf("udp", "tcp").flatMap { tr ->
+                fromOvpnEntries(providerId, group,
+                    ProviderCatalog.bundledOvpnEntries(providerId, tr),
+                    username, password)
+            }
+            "ipvanish" -> fromOvpnEntries(providerId, group,
+                ProviderCatalog.bundledOvpnEntries(providerId, "udp"),
+                username, password)
+            "nordvpn" -> fromOvpnEntries(providerId, group,
+                ProviderCatalog.bundledOvpnEntries(providerId),
+                username, password)
+            else -> emptyList()
+        }
+        if (base.isEmpty()) return emptyList()
+        return dedupeGenerated(base + extraProtocolConfigs(
+            providerId, base, username, password))
+    }
+
+    /** Per-entry decompressed cap for zip import (32 MB). */
+    const val MAX_ZIP_ENTRY_BYTES = 32 * 1024 * 1024
+    /** Total extracted .ovpn text cap for zip import (128 MB). */
+    const val MAX_ZIP_TOTAL_BYTES = 128 * 1024 * 1024
+
+    /**
+     * .ovpn entries from zip bytes (official or bundled).
+     * Streaming with hard caps: an entry decompressing past
+     * [maxEntryBytes] is skipped (never fully allocated), and
+     * extraction stops once [maxTotalBytes] of .ovpn text has
+     * been read — a zip bomb must not OOM the app.
+     */
+    fun ovpnEntriesFromZip(bytes: ByteArray,
+                           limit: Int = 20000,
+                           maxEntryBytes: Int = MAX_ZIP_ENTRY_BYTES,
+                           maxTotalBytes: Int = MAX_ZIP_TOTAL_BYTES):
+            List<Pair<String, String>> {
+        val out = mutableListOf<Pair<String, String>>()
+        var total = 0L
+        java.util.zip.ZipInputStream(bytes.inputStream()).use { zip ->
+            var entry = zip.nextEntry
+            while (entry != null) {
+                if (out.size >= limit) break
+                if (entry.name.endsWith(".ovpn", true) &&
+                    !entry.name.contains("_2.6.")) {
+                    val remaining = maxTotalBytes - total
+                    if (remaining <= 0) break
+                    val cap = minOf(maxEntryBytes.toLong(), remaining)
+                    val data = readZipEntryCapped(zip, cap)
+                    if (data != null) {
+                        total += data.size
+                        out += entry.name to
+                            data.toString(Charsets.UTF_8)
+                    }
+                    // Oversized entry: skipped; nextEntry drains
+                    // the rest without allocating it.
+                }
+                entry = zip.nextEntry
+            }
+        }
+        return out
+    }
+
+    /** Read one zip entry, returning null as soon as it grows
+     *  past [cap] bytes (the remainder is left for the caller
+     *  to drain via nextEntry). */
+    private fun readZipEntryCapped(
+            zip: java.util.zip.ZipInputStream, cap: Long): ByteArray? {
+        val out = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(64 * 1024)
+        var total = 0L
+        while (true) {
+            val n = zip.read(buf)
+            if (n < 0) break
+            total += n
+            if (total > cap) return null
+            out.write(buf, 0, n)
+        }
+        return out.toByteArray()
+    }
+
+    /**
+     * Optional online refresh from the official lists (bypasses
+     * the bundled catalog). Failure returns empty + Persian
+     * error; callers keep the bundled configs. Credentials are
+     * applied locally only, never sent to the list servers.
+     */
+    fun fetchOnlineConfigs(providerId: String, group: String,
+                           username: String, password: String):
+            Pair<List<ServerConfig>, String> {
+        if (providerId == "privatevpn") {
+            val r = ResilientFetch.fetchOnline(PRIVATEVPN_LIST_URL)
+            val html = (if (r.ok) r.text() else null)
+                ?: return emptyList<ServerConfig>() to
+                    r.messageFa().ifBlank {
+                        "لیست PrivateVPN نیومد (جواب ${r.httpCode})" }
+            val base = privateVpnFromHtml(html, username, password)
+            return withExtras(base,
+                extraProtocolConfigs("privatevpn", base,
+                    username, password),
+                "لیست سرور PrivateVPN خونده نشد")
+        }
+        val urls = zipUrls[providerId]
+            ?: return emptyList<ServerConfig>() to
+                "برای این سرویس لیست عمومی نداریم"
+        var lastError = ""
+        val configs = urls.flatMap { url ->
+            val r = ResilientFetch.fetchOnline(url, timeoutMs = 60000)
+            if (!r.ok || r.bytes == null) {
+                lastError = r.messageFa().ifBlank {
+                    "دانلود لیست نشد (جواب ${r.httpCode})" }
+                emptyList()
+            } else {
+                fromOvpnEntries(providerId, group,
+                    ovpnEntriesFromZip(r.bytes), username, password)
+            }
+        }
+        val extra = extraProtocolConfigs(
+            providerId, configs, username, password)
+        return withExtras(configs, extra,
+            lastError.ifBlank { "لیست سرور نیومد؛ اینترنت رو چک کن" })
+    }
 
     private fun withCreds(c: ServerConfig, user: String, pass: String) =
         c.copy(params = c.params + mapOf("username" to user,
@@ -52,8 +228,11 @@ object ProviderImport {
             if (!seen.add(key)) continue
             var (city, cc) = cityCountry(providerId, base, parsed.host)
             if (cc.isEmpty()) {
-                // Nord: remote is an IP; country is in filename de978...
-                val m = Regex("""(?:^|/)([a-z]{2})\d+\.""").find(file)
+                // Nord: remote is an IP; country is in filename
+                // de978... (also ca-us100 style double servers,
+                // which used to show the first IP octet as city).
+                val m = Regex("""(?:^|/)([a-z]{2})(?:\d+|-)[a-z0-9-]*\.""")
+                    .find(file)
                 if (m != null) {
                     cc = m.groupValues[1].uppercase()
                     city = base.substringBefore('.')
@@ -65,7 +244,44 @@ object ProviderImport {
                 countryCode = cc), username, password)
             if (out.size >= limit) break
         }
-        return out
+        // Nord ships ~15k .ovpn files (hundreds per country);
+        // keeping all of them made the config store tens of MB
+        // and every save/test-all crawl. Cap per country and
+        // transport, sampled evenly across the server numbers
+        // so the kept set is spread out, not just the first ids.
+        // SOCKS extras are added by the caller and stay uncapped.
+        return if (providerId == "nordvpn")
+            capPerCountry(out, NORD_PER_COUNTRY_TRANSPORT)
+        else out
+    }
+
+    /** Nord keep-set: this many servers per country per
+     *  transport (UDP/TCP), evenly sampled. */
+    const val NORD_PER_COUNTRY_TRANSPORT = 15
+
+    internal fun capPerCountry(configs: List<ServerConfig>,
+                               perGroup: Int): List<ServerConfig> {
+        if (perGroup <= 0) return configs
+        val groups = configs.groupBy {
+            it.countryCode.uppercase() to
+                (it.params["transport"] ?: "") }
+        if (groups.values.all { it.size <= perGroup })
+            return configs
+        val keep = mutableSetOf<String>()
+        for ((_, list) in groups) {
+            if (list.size <= perGroup) {
+                list.forEach { keep += it.id }
+            } else {
+                val sorted = list.sortedBy { it.host }
+                for (i in 0 until perGroup) {
+                    val idx = (i.toLong() * sorted.size /
+                        perGroup).toInt()
+                    keep += sorted[idx].id
+                }
+            }
+        }
+        // Preserve original order for the kept subset.
+        return configs.filter { it.id in keep }
     }
 
     /** Extract (city, countryCode) from provider filename/host shapes. */
@@ -99,6 +315,42 @@ object ProviderImport {
         else -> "" to ""
     }
 
+    /** Official PrivateVPN CA (privatevpn.com/client/ca.zip,
+     *  fetched 2026-12-21). Without it OpenVPN refuses to start
+     *  at all ("You must define CA file", live-verified). Note:
+     *  the cert itself expired 2024-04-23; it is still the only
+     *  CA the provider publishes, so server-chain acceptance
+     *  must be live-tested on device. */
+    const val PRIVATEVPN_CA = """-----BEGIN CERTIFICATE-----
+MIIE3zCCA8egAwIBAgIJAMXxdK4eMVKxMA0GCSqGSIb3DQEBBQUAMIGlMQswCQYD
+VQQGEwJTRTELMAkGA1UECBMCQ0ExEjAQBgNVBAcTCVN0b2NraG9sbTETMBEGA1UE
+ChMKUHJpdmF0ZVZQTjETMBEGA1UECxMKUHJpdmF0ZVZQTjETMBEGA1UEAxMKUHJp
+dmF0ZVZQTjERMA8GA1UEKRMIY2hhbmdlbWUxIzAhBgkqhkiG9w0BCQEWFHN1cHBv
+cnRAcHJpdmF0dnBuLnNlMB4XDTE0MDQyNjA3MjcxNVoXDTI0MDQyMzA3MjcxNVow
+gaUxCzAJBgNVBAYTAlNFMQswCQYDVQQIEwJDQTESMBAGA1UEBxMJU3RvY2tob2xt
+MRMwEQYDVQQKEwpQcml2YXRlVlBOMRMwEQYDVQQLEwpQcml2YXRlVlBOMRMwEQYD
+VQQDEwpQcml2YXRlVlBOMREwDwYDVQQpEwhjaGFuZ2VtZTEjMCEGCSqGSIb3DQEJ
+ARYUc3VwcG9ydEBwcml2YXR2cG4uc2UwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAw
+ggEKAoIBAQC/H+vc6QChwv2fj5XLzQcO05b3zIpPqQWsKunWyLnKUybFz79pUfhv
+07L9arJj2LPwW0DVcyl9dxUWgqJOcWG5UrwYWF3ZDlGHkJywH5XKpnmdiqR8kkPi
+atGm28aMpYIOvP+uIFrMD509cZONC0WIyVUrV9tpRX7LfKBti509ifPH+tINm5R9
+B9dMQJKBI951wYXD8cCBodXsan++yOzuazkKHn1U1tY3TdqdIyD2HiBUbXhSH86w
+fAmvY/O7L6f+YHzyI4hHseLzEo9htbaOQLvtg57cr2eBl2K46qiDwKn2q1aiJ2kx
+uNkK1Q1uYAUzdyJHUsbbg+FZFxra8uAxAgMBAAGjggEOMIIBCjAdBgNVHQ4EFgQU
+cLPgc+zc/6yPLEOKVPL62EW9rLAwgdoGA1UdIwSB0jCBz4AUcLPgc+zc/6yPLEOK
+VPL62EW9rLChgaukgagwgaUxCzAJBgNVBAYTAlNFMQswCQYDVQQIEwJDQTESMBAG
+A1UEBxMJU3RvY2tob2xtMRMwEQYDVQQKEwpQcml2YXRlVlBOMRMwEQYDVQQLEwpQ
+cml2YXRlVlBOMRMwEQYDVQQDEwpQcml2YXRlVlBOMREwDwYDVQQpEwhjaGFuZ2Vt
+ZTEjMCEGCSqGSIb3DQEJARYUc3VwcG9ydEBwcml2YXR2cG4uc2WCCQDF8XSuHjFS
+sTAMBgNVHRMEBTADAQH/MA0GCSqGSIb3DQEBBQUAA4IBAQA0UbskTX1IX6NLfAs3
+8gPj321zN2ryj3ADxS8sLjy/+hUbdHu3FyQ12pI7jIVeAK4n7DccBRAMDBTWfNtv
+jqFiWp10G2cI6d2xwDaDZFJNSWDyl4OYQjE4RtyBwH4IskKAdrT0oXg+kVgo8TiU
+BwAvzuoZFWFHYYYhfCh9bGdicLCtBfiZ6zjlAltjVA0tjdbYCG5WkPqsXAUeKBmf
+oQ5n10nzGdkZSMwlp9g5tFfni9kq/oSAupS5XXyvUG3IpFsdZWuZUo6fr5Hp6Ve5
+Yvux4/hgnPLuT8E/46EKkATabVnpNa3/CgSqiJLEd4m6ZUiykqI7Hq3juKkK6DrT
+ilw/
+-----END CERTIFICATE-----"""
+
     /** PrivateVPN: parse *.pvdata.host (+ *.ipdatafone.net) from the
      *  public serverlist page; build OpenVPN UDP/TCP, SOCKS, HTTP and
      *  OpenConnect configs per analyzer domain+port rules. */
@@ -113,7 +365,7 @@ object ProviderImport {
         val out = mutableListOf<ServerConfig>()
         for ((host, ccCity) in pv) {
             val (cc, cityCode) = ccCity
-            val city = cityCodeNames[cityCode] ?: cityCode.uppercase()
+            val city = cityName(cc, cityCode)
             fun cfg(proto: Protocol, port: Int, transport: String) =
                 ServerConfig(
                     id = "privatevpn-$host-$port-$transport",
@@ -121,7 +373,10 @@ object ProviderImport {
                     group = "PrivateVPN", city = city,
                     countryCode = cc.uppercase(),
                     params = mapOf("username" to username,
-                        "password" to password, "transport" to transport))
+                        "password" to password, "transport" to transport) +
+                        if (proto == Protocol.OPENVPN)
+                            mapOf("ca" to PRIVATEVPN_CA)
+                        else emptyMap())
             out += cfg(Protocol.OPENVPN, 1194, "udp")
             out += cfg(Protocol.OPENVPN, 443, "tcp")
             out += cfg(Protocol.SOCKS, 1080, "tcp")
@@ -129,7 +384,7 @@ object ProviderImport {
         }
         for ((host, ccCity) in oc) {
             val (cc, cityCode) = ccCity
-            val city = cityCodeNames[cityCode] ?: cityCode.uppercase()
+            val city = cityName(cc, cityCode)
             out += ServerConfig(
                 id = "privatevpn-oc-$host", name = city,
                 protocol = Protocol.OPENCONNECT, host = host, port = 443,
@@ -158,7 +413,24 @@ object ProviderImport {
                    baseError: String):
             Pair<List<ServerConfig>, String> =
         if (base.isEmpty()) emptyList<ServerConfig>() to baseError
-        else (base + extra) to ""
+        else dedupeGenerated(base + extra) to ""
+
+    /**
+     * Drop generated duplicates by protocol/host/port
+     * (+transport, so OpenVPN UDP and TCP on the same host:port
+     * both survive). PrivateVPN's serverlist import and the
+     * catalog extras both generate SOCKS:1080 / HTTP:8080 for
+     * every host; without this each appeared twice.
+     */
+    fun dedupeGenerated(configs: List<ServerConfig>):
+            List<ServerConfig> = configs.distinctBy {
+        listOf(it.protocol.name, it.host.lowercase(),
+            it.port.toString(),
+            if (it.protocol == Protocol.OPENVPN)
+                (it.params["transport"] ?: "").lowercase()
+            else "")
+            .joinToString("|")
+    }
 
     fun extraProtocolConfigs(providerId: String,
                              base: List<ServerConfig>,
@@ -174,8 +446,7 @@ object ProviderImport {
         val h = host.trim().lowercase()
         val m = Regex("""^([a-z]{2})-([a-z]{3})\.prod\.surfshark\.com$""")
             .matchEntire(h) ?: return null
-        val city = cityCodeNames[m.groupValues[2]]
-            ?: m.groupValues[2].uppercase()
+        val city = cityName(m.groupValues[1], m.groupValues[2])
         return ServerConfig(
             id = "surfshark-$h", name = city, protocol = Protocol.OPENVPN,
             host = h, port = 1194, group = "Surfshark", city = city,
@@ -202,6 +473,14 @@ object ProviderImport {
         return listOf(cfg(1194, "udp"), cfg(443, "tcp"))
     }
 
+    /** City name for a cc-code host prefix. Ambiguous codes
+     *  (dub=Dublin/Dubai, man=Manila/Manchester, ...) resolve by
+     *  country first; names verified on the PrivateVPN
+     *  serverlist page 2026-12-21. */
+    fun cityName(cc: String, code: String): String =
+        cityCodeNames["${cc.lowercase()}-$code"]
+            ?: cityCodeNames[code] ?: code.uppercase()
+
     // Common city codes (PrivateVPN/Surfshark host prefixes).
     val cityCodeNames: Map<String, String> = mapOf(
         "par" to "Paris", "ber" to "Berlin", "fra" to "Frankfurt",
@@ -226,6 +505,26 @@ object ProviderImport {
         "sof" to "Sofia", "buc" to "Bucharest", "zag" to "Zagreb",
         "bel" to "Belgrade", "kyi" to "Kyiv", "min" to "Minsk",
         "mos" to "Moscow", "tbi" to "Tbilisi", "ala" to "Almaty",
+        "wie" to "Vienna", "cop" to "Copenhagen",
+        "esp" to "Espoo", "hon" to "Hong Kong",
+        "tel" to "Tel Aviv", "lux" to "Luxembourg City",
+        "buk" to "Bucharest", "got" to "Gothenburg",
+        "kis" to "Kista", "atl" to "Atlanta", "buf" to "Buffalo",
+        "den" to "Denver", "las" to "Las Vegas",
+        "los" to "Los Angeles", "pho" to "Phoenix",
+        "hoc" to "Ho Chi Minh City", "bog" to "Bogota",
+        "lag" to "Lagos", "pan" to "Panama City",
+        "nik" to "Nikolaev", "sia" to "Siauliai",
+        "bal" to "Ballasalla", "qor" to "Qormi",
+        "bra" to "Bratislava", "jer" to "New Jersey",
+        // Country-qualified overrides for ambiguous codes.
+        "ae-dub" to "Dubai", "ie-dub" to "Dublin",
+        "in-ban" to "Bangalore", "th-ban" to "Bangkok",
+        "md-chi" to "Chisinau", "us-chi" to "Chicago",
+        "uk-man" to "Manchester", "ph-man" to "Manila",
+        "cy-lim" to "Limassol", "pe-lim" to "Lima",
+        "cl-san" to "Santiago", "cr-san" to "San Jose",
+        "ca-tor" to "Toronto", "pl-tor" to "Torun",
     )
 
     val countryNameToCode: Map<String, String> = mapOf(

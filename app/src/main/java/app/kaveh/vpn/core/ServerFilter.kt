@@ -44,3 +44,22 @@ object ServerFilters {
     fun apply(configs: List<ServerConfig>, f: ServerFilter):
             List<ServerConfig> = configs.filter { f.matches(it) }
 }
+
+/** Live search in the server lists (Saeid: «یه قسمت سرچ هم باشه»).
+ *  Matches name, city, country code, protocol, group and host,
+ *  case-insensitive; every word in the query must match somewhere. */
+object ServerSearch {
+    fun matches(c: ServerConfig, query: String): Boolean {
+        val q = query.trim().lowercase()
+        if (q.isEmpty()) return true
+        val hay = listOf(c.name, c.city, c.countryCode, c.group,
+            c.host, c.protocol.label, c.displayProtocolLabel,
+            c.displayLocation).joinToString(" ").lowercase()
+        return q.split(Regex("\\s+")).all { it in hay }
+    }
+
+    fun apply(configs: List<ServerConfig>, query: String):
+            List<ServerConfig> =
+        if (query.isBlank()) configs
+        else configs.filter { matches(it, query) }
+}

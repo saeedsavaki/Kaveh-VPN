@@ -15,26 +15,83 @@ import java.io.File
  */
 object XrayEnv {
 
-    /** Extract bundled geo if needed; a newer downloaded update wins. */
+    /** Extract bundled geo if needed; a newer downloaded update wins.
+     *
+     *  Integrity: tag.txt is written ONLY after every file was
+     *  extracted completely and verified non-empty, together with
+     *  a sizes sidecar. Previously the tag was written even when
+     *  extraction failed halfway, and a truncated-but-non-empty
+     *  file passed the length>0 check forever after — routing
+     *  then silently ran on corrupt geo. A missing tag, a size
+     *  mismatch against the sidecar, or an empty file now forces
+     *  re-extraction. (GeoUpdater.installedTag defaults to the
+     *  bundled tag when tag.txt is absent, so read it directly.) */
     fun ensureGeo(context: Context): File {
         val dir = File(context.filesDir, "geo").apply { mkdirs() }
-        val installed = GeoUpdater.installedTag(dir)
-        val haveFiles = GeoUpdater.FILES.all { File(dir, it).length() > 0 }
-        if (haveFiles && installed >= GeoUpdater.BUNDLED_TAG) return dir
+        val tagFile = File(dir, "tag.txt")
+        val sizesFile = File(dir, "sizes.txt")
+        val tag = try {
+            if (tagFile.exists()) tagFile.readText().trim()
+                .ifBlank { null } else null
+        } catch (e: Exception) { null }
+        val sizes = try {
+            if (sizesFile.exists()) sizesFile.readText().trim()
+                .split(',').mapNotNull { it.trim().toLongOrNull() }
+            else emptyList()
+        } catch (e: Exception) { emptyList() }
+        val filesOk = GeoUpdater.FILES.all { File(dir, it).length() > 0 }
+        val sizesOk = sizes.size == GeoUpdater.FILES.size &&
+            GeoUpdater.FILES.indices.all {
+                File(dir, GeoUpdater.FILES[it]).length() == sizes[it]
+            }
+        if (filesOk && tag != null && tag >= GeoUpdater.BUNDLED_TAG) {
+            // A newer downloaded update was sha256-verified by
+            // GeoUpdater before install; trust it and record its
+            // sizes so later truncation is caught. A bundled-tag
+            // install without matching sizes is unverified (e.g.
+            // written by the old code) and re-extracts once below.
+            if (sizesOk) return dir
+            if (tag > GeoUpdater.BUNDLED_TAG) {
+                writeSizes(dir, sizesFile)
+                return dir
+            }
+        }
+        var allOk = true
         for (name in GeoUpdater.FILES) {
             try {
                 val tmp = File(dir, "$name.tmp")
-                context.assets.open(name).use { input ->
+                val copied = context.assets.open(name).use { input ->
                     tmp.outputStream().use { input.copyTo(it) }
                 }
-                if (!tmp.renameTo(File(dir, name))) {
-                    tmp.copyTo(File(dir, name), overwrite = true)
+                val dest = File(dir, name)
+                if (!tmp.renameTo(dest)) {
+                    tmp.copyTo(dest, overwrite = true)
                     tmp.delete()
                 }
-            } catch (e: Exception) { /* core reports missing geo */ }
+                if (copied <= 0 || dest.length() != copied)
+                    allOk = false
+            } catch (e: Exception) { allOk = false }
         }
-        File(dir, "tag.txt").writeText(GeoUpdater.BUNDLED_TAG)
+        if (allOk) {
+            try {
+                tagFile.writeText(GeoUpdater.BUNDLED_TAG)
+                writeSizes(dir, sizesFile)
+            } catch (e: Exception) { /* retry next start */ }
+        } else {
+            // Do not leave a tag claiming these files are good;
+            // the next start must retry extraction.
+            try { tagFile.delete() } catch (e: Exception) { }
+            try { sizesFile.delete() } catch (e: Exception) { }
+        }
         return dir
+    }
+
+    private fun writeSizes(dir: File, sizesFile: File) {
+        try {
+            sizesFile.writeText(GeoUpdater.FILES.joinToString(",") {
+                File(dir, it).length().toString()
+            })
+        } catch (e: Exception) { }
     }
 
     fun xudpBaseKey(context: Context): String {

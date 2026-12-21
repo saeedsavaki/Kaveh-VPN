@@ -42,6 +42,12 @@ class SstpClient(
     private val onClosed: (String) -> Unit = {},
 ) {
     @Volatile var closed = false; private set
+    @Volatile private var closeReason: String? = null
+    @Volatile private var lastReceiveMs = 0L
+    /** Bytes of the current SSTP packet already read; a read
+     *  timeout with a partial packet means the stream is
+     *  desynced/dead, not merely idle. */
+    private var partialPacketBytes = 0
     private var socket: Socket? = null
     private var input: InputStream? = null
     private var output: OutputStream? = null
@@ -53,8 +59,19 @@ class SstpClient(
     @Volatile var bytesIn = 0L; private set
     @Volatile var bytesOut = 0L; private set
 
-    /** Connect + negotiate until IPCP up. Throws on failure. */
+    /** Connect + negotiate until IPCP up. Throws on failure.
+     *  Every throw path closes the socket/streams (no fd leak),
+     *  and closing before IPCP is a failure, never a success. */
     fun connect(timeoutMs: Int = 30_000) {
+        try {
+            connectInternal(timeoutMs)
+        } catch (e: Exception) {
+            closeSocketOnly()
+            throw e
+        }
+    }
+
+    private fun connectInternal(timeoutMs: Int) {
         log("SSTP connecting to $host:$port")
         if (streamFactory != null) {
             val (inp, out) = streamFactory.invoke()
@@ -63,7 +80,6 @@ class SstpClient(
         } else {
             val sock = tlsSocket()
             socket = sock
-            protect(sock)
             sock.soTimeout = timeoutMs
             input = BufferedInputStream(sock.getInputStream())
             output = sock.getOutputStream()
@@ -87,7 +103,9 @@ class SstpClient(
             onAuthenticated = { hlak -> sendCallConnected(hlak) },
             onIpConfig = onIpConfig,
             onIpPacket = { pkt -> bytesIn += pkt.size; onIpPacket(pkt) },
-            onClosed = { reason -> close(); onClosed(reason) },
+            onClosed = { reason ->
+                closeReason = reason; close(); onClosed(reason)
+            },
         )
         ppp.start()
         // Pump until IPCP up (then caller runs runLoop), with deadline.
@@ -98,13 +116,45 @@ class SstpClient(
                     "SSTP/PPP negotiation timed out (auth or IPCP)")
             pumpOne()
         }
-        socket?.soTimeout = 0
+        if (ppp.ipConfig == null) throw IllegalStateException(
+            closeReason ?: "SSTP closed before IPCP was up")
+        lastReceiveMs = System.currentTimeMillis()
+        // Finite timeout so runLoop can send Echo-Requests and
+        // detect a dead peer instead of blocking forever.
+        socket?.soTimeout = READ_TIMEOUT_MS
     }
 
-    /** Blocking pump after connect(); returns when closed. */
+    /** Blocking pump after connect(); returns when closed.
+     *  Dead-peer detection: finite read timeout, an SSTP
+     *  Echo-Request after [ECHO_AFTER_IDLE_MS] of silence, and
+     *  close+onClosed when nothing valid arrives for
+     *  [DEAD_AFTER_MS]. (Stream-factory test mode has no socket
+     *  timeout, so reads there simply block as before.) */
     fun runLoop() {
+        if (lastReceiveMs == 0L)
+            lastReceiveMs = System.currentTimeMillis()
+        var lastEchoMs = 0L
         try {
-            while (!closed) pumpOne()
+            while (!closed) {
+                try {
+                    pumpOne()
+                } catch (e: java.net.SocketTimeoutException) {
+                    if (closed) break
+                    if (partialPacketBytes > 0) throw
+                        IllegalStateException(
+                            "SSTP server stalled mid-packet")
+                    val now = System.currentTimeMillis()
+                    val silentMs = now - lastReceiveMs
+                    if (silentMs >= DEAD_AFTER_MS) throw
+                        IllegalStateException(
+                            "SSTP server not responding")
+                    if (silentMs >= ECHO_AFTER_IDLE_MS &&
+                        now - lastEchoMs >= ECHO_AFTER_IDLE_MS) {
+                        sendControlMessage(0x0008, ByteArray(0))
+                        lastEchoMs = now
+                    }
+                }
+            }
         } catch (e: Exception) {
             if (!closed) {
                 log("SSTP loop ended: ${e.message}")
@@ -127,9 +177,18 @@ class SstpClient(
             // Call Disconnect (best effort)
             sendControlMessage(0x0006, ByteArray(0))
         } catch (e: Exception) { }
+        closeSocketOnly()
+    }
+
+    /** Close socket/streams without protocol chatter; used on
+     *  connect-failure paths where the peer may not even speak
+     *  SSTP yet. Idempotent. */
+    private fun closeSocketOnly() {
+        closed = true
         try { socket?.close() } catch (e: Exception) { }
         try { input?.close() } catch (e: Exception) { }
         try { output?.close() } catch (e: Exception) { }
+        socket = null; input = null; output = null
     }
 
     // ---------- TLS ----------
@@ -145,11 +204,27 @@ class SstpClient(
     }
 
     private fun tlsSocketConnected(sock: SSLSocket): Socket {
+        // Protect BEFORE connecting: protecting after the TLS
+        // handshake is too late, the connection already went
+        // through whatever tunnel was up.
+        protect(sock)
         sock.connect(java.net.InetSocketAddress(host, port), 15_000)
-        // SNI + hostname verification parameters.
+        // Hostname verification is mandatory: without
+        // endpointIdentificationAlgorithm the handshake only
+        // checks the chain, so any valid cert for any name
+        // (MITM with a cert for its own domain) was accepted.
+        // SNI is only for DNS names — SNIHostName rejects IP
+        // literals; verification still checks IP SANs for them.
         val params = sock.sslParameters
-        params.serverNames = listOf(
-            javax.net.ssl.SNIHostName(host))
+        params.endpointIdentificationAlgorithm = "HTTPS"
+        if (!host.matches(Regex("[0-9.]+")) && ':' !in host) {
+            try {
+                params.serverNames = listOf(
+                    javax.net.ssl.SNIHostName(host))
+            } catch (e: IllegalArgumentException) {
+                log("SSTP: invalid SNI host name, skipping SNI")
+            }
+        }
         sock.sslParameters = params
         sock.startHandshake()
         // Certificate hash for crypto binding: SHA-256 of server cert.
@@ -179,7 +254,7 @@ class SstpClient(
         val header = readHttpHeader()
         val statusLine = header.lineSequence().firstOrNull() ?: ""
         log("SSTP HTTP response: $statusLine")
-        if (!statusLine.contains(" 200")) {
+        if (httpStatusCode(statusLine) != 200) {
             throw IllegalStateException(
                 "SSTP HTTPS handshake rejected: $statusLine")
         }
@@ -308,12 +383,15 @@ class SstpClient(
 
     /** Read one SSTP packet; dispatch data to PPP, handle control. */
     private fun pumpOne() {
+        partialPacketBytes = 0
         val header = readFully(4)
         val isControl = header[1].toInt() and 0x01 != 0
         val length = ((header[2].toInt() and 0x0f) shl 8) or
             (header[3].toInt() and 0xff)
         if (length < 4) throw IllegalStateException("Bad SSTP length $length")
         val body = readFully(length - 4)
+        partialPacketBytes = 0
+        lastReceiveMs = System.currentTimeMillis()
         if (!isControl) {
             ppp.onFrame(body)
             return
@@ -323,19 +401,26 @@ class SstpClient(
             (body[1].toInt() and 0xff)
         when (type) {
             0x0005 -> { // Call Abort
-                close(); onClosed("SSTP Call Abort from server")
+                closeReason = "SSTP Call Abort from server"
+                close(); onClosed(closeReason!!)
             }
             0x0006 -> { // Call Disconnect
                 try { sendControlMessage(0x0007, ByteArray(0)) }
                 catch (e: Exception) { }
-                close(); onClosed("SSTP disconnected by server")
+                closeReason = "SSTP disconnected by server"
+                close(); onClosed(closeReason!!)
             }
-            0x0007 -> { close(); onClosed("SSTP disconnect ack") }
+            0x0007 -> {
+                closeReason = "SSTP disconnect ack"
+                close(); onClosed(closeReason!!)
+            }
             0x0008 -> { // Echo Request -> Echo Response, else the
                 // server may drop an apparently-dead client.
                 try { sendControlMessage(0x0009, ByteArray(0)) }
                 catch (e: Exception) { }
             }
+            0x0009 -> { /* Echo Response: peer alive (timestamp
+                already updated above) */ }
             else -> log("SSTP control message $type ignored")
         }
     }
@@ -373,6 +458,7 @@ class SstpClient(
             val r = inp.read(buf, read, n - read)
             if (r < 0) throw IllegalStateException("SSTP connection closed")
             read += r
+            partialPacketBytes += r
         }
         return buf
     }
@@ -382,6 +468,22 @@ class SstpClient(
             val out = output ?: throw IllegalStateException("not connected")
             out.write(data)
             out.flush()
+        }
+    }
+
+    companion object {
+        private const val READ_TIMEOUT_MS = 15_000
+        private const val ECHO_AFTER_IDLE_MS = 30_000L
+        private const val DEAD_AFTER_MS = 90_000L
+
+        /** Status code from an HTTP status line, or null.
+         *  Parses the code token; a body/header merely
+         *  containing " 200" somewhere is not a 200. */
+        internal fun httpStatusCode(statusLine: String): Int? {
+            val parts = statusLine.trim().split(Regex("\\s+"))
+            if (parts.size < 2 || !parts[0].startsWith("HTTP/"))
+                return null
+            return parts[1].toIntOrNull()
         }
     }
 }

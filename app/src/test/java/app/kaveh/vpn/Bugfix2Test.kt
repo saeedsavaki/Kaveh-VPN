@@ -2,11 +2,16 @@ package app.kaveh.vpn
 
 import app.kaveh.vpn.core.*
 import org.junit.Assert.*
+import org.junit.BeforeClass
 import org.junit.Test
 import java.util.Base64
 
 /** Regression tests, 2026-12-21 deep-audit round. */
 class Bugfix2Test {
+    companion object {
+        @BeforeClass @JvmStatic fun loadAssets() =
+            OfflineImportTest.loadAssets()
+    }
 
     private fun cfg(proto: Protocol = Protocol.VLESS,
                     params: Map<String, String> = emptyMap(),
@@ -326,6 +331,10 @@ class Bugfix2Test {
 }
 
 class DeepAuditTest {
+    companion object {
+        @BeforeClass @JvmStatic fun loadAssets() =
+            OfflineImportTest.loadAssets()
+    }
 
     private fun hex(b: ByteArray) =
         b.joinToString("") { "%02x".format(it) }
@@ -420,20 +429,6 @@ class DeepAuditTest {
         assertEquals("DE", rows[0].countryCode)
     }
 
-    @Test fun warpRegistrationValidation() {
-        val goodKey = Base64.getEncoder()
-            .encodeToString(ByteArray(32) { 1 })
-        val ok = Warp.parseRegistration(
-            """{"public_key":"$goodKey","host":"h:2408","v4":"172.16.0.2","v6":"","client_id":"AQID"}""")
-        assertNotNull(ok)
-        assertNull(Warp.parseRegistration(
-            """{"public_key":"AAAA","v4":"172.16.0.2"}"""))
-        assertNull(Warp.parseRegistration(
-            """{"public_key":"$goodKey","v4":"999.0.0.1"}"""))
-        assertNull(Warp.parseRegistration("not json"))
-        assertNull(Warp.parseRegistration(""))
-    }
-
     /** Fuzz-ish: malformed inputs must never crash any parser. */
     @Test fun malformedInputsNeverCrash() {
         val inputs = listOf(
@@ -472,7 +467,6 @@ class DeepAuditTest {
             ProviderAccounts.deserialize(input)
             ProviderAccounts.deserializeAll(input)
             History.deserialize(input)
-            Warp.parseRegistration(input)
             GeoUpdater.parseLatestTag(input)
             GeoUpdater.parseSha256Sum(input)
             UpdateCheck.parseLatest(input)

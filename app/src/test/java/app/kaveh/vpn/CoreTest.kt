@@ -110,17 +110,19 @@ class AmneziaTest {
     private val conf = "[Interface]\nPrivateKey = PRIV\nAddress = 10.0.0.2/32\n" +
         "[Peer]\nPublicKey = PUB\nEndpoint = h:51820\n"
     @Test fun applyToConf() {
-        val out = Amnezia.applyToWireGuardConf(conf, Amnezia.warpCommonParams())
+        val out = Amnezia.applyToWireGuardConf(conf,
+            AmneziaParams(jc = 4, jmin = 40, jmax = 70, s1 = 0,
+                s2 = 0, h1 = 1, h2 = 2, h3 = 3, h4 = 4))
         assertTrue(out.contains("Jc = 4"))
         assertTrue(out.indexOf("Jc") < out.indexOf("[Peer]"))
         // Re-applying replaces, not duplicates
         val out2 = Amnezia.applyToWireGuardConf(out, Amnezia.generate(Random(1)))
         assertEquals(1, Regex("(?m)^Jc =").findAll(out2).count())
     }
-    @Test fun warpConfigGetsAmnezia() {
-        val warp = ServerConfig("1", "WARP", Protocol.WIREGUARD,
-            "162.159.192.1", 2408, isWarpGenerated = true, raw = conf)
-        val updated = Amnezia.applyToConfig(warp, forWarp = true)
+    @Test fun wireGuardConfigGetsAmnezia() {
+        val wg = ServerConfig("1", "WG", Protocol.WIREGUARD,
+            "162.159.192.1", 2408, raw = conf)
+        val updated = Amnezia.applyToConfig(wg)
         assertEquals(Protocol.AMNEZIAWG, updated.protocol)
         assertTrue(updated.raw.contains("Jc ="))
     }

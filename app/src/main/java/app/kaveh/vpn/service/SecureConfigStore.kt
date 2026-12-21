@@ -76,14 +76,15 @@ object SecureConfigStore {
         else {
             val plain = decryptText(file.readText())
             if (plain == null) emptyList()
-            else ConfigStore.deserializeAll(plain)
+            else ConfigStore.unpackFromStorage(plain)
         }
     } catch (e: Exception) { emptyList() }
 
     fun writeConfigs(context: Context, configs: List<ServerConfig>) {
         val file = File(context.filesDir, "configs.txt")
         val tmp = File(context.filesDir, "configs.txt.tmp")
-        tmp.writeText(encryptText(ConfigStore.serializeAll(configs)))
+        tmp.writeText(encryptText(
+                ConfigStore.packForStorage(configs)))
         if (!tmp.renameTo(file)) {
             file.writeText(tmp.readText())
             tmp.delete()

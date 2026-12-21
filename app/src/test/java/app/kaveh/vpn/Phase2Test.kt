@@ -2,6 +2,7 @@ package app.kaveh.vpn
 
 import app.kaveh.vpn.core.*
 import org.junit.Assert.*
+import org.junit.BeforeClass
 import org.junit.Test
 import java.util.Base64
 
@@ -26,6 +27,10 @@ class StoreTest {
 }
 
 class VpnGateTest {
+    companion object {
+        @BeforeClass @JvmStatic fun loadAssets() =
+            OfflineImportTest.loadAssets()
+    }
     private fun csv(): String {
         val ovpnUdp = Base64.getEncoder().encodeToString(
             "client\ndev tun\nproto udp\nremote 1.2.3.4 1194\n"
@@ -60,6 +65,10 @@ class VpnGateTest {
 }
 
 class ProviderImportTest {
+    companion object {
+        @BeforeClass @JvmStatic fun loadAssets() =
+            OfflineImportTest.loadAssets()
+    }
     @Test fun ipvanishEntry() {
         val entries = listOf(
             "ipvanish-US-Buffalo-buf-a36.ovpn" to
@@ -157,31 +166,18 @@ class CryptoTest {
         assertEquals(16, mac.size)
     }
 
-    @Test fun warpHandshakeShape() {
+    @Test fun wireGuardHandshakeShape() {
         val (priv, pub) = X25519.generateKeyPair()
-        val peer = Base64.getDecoder().decode(Warp.PEER_PUBLIC_KEY)
-        val msg = Warp.handshakeInitiation(priv, pub, peer)
+        val (_, peer) = X25519.generateKeyPair()
+        val msg = WireGuardHandshake.handshakeInitiation(priv, pub, peer)
         assertEquals(148, msg.size)
         assertEquals(1, msg[0].toInt())
-        assertTrue(Warp.isHandshakeResponse(byteArrayOf(2, 0, 0, 0)))
-        assertFalse(Warp.isHandshakeResponse(byteArrayOf(1, 0, 0, 0)))
+        assertTrue(WireGuardHandshake.isHandshakeResponse(
+            byteArrayOf(2, 0, 0, 0)))
+        assertFalse(WireGuardHandshake.isHandshakeResponse(
+            byteArrayOf(1, 0, 0, 0)))
     }
 
-    @Test fun warpRegistrationParse() {
-        // Shape from live 2026-12-20 registration response (discarded).
-        val json = """{"config":{"client_id":"xpZ+","peers":[{"public_key":""" +
-            """"bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=",""" +
-            """"endpoint":{"host":"engage.cloudflareclient.com:2408"}}],""" +
-            """"interface":{"addresses":{"v4":"172.16.0.2",""" +
-            """"v6":"2606:4700:110::1"}}}}"""
-        val reg = Warp.parseRegistration(json)!!
-        assertEquals("172.16.0.2", reg.addressV4)
-        assertEquals(3, Warp.reservedBytes(reg.clientIdB64).size)
-        val cfg = Warp.buildConfig(reg, "PRIV", "162.159.192.1", 2408)
-        assertTrue(cfg.isWarpGenerated)
-        assertTrue(cfg.raw.contains("Endpoint = 162.159.192.1:2408"))
-        assertTrue(cfg.params["reserved"]!!.isNotBlank())
-    }
 }
 
 class HistoryTest {

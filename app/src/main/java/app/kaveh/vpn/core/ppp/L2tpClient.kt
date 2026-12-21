@@ -18,9 +18,48 @@ import javax.crypto.spec.SecretKeySpec
  * shared PPP session. This is the only rootless way to do L2TP on
  * Android (kernel IPsec/PPP devices are not available to apps).
  *
- * NOT live-tested against a real L2TP/IPsec server yet; IKE/ESP/L2TP
- * logic is unit-tested against a fake server in JVM tests.
+ * NOT live-tested against a real L2TP/IPsec server yet (build VM
+ * has no UDP egress at all). 2026-12-21: fixed ISAKMP header bug
+ * (exchange-type byte dropped) that made every connect time out
+ * at msg1 while the config test reported servers alive; msg1 is
+ * now built by one shared builder for test and connect.
  */
+/**
+ * ESP anti-replay sliding window (RFC 4303): accepts reordered
+ * packets inside the window, drops replays and packets older
+ * than the window. [isReplay] is a peek (check before decrypt);
+ * [mark] is only called after ICV + decrypt succeed, so a forged
+ * packet with a huge sequence number cannot poison the window
+ * and lock out the real peer.
+ */
+internal class EspReplayWindow(private val windowSize: Int = 64) {
+    private var highest = 0L
+    private var bitmap = 0L // bit i = seq (highest - i) seen
+
+    fun isReplay(seq: Long): Boolean {
+        if (seq <= 0) return true // ESP sequence starts at 1
+        if (highest == 0L || seq > highest) return false
+        val diff = highest - seq
+        if (diff >= windowSize) return true // too old
+        return bitmap and (1L shl diff.toInt()) != 0L
+    }
+
+    fun mark(seq: Long) {
+        if (seq <= 0) return
+        if (highest == 0L || seq > highest) {
+            val shift = if (highest == 0L) windowSize.toLong()
+                else seq - highest
+            bitmap = if (shift >= windowSize) 1L
+                else (bitmap shl shift.toInt()) or 1L
+            highest = seq
+        } else {
+            val diff = highest - seq
+            if (diff < windowSize)
+                bitmap = bitmap or (1L shl diff.toInt())
+        }
+    }
+}
+
 class L2tpClient(
     private val host: String,
     private val username: String,
@@ -69,7 +108,9 @@ class L2tpClient(
     private var espInAuthKey = ByteArray(0)
     private var espTransform = 12 // AES
     private var espSeq = 0
-    private var espInLastSeq = 0L
+    private val espReplay = EspReplayWindow()
+    @Volatile private var lastValidReceiveMs = 0L
+    @Volatile private var closeReason: String? = null
     private val sendLock = Any()
 
     // L2TP state
@@ -80,13 +121,33 @@ class L2tpClient(
     private var l2tpNs = 0
     private var l2tpNr = 0
 
+    /** Connect until IPCP up. Every throw path closes the
+     *  socket (no fd leak); closing before IPCP is a failure,
+     *  never a success. */
     fun connect(timeoutMs: Int = 30_000) {
-        serverAddr = InetAddress.getByName(host)
+        try {
+            connectInternal(timeoutMs)
+        } catch (e: Exception) {
+            try { close() } catch (ignored: Exception) { }
+            try { socket?.close() } catch (ignored: Exception) { }
+            throw e
+        }
+    }
+
+    private fun connectInternal(timeoutMs: Int) {
+        serverAddr = resolveIpv4First(host)
         val sock = DatagramSocket()
         socket = sock
         protect(sock)
         sock.connect(serverAddr, 500)
         localAddr = sock.localAddress
+        if (localAddr.isAnyLocalAddress) {
+            // Some stacks report 0.0.0.0 here; NAT-D / IDii / IDci
+            // built from the wildcard address are wrong (false NAT
+            // detection, bogus traffic selectors). Use the real
+            // interface address that routes to the server.
+            localAddr = interfaceAddressFor(serverAddr) ?: localAddr
+        }
         localPort = sock.localPort
         sock.soTimeout = 5_000
         val deadline = System.currentTimeMillis() + timeoutMs
@@ -107,37 +168,58 @@ class L2tpClient(
             onAuthenticated = { },
             onIpConfig = onIpConfig,
             onIpPacket = { pkt -> bytesIn += pkt.size; onIpPacket(pkt) },
-            onClosed = { reason -> close(); onClosed(reason) },
+            onClosed = { reason ->
+                closeReason = reason; close(); onClosed(reason)
+            },
         )
         ppp.start()
         sock.soTimeout = 1_000
         while (ppp.ipConfig == null && !closed) {
             if (System.currentTimeMillis() > deadline)
                 throw IllegalStateException(
-                    "L2TP/PPP negotiation timed out (auth or IPCP)")
+                    "ورود به سرور L2TP کامل نشد؛ نام کاربری یا رمز را چک کن")
             pumpOne()
         }
+        if (ppp.ipConfig == null) throw IllegalStateException(
+            closeReason ?: "اتصال L2TP قبل از کامل شدن قطع شد")
+        lastValidReceiveMs = System.currentTimeMillis()
         sock.soTimeout = 20_000
     }
 
     fun runLoop() {
         var lastKeepalive = System.currentTimeMillis()
+        if (lastValidReceiveMs == 0L)
+            lastValidReceiveMs = System.currentTimeMillis()
         try {
             while (!closed) {
                 // pumpOne swallows socket timeouts, so keepalive
-                // is checked here on a 10s pump cadence (the old
-                // catch-based keepalive could never fire).
+                // and dead-peer checks run here on a 10s cadence.
                 pumpOne(10_000)
-                if (floated && !closed &&
-                    System.currentTimeMillis() - lastKeepalive >= 20_000) {
+                if (closed) break
+                val now = System.currentTimeMillis()
+                // Dead peer: no valid ESP packet for 180s means
+                // the server/NAT mapping is gone; surface it
+                // instead of showing CONNECTED forever.
+                if (now - lastValidReceiveMs >= 180_000) {
+                    log("سرور L2TP جواب نمی‌ده؛ اتصال قطع شد")
+                    close()
+                    onClosed("سرور L2TP جواب نمی‌ده؛ اتصال قطع شد")
+                    break
+                }
+                // NAT keepalive regardless of floated: the
+                // floated flag only reflects what NAT-D told us;
+                // a NAT can still be in the path (or appear),
+                // and a 1-byte 0xFF every 20s is cheap insurance
+                // for the UDP mapping.
+                if (now - lastKeepalive >= 20_000) {
                     try { sendRaw(byteArrayOf(0xff.toByte())) }
                     catch (e: Exception) { }
-                    lastKeepalive = System.currentTimeMillis()
+                    lastKeepalive = now
                 }
             }
         } catch (e: Exception) {
             if (!closed) {
-                log("L2TP loop ended: ${e.message}")
+                log("اتصال L2TP قطع شد")
                 close()
                 onClosed(e.message ?: "L2TP connection lost")
             }
@@ -162,34 +244,21 @@ class L2tpClient(
 
     // ================= IKE phase 1 =================
     private fun phase1(deadline: Long) {
-        // Message 1: SA proposal + NAT-T vendor IDs
-        val transforms = listOf(
-            phase1Transform(1, 7, 256, 14),  // AES-256 group14
-            phase1Transform(2, 7, 128, 14),  // AES-128 group14
-            phase1Transform(3, 7, 256, 2),   // AES-256 group2
-            phase1Transform(4, 5, 0, 2),     // 3DES group2
-        )
-        val proposal = byteArrayOf(1, 1, 0, transforms.size.toByte()) +
-            chain(3, transforms)
-        val saBody = u32(1) + u32(1) +
-            payload(0, proposal) // proposal as nested payload
+        // Message 1: SA proposal + NAT-T vendor IDs. Built by the
+        // SAME builder the config test uses (buildMainModeMsg1), so
+        // test and connect can never send different packets again —
+        // that divergence (test packet correct, connect packet with
+        // exchange-type byte 0) is exactly what made test-all say
+        // "alive" while connect got no response (2026-12-21).
+        val (msg1, saBody) = buildMainModeMsg1(ckyI)
         saBodyI = saBody
-        val vidNatT = hexToBytes("4a131c81070358455c5728f20e95452f")
-        val vidNatTDraft = hexToBytes("cd60464335df21f87cfdb2fc68b6a448")
-        val msg1 = ikeHeader(nextPayload = 1, exchange = 2, flags = 0,
-            msgId = 0) +
-            payload(13, saBody) +
-            payload(13, vidNatT) +
-            payload(0, vidNatTDraft)
-        val resp2 = exchange(msg1, deadline, "IKE main mode msg1")
+        val resp2 = exchangeMsg1(msg1, deadline)
         parseHeader(resp2)
         val payloads2 = parsePayloads(resp2)
         val sa2 = payloads2.firstOrNull { it.type == 1 }
-            ?: throw IllegalStateException("IKE: no SA in response " +
-                "(server may not support L2TP/IPsec PSK)")
+            ?: throw IllegalStateException("سرور L2TP اتصال را قبول نکرد")
         parseChosenPhase1(sa2.body)
-        log("IKE phase1 proposal chosen: encr=$encrAlg " +
-            "keyLen=$keyLenBits group=$dhGroup")
+        log("در حال اتصال به سرور L2TP…")
 
         // DH
         val prime = dhPrime(dhGroup)
@@ -198,8 +267,11 @@ class L2tpClient(
         val pubBytes = pad(pub.toByteArray(), primeLen(dhGroup))
         val ni = ByteArray(32).also { random.nextBytes(it) }
 
-        // Message 3: KE + Ni + NAT-D x2
-        val natDRemote = natDHash(serverAddr, 500)
+        // Message 3: KE + Ni + NAT-D x2. Remote NAT-D uses the
+        // port msg1 actually reached (500 normally, 4500 when the
+        // 500 path was silent and we floated before msg3).
+        val remotePortForNatD = serverPort
+        val natDRemote = natDHash(serverAddr, remotePortForNatD)
         val natDLocal = natDHash(localAddr, localPort)
         val msg3 = ikeHeader(nextPayload = 4, exchange = 2, flags = 0,
             msgId = 0) +
@@ -207,18 +279,22 @@ class L2tpClient(
             payload(20, ni) +
             payload(20, natDRemote) +
             payload(0, natDLocal)
-        val resp4 = exchange(msg3, deadline, "IKE main mode msg3")
+        val resp4 = exchange(msg3, deadline, "اتصال L2TP") {
+            // Only a KE-first main-mode reply counts; a retransmitted
+            // msg2 (SA-first) must not be consumed as msg4.
+            exchangeType(it) == 2 && firstType(it) == 4
+        }
         val payloads4 = parsePayloads(resp4)
         val keR = payloads4.firstOrNull { it.type == 4 }?.body
-            ?: throw IllegalStateException("IKE: no KE in msg4")
+            ?: throw IllegalStateException("سرور L2TP جواب درستی نداد")
         val nr = payloads4.firstOrNull { it.type == 10 }?.body
-            ?: throw IllegalStateException("IKE: no nonce in msg4")
+            ?: throw IllegalStateException("سرور L2TP جواب درستی نداد")
         val natDs = payloads4.filter { it.type == 20 }.map { it.body }
 
         // NAT detection: if server's NAT-D set doesn't contain the
         // hashes we expect, a NAT is in the path -> float to 4500.
         val expectLocal = natDHash(localAddr, localPort)
-        val expectRemote = natDHash(serverAddr, 500)
+        val expectRemote = natDHash(serverAddr, remotePortForNatD)
         val natDetected = natDs.isNotEmpty() &&
             (natDs.none { it.contentEquals(expectLocal) } ||
                 natDs.none { it.contentEquals(expectRemote) })
@@ -227,7 +303,7 @@ class L2tpClient(
             serverPort = 4500
             socket!!.disconnect()
             socket!!.connect(serverAddr, 4500)
-            log("NAT detected; floated to UDP 4500 (NAT-T)")
+            log("در حال اتصال به سرور L2TP…")
         }
 
         val shared = BigInteger(1, keR).modPow(priv, prime)
@@ -249,30 +325,22 @@ class L2tpClient(
             payload(0, hashI)
         val msg5 = ikeHeader(nextPayload = 5, exchange = 2, flags = 1,
             msgId = 0) + encryptIke(plain5)
-        val resp6 = exchange(msg5, deadline, "IKE main mode msg5")
+        val resp6 = exchange(msg5, deadline, "اتصال L2TP") {
+            exchangeType(it) == 2 && (it[19].toInt() and 1) != 0
+        }
         val plain6 = decryptIke(resp6)
         val payloads6 = parsePayloadChain(plain6, firstType(resp6))
         val idR = payloads6.firstOrNull { it.type == 5 }?.body
-            ?: throw IllegalStateException(
-                "IKE: no ID in msg6 (wrong pre-shared key?)")
+            ?: throw IllegalStateException("کلید اشتراکی L2TP درست نیست")
         val hashR = payloads6.firstOrNull { it.type == 8 }?.body
-            ?: throw IllegalStateException("IKE: no HASH_R in msg6")
+            ?: throw IllegalStateException("کلید اشتراکی L2TP درست نیست")
         val expectedHashR = prf(skeyid, keR + pubBytes + ckyR + ckyI +
             saBodyI + idR)
         if (!hashR.contentEquals(expectedHashR)) {
-            throw IllegalStateException(
-                "IKE HASH_R mismatch (wrong pre-shared key?)")
+            throw IllegalStateException("کلید اشتراکی L2TP درست نیست")
         }
         phase1Iv = iv.copyOf()
-        log("IKE phase 1 complete (PSK authenticated)")
-    }
-
-    private fun phase1Transform(num: Int, encr: Int, keyBits: Int,
-                                group: Int): ByteArray {
-        var attrs = attr(1, encr) + attr(2, 2) + attr(3, 1) +
-            attr(4, group) + attr(11, 1) + attrVar(12, u32(86400))
-        if (keyBits > 0) attrs += attr(14, keyBits)
-        return byteArrayOf(num.toByte(), 1, 0, 0) + attrs
+        log("در حال اتصال به سرور L2TP…")
     }
 
     private fun parseChosenPhase1(saBody: ByteArray) {
@@ -339,22 +407,24 @@ class L2tpClient(
         iv = hash(phase1Iv + u32(msgId)).copyOf(blockSize())
         val msg1 = ikeHeader(nextPayload = 8, exchange = 32, flags = 1,
             msgId = msgId) + encryptIke(plain1)
-        val resp2 = exchange(msg1, deadline, "IKE quick mode msg1")
+        val resp2 = exchange(msg1, deadline, "اتصال L2TP") {
+            exchangeType(it) == 32 && msgIdOf(it) == msgId
+        }
         val plain2 = decryptIke(resp2)
         val payloads = parsePayloadChain(plain2, firstType(resp2))
         val sa2 = payloads.firstOrNull { it.type == 1 }
-            ?: throw IllegalStateException("IKE quick mode: no SA")
+            ?: throw IllegalStateException("سرور L2TP اتصال را قبول نکرد")
         val nr = payloads.firstOrNull { it.type == 10 }?.body
-            ?: throw IllegalStateException("IKE quick mode: no nonce")
+            ?: throw IllegalStateException("سرور L2TP جواب درستی نداد")
         parseChosenEsp(sa2.body)
-        log("ESP SA chosen: transform=$espTransform outSpi=$espOutSpi")
+        log("در حال اتصال به سرور L2TP…")
 
         // Verify HASH(2)
         val hash2 = payloads.firstOrNull { it.type == 8 }?.body
         val rest2 = plain2.copyOfRange(4 + (hash2?.size ?: 0), plain2.size)
         val expected2 = prf(skeyidA, u32(msgId) + ni + rest2)
         if (hash2 == null || !hash2.contentEquals(expected2)) {
-            throw IllegalStateException("IKE quick mode HASH(2) mismatch")
+            throw IllegalStateException("سرور L2TP جواب درستی نداد")
         }
 
         // Message 3: HASH(3)
@@ -373,7 +443,7 @@ class L2tpClient(
         espOutAuthKey = outMat.copyOfRange(keyLen, keyLen + authLen)
         espInKey = inMat.copyOf(keyLen)
         espInAuthKey = inMat.copyOfRange(keyLen, keyLen + authLen)
-        log("IKE quick mode complete; ESP transport up")
+        log("در حال اتصال به سرور L2TP…")
     }
 
     private fun espTransform(num: Int, transformId: Int, keyBits: Int,
@@ -442,12 +512,19 @@ class L2tpClient(
     }
 
     private fun espDecrypt(packet: ByteArray): ByteArray? {
-        if (packet.size < 8 + 8 + 12) return null
+        // Size first: header(8) + IV(block) + at least one
+        // ciphertext block + ICV(12). The old check (28) let a
+        // 28..35-byte AES packet reach copyOfRange(24, size-12)
+        // with end < start and crash the run loop.
+        if (!isEspPacketSizeValid(packet.size, espTransform))
+            return null
         val spi = u32At(packet, 0)
         if (spi != espInSpi) return null
-        // Anti-replay: sequence must strictly increase.
+        // Anti-replay sliding window: reordering inside the
+        // window is normal UDP behaviour, replays are not.
+        // Peek now, mark only after ICV/decrypt succeed.
         val seq = u32At(packet, 4).toLong() and 0xffffffffL
-        if (seq <= espInLastSeq) return null
+        if (espReplay.isReplay(seq)) return null
         val block = if (espTransform == 12) 16 else 8
         val mac = Mac.getInstance("HmacSHA1")
         mac.init(SecretKeySpec(espInAuthKey, "HmacSHA1"))
@@ -455,7 +532,7 @@ class L2tpClient(
             packet.copyOfRange(0, packet.size - 12)).copyOf(12)
         val actual = packet.copyOfRange(packet.size - 12, packet.size)
         if (!MessageDigest.isEqual(expected, actual)) {
-            log("ESP ICV mismatch; dropping packet")
+            log("یک بسته‌ی خراب از سرور L2TP رسید و رد شد")
             return null
         }
         val espIv = packet.copyOfRange(8, 8 + block)
@@ -475,7 +552,8 @@ class L2tpClient(
         if (nextHeader != 17 || padLen + 2 > plain.size) return null
         val udp = plain.copyOfRange(0, plain.size - 2 - padLen)
         if (udp.size < 8) return null
-        espInLastSeq = seq
+        espReplay.mark(seq)
+        lastValidReceiveMs = System.currentTimeMillis()
         return udp.copyOfRange(8, udp.size) // L2TP packet
     }
 
@@ -491,8 +569,8 @@ class L2tpClient(
             avp(10, u16(8)),                         // receive window
         ), deadline, expectMsg = 2)
         peerTunnelId = avpU16(resp, 9)
-            ?: throw IllegalStateException("L2TP: no tunnel id in SCCRP")
-        log("L2TP tunnel up: peer tunnel $peerTunnelId")
+            ?: throw IllegalStateException("سرور L2TP اتصال را قبول نکرد")
+        log("در حال اتصال به سرور L2TP…")
         sendL2tpControl(3, emptyList()) // SCCCN
         // ICRQ
         resp = l2tpExchange(10, listOf(
@@ -500,9 +578,9 @@ class L2tpClient(
             avp(15, u32(1)),
         ), deadline, expectMsg = 11)
         peerSessionId = avpU16(resp, 14)
-            ?: throw IllegalStateException("L2TP: no session id in ICRP")
+            ?: throw IllegalStateException("سرور L2TP اتصال را قبول نکرد")
         sendL2tpControl(12, listOf(avp(24, u32(100_000_000)))) // ICCN
-        log("L2TP session up: peer session $peerSessionId")
+        log("در حال اتصال به سرور L2TP…")
     }
 
     private fun l2tpExchange(msgType: Int, avps: List<ByteArray>,
@@ -523,13 +601,11 @@ class L2tpClient(
                     sendL2tpAck()
                     return parsed.avps
                 }
-                if (type == 4) throw IllegalStateException(
-                    "L2TP tunnel refused by server (StopCCN)")
+                if (type == 4) throw IllegalStateException("سرور L2TP اتصال را رد کرد")
             }
             if (attempts >= 5) break
         }
-        throw IllegalStateException(
-            "L2TP control timeout waiting for message $expectMsg")
+        throw IllegalStateException("سرور L2TP جواب نداد")
     }
 
     private data class L2tpPacket(
@@ -613,8 +689,9 @@ class L2tpClient(
             l2tpNr = (parsed.ns + 1) and 0xffff
             val type = avpU16(parsed.avps, 0)
             if (type == 4 || type == 14) { // StopCCN / CDN
+                closeReason = "اتصال L2TP از طرف سرور قطع شد"
                 close()
-                onClosed("L2TP disconnected by server")
+                onClosed(closeReason!!)
             } else if (parsed.avps.isNotEmpty()) {
                 sendL2tpAck()
             }
@@ -666,23 +743,66 @@ class L2tpClient(
         }
     }
 
-    /** Send IKE message, wait for response with retransmits. */
+    /**
+     * Main-mode msg1 with the same path the config test probes:
+     * UDP 500 first; if silent, float to UDP 4500 with the NAT-T
+     * non-ESP marker and retry (some networks block 500 but pass
+     * 4500; some servers answer IKE only there). Test and connect
+     * must walk the identical path or "test alive / connect dead"
+     * comes back.
+     */
+    private fun exchangeMsg1(msg1: ByteArray, deadline: Long): ByteArray {
+        val accept: (ByteArray) -> Boolean = { exchangeType(it) == 2 }
+        try {
+            return exchange(msg1, deadline, "اتصال L2TP",
+                maxAttempts = 3, attemptWaitMs = 2_000, accept = accept)
+        } catch (e: IkeRefusedException) {
+            throw e // definitive refusal; 4500 retry cannot help
+        } catch (e: IllegalStateException) {
+            log("سرور L2TP جواب نداد؛ یک راه دیگر را امتحان می‌کنم…")
+        }
+        floated = true
+        serverPort = 4500
+        socket!!.disconnect()
+        socket!!.connect(serverAddr, 4500)
+        localPort = socket!!.localPort
+        return exchange(msg1, deadline, "اتصال L2TP",
+            maxAttempts = 3, attemptWaitMs = 2_000, accept = accept)
+    }
+
+    /** Send IKE message, wait for a response [accept] approves,
+     *  with retransmits. Non-matching packets (retransmitted
+     *  earlier messages, duplicates) are ignored, not consumed.
+     *  An unencrypted Notify payload is a definitive refusal and
+     *  throws immediately with its type. */
     private fun exchange(msg: ByteArray, deadline: Long,
-                         what: String): ByteArray {
+                         what: String,
+                         maxAttempts: Int = 5,
+                         attemptWaitMs: Long = 3_000,
+                         accept: (ByteArray) -> Boolean): ByteArray {
         var attempts = 0
         while (System.currentTimeMillis() < deadline) {
             sendIke(msg)
             attempts++
-            val waitUntil = System.currentTimeMillis() + 3_000
+            val waitUntil = System.currentTimeMillis() + attemptWaitMs
             while (System.currentTimeMillis() < waitUntil) {
                 val resp = receiveIke(500) ?: continue
-                return resp
+                // Only ERROR notifies (<16384, e.g. NO-PROPOSAL-
+                // CHOSEN=14) are a definitive refusal. Status
+                // notifies (>=16384: INITIAL-CONTACT=24578, DPD
+                // R-U-THERE=36136, ...) are informational and
+                // must not kill the exchange.
+                errorNotifyTypeOf(resp)?.let { type ->
+                    throw IkeRefusedException(type)
+                }
+                if (accept(resp)) return resp
+                log("در حال اتصال به سرور L2TP…")
             }
-            if (attempts >= 5) break
+            if (attempts >= maxAttempts) break
         }
         throw IllegalStateException(
-            "$what: no response from server (UDP 500/4500 blocked, " +
-                "or server is not L2TP/IPsec)")
+            "سرور L2TP جواب نداد؛ ممکنه شبکه‌ت این پروتکل " +
+                "رو بسته باشه")
     }
 
     private fun receiveIke(timeoutMs: Int): ByteArray? {
@@ -716,8 +836,17 @@ class L2tpClient(
 
     private fun ikeHeader(nextPayload: Int, exchange: Int, flags: Int,
                           msgId: Int): ByteArray =
+        // ISAKMP header: cookies(16) nextPayload(1) version(1)
+        // exchangeType(1) flags(1) msgId(4) length(4).
+        // BUG FIXED 2026-12-21: this used to emit
+        // (next, 0x10, flags, 0) — the exchange type was dropped,
+        // flags landed in the exchange slot (0 for msg1/msg3, so
+        // servers silently dropped them; 1=Base mode for msg5/quick
+        // with the encryption flag missing). The config test built
+        // its own correct packet, hence test-alive/connect-dead.
         ckyI + ckyR + byteArrayOf(nextPayload.toByte(), 0x10,
-            flags.toByte(), 0) + u32(msgId) + u32(0) // length patched later
+            exchange.toByte(), flags.toByte()) +
+            u32(msgId) + u32(0) // length patched later
 
     private fun parseHeader(msg: ByteArray) {
         if (msg.size >= 16) ckyR = msg.copyOfRange(8, 16)
@@ -725,6 +854,11 @@ class L2tpClient(
 
     private fun firstType(msg: ByteArray): Int =
         msg[16].toInt() and 0xff
+
+    private fun exchangeType(msg: ByteArray): Int =
+        msg[18].toInt() and 0xff
+
+    private fun msgIdOf(msg: ByteArray): Int = u32At(msg, 20)
 
     private fun parsePayloads(msg: ByteArray): List<IkePayload> =
         parsePayloadChain(msg.copyOfRange(28, msg.size), firstType(msg))
@@ -843,12 +977,130 @@ class L2tpClient(
             ((b[off + 2].toInt() and 0xff) shl 8) or
             (b[off + 3].toInt() and 0xff)
 
-    private fun hexToBytes(hex: String): ByteArray =
-        ByteArray(hex.length / 2) {
-            hex.substring(it * 2, it * 2 + 2).toInt(16).toByte()
-        }
+    /** Server sent an IKE Notify refusal (type kept for code,
+     *  plain Persian message for the user). */
+    class IkeRefusedException(val notifyType: Int) :
+        IllegalStateException("سرور L2TP اتصال را رد کرد")
 
     companion object {
+        /**
+         * The one and only IKEv1 main-mode message 1 builder.
+         * Connect (phase1) and the config test (HandshakeTester)
+         * both send exactly these bytes; only the initiator cookie
+         * differs per attempt. Returns packet to SA body (the SA
+         * body feeds HASH_I in msg5).
+         */
+        fun buildMainModeMsg1(ckyI: ByteArray):
+                Pair<ByteArray, ByteArray> {
+            fun u16(v: Int) =
+                byteArrayOf((v shr 8).toByte(), v.toByte())
+            fun u32(v: Int) = byteArrayOf(
+                (v shr 24).toByte(), (v shr 16).toByte(),
+                (v shr 8).toByte(), v.toByte())
+            fun payload(next: Int, body: ByteArray) =
+                byteArrayOf(next.toByte(), 0) +
+                    u16(4 + body.size) + body
+            fun attr(type: Int, value: Int) =
+                u16(0x8000 or type) + u16(value)
+            fun attrVar(type: Int, value: ByteArray) =
+                u16(type) + u16(value.size) + value
+            fun transform(num: Int, encr: Int, keyBits: Int,
+                          group: Int): ByteArray {
+                var attrs = attr(1, encr) + attr(2, 2) + attr(3, 1) +
+                    attr(4, group) + attr(11, 1) +
+                    attrVar(12, u32(86400))
+                if (keyBits > 0) attrs += attr(14, keyBits)
+                return byteArrayOf(num.toByte(), 1, 0, 0) + attrs
+            }
+            val transforms = listOf(
+                transform(1, 7, 256, 14),  // AES-256 group14
+                transform(2, 7, 128, 14),  // AES-128 group14
+                transform(3, 7, 256, 2),   // AES-256 group2
+                transform(4, 5, 0, 2),     // 3DES group2
+            )
+            var chain = ByteArray(0)
+            transforms.forEachIndexed { i, t ->
+                chain += payload(
+                    if (i == transforms.lastIndex) 0 else 3, t)
+            }
+            val proposal = byteArrayOf(1, 1, 0,
+                transforms.size.toByte()) + chain
+            val saBody = u32(1) + u32(1) + payload(0, proposal)
+            fun hex(h: String) = ByteArray(h.length / 2) {
+                h.substring(it * 2, it * 2 + 2).toInt(16).toByte()
+            }
+            val body = payload(13, saBody) +
+                payload(13, hex("4a131c81070358455c5728f20e95452f")) +
+                payload(0, hex("cd60464335df21f87cfdb2fc68b6a448"))
+            // next=SA(1), version 1.0, exchange=main mode(2), flags=0
+            val header = ckyI + ByteArray(8) +
+                byteArrayOf(1, 0x10, 2, 0) + u32(0) +
+                u32(28 + body.size)
+            return (header + body) to saBody
+        }
+
+        /**
+         * Notify type if [msg] is an unencrypted IKE message whose
+         * first payload is Notify (11), else null. Shared by
+         * connect and test so a refusal is never read as "alive".
+         */
+        fun notifyTypeOf(msg: ByteArray): Int? {
+            if (msg.size < 28 + 4 + 8) return null
+            if ((msg[16].toInt() and 0xff) != 11) return null
+            if ((msg[19].toInt() and 1) != 0) return null // encrypted
+            // Notify body: DOI(4) protocol(1) spiSize(1) type(2)
+            return ((msg[38].toInt() and 0xff) shl 8) or
+                (msg[39].toInt() and 0xff)
+        }
+
+        /** RFC 2408: notify types < 16384 are errors (refusal),
+         *  >= 16384 are status/informational. */
+        fun isErrorNotify(type: Int): Boolean = type in 0 until 16384
+
+        /** Notify type only when it is an error refusal. */
+        fun errorNotifyTypeOf(msg: ByteArray): Int? =
+            notifyTypeOf(msg)?.takeIf { isErrorNotify(it) }
+
+        /**
+         * Minimum well-formed ESP packet: SPI+seq(8) + IV +
+         * ciphertext (whole blocks, at least enough for UDP
+         * header 8 + pad-len + next-header) + ICV(12).
+         * AES: 8+16+16+12=52. 3DES: 8+8+16+12=44.
+         */
+        internal fun isEspPacketSizeValid(size: Int,
+                                          transform: Int): Boolean {
+            val block = if (transform == 12) 16 else 8
+            val minCipher = if (transform == 12) 16 else 16
+            val min = 8 + block + minCipher + 12
+            if (size < min) return false
+            return (size - 8 - block - 12) % block == 0
+        }
+
+        /**
+         * Resolve preferring IPv4. L2TP/IPsec identity and traffic
+         * selectors here are IPv4 (ID type 1); an IPv6 answer from
+         * getByName would silently produce malformed payloads.
+         * Test probes use the same resolution as connect.
+         */
+        fun resolveIpv4First(host: String): InetAddress {
+            val all = InetAddress.getAllByName(host)
+            return all.firstOrNull {
+                it is java.net.Inet4Address
+            } ?: all.first()
+        }
+
+        private fun interfaceAddressFor(
+            server: InetAddress): InetAddress? = try {
+            java.net.NetworkInterface.getNetworkInterfaces()
+                ?.toList().orEmpty()
+                .filter { it.isUp && !it.isLoopback }
+                .flatMap { it.inetAddresses.toList() }
+                .firstOrNull {
+                    it is java.net.Inet4Address &&
+                        !it.isLoopbackAddress
+                }
+        } catch (e: Exception) { null }
+
         // RFC 3526 group 14 (2048-bit MODP), exact prime
         private const val DH14 =
             "FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74" +

@@ -44,7 +44,9 @@ object Analyzer {
         val schemes = listOf(
             "vless://" to "VLESS", "vmess://" to "VMess", "trojan://" to "Trojan",
             "ss://" to "Shadowsocks", "hysteria2://" to "Hysteria2",
-            "hy2://" to "Hysteria2", "tuic://" to "TUIC",
+            "hy2://" to "Hysteria2",
+            // No TUIC (Saeid: not supported): tuic:// stays
+            // "unknown" instead of being classified.
             "socks://" to "SOCKS", "socks5://" to "SOCKS5"
         )
         for ((scheme, name) in schemes)

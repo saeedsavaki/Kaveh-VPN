@@ -1,6 +1,7 @@
 package app.kaveh.vpn.core
 
 import java.io.ByteArrayOutputStream
+import java.security.MessageDigest
 import java.util.Base64
 
 enum class Protocol(val label: String) {
@@ -28,6 +29,9 @@ data class ServerConfig(
     val pingMs: Long? = null,
     val speedMbps: Double? = null,
     val testLevel: TestLevel = TestLevel.NONE,
+    // Legacy persisted flag from the removed WARP feature
+    // (2026-12-21). Kept so old stored configs still load
+    // (Store.kt column); nothing sets or reads it in UI anymore.
     val isWarpGenerated: Boolean = false,
     // Per-config usage stats (Saeid item 5): persisted across sessions.
     // Real counters wire up with the engine connection (phase 2);
@@ -48,6 +52,30 @@ data class ServerConfig(
 
 object ConfigParser {
 
+    /** Stable config id: first 16 hex chars of SHA-256(raw).
+     *  String.hashCode() collided across different links and
+     *  produced negative ids; ids key stored configs/chain
+     *  selection, so collisions silently mixed profiles up. */
+    fun stableId(raw: String): String =
+        MessageDigest.getInstance("SHA-256")
+            .digest(raw.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }.take(16)
+
+    /** Query keys whose canonical spelling the builder reads.
+     *  Links arrive with SECURITY=, ServiceName=, PBK= ... and
+     *  were silently ignored (case-sensitive map). Values are
+     *  never touched, only known keys are canonicalised. */
+    private val KNOWN_KEYS = listOf(
+        "security", "type", "pbk", "sid", "sni", "host", "path",
+        "flow", "fp", "alpn", "serviceName", "headerType",
+        "authority", "extra", "spx", "publicKey", "shortId",
+        "obfs", "obfs-password", "insecure", "mport", "plugin",
+        "hop-interval",
+        "method", "password", "address", "mtu", "reserved",
+        "dns", "allowedIPs", "persistentKeepalive", "privateKey",
+        "presharedKey", "mode", "multiMode", "encryption"
+    ).associateBy { it.lowercase() }
+
     fun parseLink(link: String, group: String = "Manual"): ServerConfig? {
         val raw = link.trim()
         // Scheme is case-insensitive (VLESS://...); the rest of the
@@ -60,7 +88,14 @@ object ConfigParser {
             t.startsWith("trojan://") -> parseUrlStyle(t, Protocol.TROJAN, group)
             t.startsWith("hysteria2://") || t.startsWith("hy2://") ->
                 parseUrlStyle(t, Protocol.HYSTERIA2, group)
-            t.startsWith("vmess://") -> parseVmess(t, group)
+            t.startsWith("vmess://") ->
+                // AEAD form vmess://uuid@host:port?query#name has
+                // an '@'; the legacy form is base64(JSON) and the
+                // base64 alphabet contains no '@'.
+                if ('@' in t.removePrefix("vmess://")
+                        .substringBefore('#'))
+                    parseUrlStyle(t, Protocol.VMESS, group)
+                else parseVmess(t, group)
             t.startsWith("ss://") -> parseShadowsocks(t, group)
             t.startsWith("socks://") || t.startsWith("socks5://") ->
                 parseUrlStyle(t, Protocol.SOCKS, group)
@@ -129,7 +164,11 @@ object ConfigParser {
         if (q.isNullOrBlank()) return emptyMap()
         return q.split('&').mapNotNull {
             val kv = it.split('=', limit = 2)
-            if (kv.size == 2) urlDecode(kv[0]) to urlDecode(kv[1]) else null
+            if (kv.size == 2) {
+                val key = urlDecode(kv[0])
+                (KNOWN_KEYS[key.lowercase()] ?: key) to
+                    urlDecode(kv[1])
+            } else null
         }.toMap()
     }
 
@@ -143,12 +182,59 @@ object ConfigParser {
         val authority = afterScheme.substringBefore('?')
             .substringBefore('/')
         val userinfo = if ('@' in authority) authority.substringBeforeLast('@') else ""
-        val hostPort = if ('@' in authority) authority.substringAfterLast('@') else authority
+        var hostPort = if ('@' in authority) authority.substringAfterLast('@') else authority
+        // Hysteria2 port hopping: host:443,8443-8500 (or a bare
+        // range host:443-8500). First port is the connect port;
+        // the full spec is kept as the mport param.
+        var hopSpec: String? = null
+        if (proto == Protocol.HYSTERIA2) {
+            val comma = hostPort.indexOf(',')
+            val portPart = hostPort.substringAfterLast(':', "")
+            when {
+                comma >= 0 -> {
+                    val tail = hostPort.substring(comma + 1)
+                    if (!tail.matches(Regex("[0-9,\\-]+")))
+                        return null
+                    hopSpec = hostPort.substring(comma + 1)
+                        .let { hostPort.substring(0, comma)
+                            .substringAfterLast(':') + "," + it }
+                    hostPort = hostPort.substring(0, comma)
+                }
+                '-' in portPart &&
+                    portPart.matches(Regex("[0-9\\-]+")) -> {
+                    hopSpec = portPart
+                    hostPort = hostPort.substringBeforeLast(':') +
+                        ":" + portPart.substringBefore('-')
+                }
+            }
+        }
         val (host, parsedPort) = splitHostPort(hostPort) ?: return null
-        val port = parsedPort ?: defaultPort(proto)
+        val port = parsedPort ?: if (link.substringBefore("://")
+                .lowercase() == "https") 443 else defaultPort(proto)
         if (host.isBlank() || host.any { it.isWhitespace() }) return null
         val params = parseQuery(query).toMutableMap()
         if (userinfo.isNotBlank()) params["userinfo"] = urlDecode(userinfo)
+        // https:// proxy links are HTTP-over-TLS; dropping the
+        // scheme sent the proxy credentials in plaintext.
+        if (link.substringBefore("://").lowercase() == "https")
+            params["security"] = "tls"
+        if (hopSpec != null && params["mport"].isNullOrBlank())
+            params["mport"] = hopSpec
+        // VMess AEAD: userinfo is the UUID the builder reads as id.
+        if (proto == Protocol.VMESS && userinfo.isNotBlank())
+            params["id"] = urlDecode(userinfo)
+        // A vless/trojan/hy2 link with no credential at all can
+        // never connect; reject it instead of saving a dead card.
+        if (proto == Protocol.VLESS || proto == Protocol.TROJAN ||
+            proto == Protocol.HYSTERIA2) {
+            val hasCredential = userinfo.isNotBlank() ||
+                params.entries.any {
+                    (it.key.equals("password", true) ||
+                        it.key.equals("id", true)) &&
+                        it.value.isNotBlank()
+                }
+            if (!hasCredential) return null
+        }
         if (proto == Protocol.WIREGUARD) {
             // wireguard://<privateKey>@host:port?publickey=...&
             // presharedkey=... — userinfo IS the private key; query
@@ -164,7 +250,7 @@ object ConfigParser {
             }
         }
         return ServerConfig(
-            id = link.hashCode().toString(), name = name.ifBlank { host },
+            id = stableId(link), name = name.ifBlank { host },
             protocol = proto, host = host, port = port, group = group,
             raw = link, params = params
         )
@@ -184,13 +270,17 @@ object ConfigParser {
 
     /** vmess://base64(json) */
     private fun parseVmess(link: String, group: String): ServerConfig? {
-        val json = b64DecodeLoose(link.removePrefix("vmess://")) ?: return null
+        // Some generators append #name after the base64 body;
+        // '#' is not base64 and broke the decode.
+        val (body, fragName) = splitFragment(
+            link.removePrefix("vmess://"))
+        val json = b64DecodeLoose(body) ?: return null
         fun field(k: String): String =
             Regex(""""$k"\s*:\s*"?([^",}]*)"?""").find(json)?.groupValues?.get(1) ?: ""
         val host = field("add"); if (host.isBlank()) return null
         return ServerConfig(
-            id = link.hashCode().toString(),
-            name = field("ps").ifBlank { host },
+            id = stableId(link),
+            name = field("ps").ifBlank { fragName }.ifBlank { host },
             protocol = Protocol.VMESS, host = host,
             port = field("port").let { rawPort ->
                 if (rawPort.isBlank()) 443
@@ -201,11 +291,22 @@ object ConfigParser {
             params = mapOf(
                 "id" to field("id"), "aid" to field("aid"), "net" to field("net"),
                 "tls" to field("tls"), "sni" to field("sni"), "path" to field("path"),
-                "host" to field("host"), "scy" to field("scy")
+                "host" to field("host"), "scy" to field("scy"),
+                // type = header camouflage (none/http) for VMess,
+                // alpn/fp feed tlsSettings; dropping them broke
+                // fingerprint/ALPN-pinned servers.
+                "type" to field("type"), "alpn" to field("alpn"),
+                "fp" to field("fp"),
+                // gRPC VMess carries the service name in path.
+                "serviceName" to if (field("net")
+                        .equals("grpc", true)) field("path") else ""
             )
         )
     }
 
+    // ?plugin=... (SIP003) is preserved in params; SsPlugin maps
+    // v2ray-plugin/obfs-local onto core transports or the obfs-tls
+    // relay, and reports anything else as unsupported.
     /** ss://base64(method:password)@host:port#name  OR  ss://base64(method:password@host:port)#name */
     private fun parseShadowsocks(link: String, group: String): ServerConfig? {
         val (main, name) = splitFragment(link.removePrefix("ss://"))
@@ -230,7 +331,7 @@ object ConfigParser {
         val method = decodedUser.substringBefore(':')
         val password = decodedUser.substringAfter(':', "")
         return ServerConfig(
-            id = link.hashCode().toString(), name = name.ifBlank { host },
+            id = stableId(link), name = name.ifBlank { host },
             protocol = Protocol.SHADOWSOCKS, host = host, port = port,
             group = group, raw = link,
             params = parseQuery(query) + mapOf("method" to method, "password" to password)
@@ -255,16 +356,20 @@ object ConfigParser {
         val (host, parsedPort) = splitHostPort(endpoint) ?: return null
         val port = parsedPort ?: 51820
         if (host.isBlank()) return null
-        val amnezia = listOf("Jc", "Jmin", "Jmax", "S1", "S2", "H1", "H2", "H3", "H4")
+        val amnezia = listOf("Jc", "Jmin", "Jmax", "S1", "S2", "S3",
+            "S4", "H1", "H2", "H3", "H4", "I1", "I2", "I3", "I4",
+            "I5", "HeaderProtectionKey", "ContentPaddingAddition")
             .any { kv(it).isNotBlank() }
         return ServerConfig(
-            id = text.hashCode().toString(), name = name,
+            id = stableId(text), name = name,
             protocol = if (amnezia) Protocol.AMNEZIAWG else Protocol.WIREGUARD,
             host = host, port = port, group = group, raw = text,
             params = mapOf(
                 "privateKey" to kv("PrivateKey"), "address" to kv("Address"),
                 "dns" to kv("DNS"), "publicKey" to kv("PublicKey"),
-                "allowedIps" to kv("AllowedIPs"), "presharedKey" to kv("PresharedKey")
+                "allowedIps" to kv("AllowedIPs"), "presharedKey" to kv("PresharedKey"),
+                "mtu" to kv("MTU"),
+                "persistentKeepalive" to kv("PersistentKeepalive")
             )
         )
     }
@@ -293,7 +398,7 @@ object ConfigParser {
             else -> "udp"
         }
         return ServerConfig(
-            id = text.hashCode().toString(), name = name,
+            id = stableId(text), name = name,
             protocol = Protocol.OPENVPN, host = remote.groupValues[1],
             port = port, group = group, raw = text,
             params = mapOf("transport" to proto)

@@ -192,18 +192,155 @@ object Blake2s {
  * RFC 8439; verified against the RFC test vector in unit tests.
  */
 object ChaChaPoly {
+    // Platform ChaCha20-Poly1305 (API 28+, BoringSSL-backed on
+    // Android) is far faster and lighter on battery than the
+    // pure-Kotlin path below, which stays as the API 26/27
+    // fallback. Detected once; Cipher is not thread-safe, so
+    // one instance per thread, re-initialised per packet.
+    private val platformCipher: ThreadLocal<javax.crypto.Cipher?> =
+        ThreadLocal()
+    @Volatile private var platformChecked = false
+    @Volatile private var platformAvailable = false
+
+    private fun cipherOrNull(): javax.crypto.Cipher? {
+        if (!platformChecked) {
+            platformAvailable = try {
+                javax.crypto.Cipher.getInstance("ChaCha20-Poly1305")
+                true
+            } catch (e: Exception) { false }
+            platformChecked = true
+        }
+        if (!platformAvailable) return null
+        var c = platformCipher.get()
+        if (c == null) {
+            c = try {
+                javax.crypto.Cipher.getInstance("ChaCha20-Poly1305")
+            } catch (e: Exception) { null }
+            platformCipher.set(c)
+        }
+        return c
+    }
+
+    private fun platformCrypt(encrypt: Boolean, key: ByteArray,
+                              nonce: ByteArray, aad: ByteArray,
+                              data: ByteArray): ByteArray? {
+        val cipher = cipherOrNull() ?: return null
+        return try {
+            cipher.init(
+                if (encrypt) javax.crypto.Cipher.ENCRYPT_MODE
+                else javax.crypto.Cipher.DECRYPT_MODE,
+                javax.crypto.spec.SecretKeySpec(key, "ChaCha20"),
+                javax.crypto.spec.IvParameterSpec(nonce))
+            if (aad.isNotEmpty()) cipher.updateAAD(aad)
+            cipher.doFinal(data)
+        } catch (e: Exception) {
+            // Tag mismatch on decrypt must stay null; any other
+            // platform failure falls back to the pure path by
+            // rethrowing as a marker the caller distinguishes.
+            if (!encrypt &&
+                e is javax.crypto.AEADBadTagException)
+                throw e
+            null
+        }
+    }
+
     fun encrypt(key: ByteArray, nonceCounter: Long, aad: ByteArray,
                 plain: ByteArray): ByteArray {
         require(key.size == 32) { "ChaChaPoly key must be 32 bytes" }
         val nonce = ByteArray(12)
         for (i in 0 until 8) nonce[4 + i] =
             (nonceCounter ushr (8 * i)).toByte()
+        platformCrypt(true, key, nonce, aad, plain)?.let { return it }
         val polyKey = chachaBlock(key, nonce, 0).copyOf(32)
         val cipher = chachaXor(key, nonce, 1, plain)
         val macData = aad + pad16(aad.size) + cipher +
             pad16(cipher.size) + le64(aad.size.toLong()) +
             le64(cipher.size.toLong())
         return cipher + poly1305Mac(polyKey, macData)
+    }
+
+    /** Raw ChaCha20 keystream XOR (AmneziaWG header protection). */
+    fun keystream(key: ByteArray, nonce12: ByteArray,
+                  data: ByteArray): ByteArray {
+        require(key.size == 32 && nonce12.size == 12)
+        return chachaXor(key, nonce12, 0, data)
+    }
+
+    /** AEAD decrypt; null on tag mismatch (never partial data). */
+    fun decrypt(key: ByteArray, nonceCounter: Long, aad: ByteArray,
+                cipherAndTag: ByteArray): ByteArray? {
+        require(key.size == 32) { "ChaChaPoly key must be 32 bytes" }
+        if (cipherAndTag.size < 16) return null
+        val nonce = ByteArray(12)
+        for (i in 0 until 8) nonce[4 + i] =
+            (nonceCounter ushr (8 * i)).toByte()
+        return decryptWithNonce(key, nonce, aad, cipherAndTag)
+    }
+
+    /** XChaCha20-Poly1305 decrypt (24-byte nonce); WireGuard
+     *  cookie replies use it. Null on tag mismatch. */
+    fun xDecrypt(key: ByteArray, nonce24: ByteArray, aad: ByteArray,
+                 cipherAndTag: ByteArray): ByteArray? {
+        require(key.size == 32 && nonce24.size == 24)
+        if (cipherAndTag.size < 16) return null
+        val subKey = hChaCha20(key, nonce24.copyOf(16))
+        val nonce = ByteArray(12)
+        nonce24.copyOfRange(16, 24).copyInto(nonce, 4)
+        return decryptWithNonce(subKey, nonce, aad, cipherAndTag)
+    }
+
+    private fun decryptWithNonce(key: ByteArray, nonce: ByteArray,
+                                 aad: ByteArray,
+                                 cipherAndTag: ByteArray): ByteArray? {
+        try {
+            platformCrypt(false, key, nonce, aad, cipherAndTag)
+                ?.let { return it }
+        } catch (e: javax.crypto.AEADBadTagException) {
+            return null
+        }
+        val cipher = cipherAndTag.copyOf(cipherAndTag.size - 16)
+        val tag = cipherAndTag.copyOfRange(
+            cipherAndTag.size - 16, cipherAndTag.size)
+        val polyKey = chachaBlock(key, nonce, 0).copyOf(32)
+        val macData = aad + pad16(aad.size) + cipher +
+            pad16(cipher.size) + le64(aad.size.toLong()) +
+            le64(cipher.size.toLong())
+        val expected = poly1305Mac(polyKey, macData)
+        var diff = 0
+        for (i in 0 until 16)
+            diff = diff or (expected[i].toInt() xor tag[i].toInt())
+        if (diff != 0) return null
+        return chachaXor(key, nonce, 1, cipher)
+    }
+
+    /** HChaCha20 (draft-arciszewski-xchacha): ChaCha core without
+     *  the final add, outputs state words 0-3 and 12-15. */
+    internal fun hChaCha20(key: ByteArray, nonce16: ByteArray):
+            ByteArray {
+        val consts = "expand 32-byte k".toByteArray(Charsets.US_ASCII)
+        val st = IntArray(16)
+        for (i in 0 until 4) st[i] = le32(consts, i * 4)
+        for (i in 0 until 8) st[4 + i] = le32(key, i * 4)
+        for (i in 0 until 4) st[12 + i] = le32(nonce16, i * 4)
+        fun rot(v: Int, n: Int) = (v shl n) or (v ushr (32 - n))
+        fun qr(a: Int, b: Int, c: Int, d: Int) {
+            st[a] += st[b]; st[d] = rot(st[d] xor st[a], 16)
+            st[c] += st[d]; st[b] = rot(st[b] xor st[c], 12)
+            st[a] += st[b]; st[d] = rot(st[d] xor st[a], 8)
+            st[c] += st[d]; st[b] = rot(st[b] xor st[c], 7)
+        }
+        repeat(10) {
+            qr(0, 4, 8, 12); qr(1, 5, 9, 13)
+            qr(2, 6, 10, 14); qr(3, 7, 11, 15)
+            qr(0, 5, 10, 15); qr(1, 6, 11, 12)
+            qr(2, 7, 8, 13); qr(3, 4, 9, 14)
+        }
+        val out = ByteArray(32)
+        val words = intArrayOf(0, 1, 2, 3, 12, 13, 14, 15)
+        for ((j, w) in words.withIndex())
+            for (i in 0 until 4)
+                out[j * 4 + i] = (st[w] ushr (8 * i)).toByte()
+        return out
     }
 
     private fun pad16(n: Int): ByteArray =
@@ -266,8 +403,112 @@ object ChaChaPoly {
         return out
     }
 
-    /** Poly1305 one-time MAC (RFC 8439 section 2.5), BigInteger. */
+    /**
+     * Poly1305 one-time MAC (RFC 8439 section 2.5), 26-bit limb
+     * arithmetic. The BigInteger version below cost ~80 modular
+     * multiplications per 1280-byte packet and was the AmneziaWG
+     * engine's main software bottleneck on the fallback path;
+     * it stays as the test reference.
+     */
     internal fun poly1305Mac(key: ByteArray, msg: ByteArray): ByteArray {
+        require(key.size == 32)
+        fun load32(b: ByteArray, off: Int): Long =
+            (b[off].toLong() and 0xff) or
+                ((b[off + 1].toLong() and 0xff) shl 8) or
+                ((b[off + 2].toLong() and 0xff) shl 16) or
+                ((b[off + 3].toLong() and 0xff) shl 24)
+        // r clamped, split into 26-bit limbs.
+        val t0 = load32(key, 0); val t1 = load32(key, 4)
+        val t2 = load32(key, 8); val t3 = load32(key, 12)
+        val r0 = t0 and 0x3ffffff
+        val r1 = ((t0 ushr 26) or (t1 shl 6)) and 0x3ffff03
+        val r2 = ((t1 ushr 20) or (t2 shl 12)) and 0x3ffc0ff
+        val r3 = ((t2 ushr 14) or (t3 shl 18)) and 0x3f03fff
+        val r4 = (t3 ushr 8) and 0x00fffff
+        val s1 = r1 * 5; val s2 = r2 * 5
+        val s3 = r3 * 5; val s4 = r4 * 5
+        var h0 = 0L; var h1 = 0L; var h2 = 0L
+        var h3 = 0L; var h4 = 0L
+        var off = 0
+        val block = ByteArray(16)
+        while (off < msg.size) {
+            val take = minOf(16, msg.size - off)
+            block.fill(0)
+            msg.copyInto(block, 0, off, off + take)
+            // Append the 1 byte after the block (2^(8*take)).
+            val hibit = if (take == 16) (1L shl 24) else {
+                block[take] = 1
+                0L
+            }
+            h0 += load32(block, 0) and 0x3ffffff
+            h1 += ((load32(block, 0) ushr 26) or
+                (load32(block, 4) shl 6)) and 0x3ffffff
+            h2 += ((load32(block, 4) ushr 20) or
+                (load32(block, 8) shl 12)) and 0x3ffffff
+            h3 += ((load32(block, 8) ushr 14) or
+                (load32(block, 12) shl 18)) and 0x3ffffff
+            h4 += (load32(block, 12) ushr 8) or hibit
+            // h *= r (mod 2^130 - 5)
+            val d0 = h0 * r0 + h1 * s4 + h2 * s3 + h3 * s2 + h4 * s1
+            var d1 = h0 * r1 + h1 * r0 + h2 * s4 + h3 * s3 + h4 * s2
+            var d2 = h0 * r2 + h1 * r1 + h2 * r0 + h3 * s4 + h4 * s3
+            var d3 = h0 * r3 + h1 * r2 + h2 * r1 + h3 * r0 + h4 * s4
+            var d4 = h0 * r4 + h1 * r3 + h2 * r2 + h3 * r1 + h4 * r0
+            var c = d0 ushr 26
+            h0 = d0 and 0x3ffffff
+            d1 += c; c = d1 ushr 26; h1 = d1 and 0x3ffffff
+            d2 += c; c = d2 ushr 26; h2 = d2 and 0x3ffffff
+            d3 += c; c = d3 ushr 26; h3 = d3 and 0x3ffffff
+            d4 += c; c = d4 ushr 26; h4 = d4 and 0x3ffffff
+            h0 += c * 5; c = h0 ushr 26; h0 = h0 and 0x3ffffff
+            h1 += c
+            off += take
+        }
+        // Full carry propagation.
+        var c = h1 ushr 26; h1 = h1 and 0x3ffffff
+        h2 += c; c = h2 ushr 26; h2 = h2 and 0x3ffffff
+        h3 += c; c = h3 ushr 26; h3 = h3 and 0x3ffffff
+        h4 += c; c = h4 ushr 26; h4 = h4 and 0x3ffffff
+        h0 += c * 5; c = h0 ushr 26; h0 = h0 and 0x3ffffff
+        h1 += c
+        // Compute h + -p, select h if h < p else h - p.
+        var g0 = h0 + 5; c = g0 ushr 26; g0 = g0 and 0x3ffffff
+        var g1 = h1 + c; c = g1 ushr 26; g1 = g1 and 0x3ffffff
+        var g2 = h2 + c; c = g2 ushr 26; g2 = g2 and 0x3ffffff
+        var g3 = h3 + c; c = g3 ushr 26; g3 = g3 and 0x3ffffff
+        val g4 = h4 + c - (1L shl 26)
+        // mask = 0 if h < p (g4 negative), all-ones otherwise.
+        val mask = (g4 ushr 63) - 1  // -1 if g4>=0, 0 if g4<0
+        val nmask = mask.inv()
+        h0 = (h0 and nmask) or (g0 and mask)
+        h1 = (h1 and nmask) or (g1 and mask)
+        h2 = (h2 and nmask) or (g2 and mask)
+        h3 = (h3 and nmask) or (g3 and mask)
+        h4 = (h4 and nmask) or ((g4 + (1L shl 26)) and mask)
+        // Serialize h mod 2^128, add s (key[16..32]).
+        val f0 = h0 or (h1 shl 26)
+        val f1 = (h1 ushr 6) or (h2 shl 20)
+        val f2 = (h2 ushr 12) or (h3 shl 14)
+        val f3 = (h3 ushr 18) or (h4 shl 8)
+        var acc = (f0 and 0xffffffff) + load32(key, 16)
+        val out = ByteArray(16)
+        fun store(idx: Int, v: Long) {
+            for (i in 0 until 4)
+                out[idx + i] = (v ushr (8 * i)).toByte()
+        }
+        store(0, acc); acc = (acc ushr 32) +
+            (f1 and 0xffffffff) + load32(key, 20)
+        store(4, acc); acc = (acc ushr 32) +
+            (f2 and 0xffffffff) + load32(key, 24)
+        store(8, acc); acc = (acc ushr 32) +
+            (f3 and 0xffffffff) + load32(key, 28)
+        store(12, acc)
+        return out
+    }
+
+    /** BigInteger reference, kept for cross-checking in tests. */
+    internal fun poly1305MacReference(key: ByteArray,
+                                      msg: ByteArray): ByteArray {
         require(key.size == 32)
         val p = java.math.BigInteger.ONE.shiftLeft(130)
             .subtract(java.math.BigInteger.valueOf(5))

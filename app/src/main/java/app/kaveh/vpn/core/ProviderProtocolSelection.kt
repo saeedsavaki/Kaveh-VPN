@@ -16,7 +16,7 @@ enum class ProviderProtocolChoice(val label: String) {
     OPENVPN_UDP("OpenVPN UDP"),
     OPENVPN_TCP("OpenVPN TCP"),
     OPENCONNECT("OpenConnect"),
-    L2TP("L2TP/IPsec"),
+    L2TP("L2TP"),
     SSTP("SSTP"),
     SOCKS5("SOCKS5"),
     HTTP_PROXY("HTTP proxy");
@@ -39,10 +39,12 @@ object ProviderProtocolSelection {
     /** Protocols the import generates for each provider. */
     fun choicesFor(providerId: String): List<ProviderProtocolChoice> =
         when (providerId) {
+            // No PrivateVPN OpenConnect choice: the official
+            // server list no longer publishes OpenConnect hosts
+            // (checked 2026-12-21), so it would import zero.
             "privatevpn" -> listOf(
                 ProviderProtocolChoice.OPENVPN_UDP,
                 ProviderProtocolChoice.OPENVPN_TCP,
-                ProviderProtocolChoice.OPENCONNECT,
                 ProviderProtocolChoice.L2TP,
                 ProviderProtocolChoice.SOCKS5,
                 ProviderProtocolChoice.HTTP_PROXY)
@@ -51,9 +53,10 @@ object ProviderProtocolSelection {
             "pia" -> listOf(
                 ProviderProtocolChoice.OPENVPN_UDP,
                 ProviderProtocolChoice.OPENVPN_TCP)
+            // No IPVanish TCP choice: no official TCP list is
+            // published, so it would import zero.
             "ipvanish" -> listOf(
-                ProviderProtocolChoice.OPENVPN_UDP,
-                ProviderProtocolChoice.OPENVPN_TCP)
+                ProviderProtocolChoice.OPENVPN_UDP)
             "torguard" -> listOf(
                 ProviderProtocolChoice.OPENVPN_UDP,
                 ProviderProtocolChoice.OPENVPN_TCP,

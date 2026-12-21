@@ -12,9 +12,12 @@ import java.util.Base64
  * their turn, and switching rewrites username/password on that
  * provider's already-imported configs — no refetch, no retyping.
  *
- * Storage note, honest: same protection level as the config file
- * (app-private storage, allowBackup=false); fields are base64url
- * encoded only to survive the line format, not encrypted.
+ * Storage note: fields here are base64url encoded only to
+ * survive the line format; the serialized roster itself is
+ * stored AES-256-GCM encrypted with an Android Keystore key
+ * (SecureConfigStore, same as the config file; app-private
+ * storage, allowBackup=false). Legacy plaintext is read once
+ * and rewritten encrypted.
  */
 data class ProviderAccount(
     val id: String,
@@ -136,17 +139,25 @@ object ProviderAccounts {
         return next to nextActive
     }
 
-    /** Remove; if it was active, the oldest spare takes over. */
+    /**
+     * Remove; if it was active, the oldest usable spare takes
+     * over. Refused/expired spares are skipped: activating one
+     * would silently rewrite every imported config to dead
+     * credentials. If no usable spare exists, the provider is
+     * left with no active account.
+     */
     fun remove(
         accounts: List<ProviderAccount>,
-        active: Map<String, String>, accountId: String
+        active: Map<String, String>, accountId: String,
+        nowMs: Long = System.currentTimeMillis()
     ): Pair<List<ProviderAccount>, Map<String, String>> {
         val gone = accounts.firstOrNull { it.id == accountId }
             ?: return accounts to active
         val next = accounts.filter { it.id != accountId }
         var nextActive = active
         if (active[gone.providerId] == accountId) {
-            val spare = next.firstOrNull { it.providerId == gone.providerId }
+            val spare = next.firstOrNull {
+                it.providerId == gone.providerId && !it.isExpired(nowMs) }
             nextActive = if (spare != null)
                 active + (gone.providerId to spare.id)
             else active - gone.providerId
@@ -189,13 +200,15 @@ object ProviderAccounts {
         if (it.id == accountId) it.copy(health = health) else it
     }
 
-    /** Spares for a provider, in the order added, skipping refused. */
+    /** Spares for a provider, in the order added, skipping
+     *  refused/expired ones. */
     fun spares(
         accounts: List<ProviderAccount>,
-        active: Map<String, String>, providerId: String
+        active: Map<String, String>, providerId: String,
+        nowMs: Long = System.currentTimeMillis()
     ): List<ProviderAccount> = accounts.filter {
         it.providerId == providerId && it.id != active[providerId] &&
-            it.health != "refused"
+            !it.isExpired(nowMs)
     }
 
     /**

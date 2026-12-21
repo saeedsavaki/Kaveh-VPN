@@ -64,6 +64,17 @@ class PppSession(
 
     // Auth state
     private var authenticated = false
+    /** What the peer's (acked) LCP Configure-Request said about
+     *  auth: true = PAP/CHAP required, false = explicitly no auth
+     *  option, null = peer LCP request not seen/acked yet. IPCP
+     *  and IP data are gated on [authSatisfied]: a peer (or MITM)
+     *  must not get a TUN/IP config by jumping straight to IPCP
+     *  before authentication, and "no auth" only counts when the
+     *  peer actually said so in an acked LCP request. */
+    private var authRequiredByPeer: Boolean? = null
+    private var papRequestSent = false
+    private var chapResponseSent = false
+    private var droppedEarlyIpLogged = false
     private var mppeKeys: MppeKeys? = null
     private var peerChallenge: ByteArray? = null
     private var authChallenge: ByteArray? = null
@@ -152,11 +163,11 @@ class PppSession(
                 if (plain.size >= 2) {
                     val innerProto = u16At(plain, 0)
                     val inner = plain.copyOfRange(2, plain.size)
-                    if (innerProto == PROTO_IP) onIpPacket(inner)
+                    if (innerProto == PROTO_IP) deliverIpPacket(inner)
                     else onFrame(plain) // control inside MPPE (rare)
                 }
             }
-            PROTO_IP -> onIpPacket(payload)
+            PROTO_IP -> deliverIpPacket(payload)
             else -> {
                 // Protocol-Reject for anything we don't speak (IPv6CP etc.)
                 if (ourLcpAcked || peerLcpAcked) {
@@ -166,6 +177,28 @@ class PppSession(
                 }
             }
         }
+    }
+
+    /** Auth gate for IPCP/IP: authenticated, or the peer's acked
+     *  LCP request explicitly carried no auth option and LCP is
+     *  fully up. Anything else (auth pending, LCP not done, peer
+     *  never spoke LCP) does not pass. */
+    private fun authSatisfied(): Boolean =
+        authenticated || (authRequiredByPeer == false &&
+            ourLcpAcked && peerLcpAcked)
+
+    /** IP data only flows once IPCP is up (TUN exists). Frames
+     *  arriving before that — pre-auth injection included — are
+     *  dropped, never delivered to the TUN side. */
+    private fun deliverIpPacket(packet: ByteArray) {
+        if (ipConfig == null) {
+            if (!droppedEarlyIpLogged) {
+                droppedEarlyIpLogged = true
+                log("IP packet before IPCP up dropped")
+            }
+            return
+        }
+        onIpPacket(packet)
     }
 
     // ---------- LCP ----------
@@ -228,7 +261,9 @@ class PppSession(
             9 -> sendControl(PROTO_LCP, 10, id, u32(magic)) // Echo-Reply
             8 -> { // Protocol-Reject: if CCP rejected, proceed without MPPE
                 if (data.size >= 2 && u16At(data, 0) == PROTO_CCP && !ccpDone) {
-                    log("CCP protocol-rejected; continuing without MPPE")
+                    log("WARNING: CCP protocol-rejected by peer; " +
+                        "PPP traffic will be PLAINTEXT inside " +
+                        "the tunnel")
                     ccpDone = true
                     maybeStartIpcp()
                 }
@@ -240,6 +275,7 @@ class PppSession(
             Triple<ByteArray, ByteArray, ByteArray> {
         var nak = ByteArray(0)
         var reject = ByteArray(0)
+        var acceptedAuth = false
         for ((type, value) in parseOptions(data)) {
             when (type) {
                 1 -> if (value.size == 2) peerMru = u16At(value, 0)
@@ -250,12 +286,17 @@ class PppSession(
                             proto == PROTO_CHAP && value.size >= 3 &&
                                 (value[2].toInt() and 0xff) == 0x81 -> {
                                 authProtocol = PROTO_CHAP; authAlgorithm = 0x81
+                                acceptedAuth = true
                             }
                             proto == PROTO_CHAP && value.size >= 3 &&
                                 (value[2].toInt() and 0xff) == 0x05 -> {
                                 authProtocol = PROTO_CHAP; authAlgorithm = 0x05
+                                acceptedAuth = true
                             }
-                            proto == PROTO_PAP -> authProtocol = PROTO_PAP
+                            proto == PROTO_PAP -> {
+                                authProtocol = PROTO_PAP
+                                acceptedAuth = true
+                            }
                             else -> nak += option(3, u16(PROTO_CHAP) +
                                 byteArrayOf(0x81.toByte()))
                         }
@@ -264,6 +305,19 @@ class PppSession(
                 5, 7, 8 -> { } // magic, PFC, ACFC: accept
                 else -> reject += option(type, value)
             }
+        }
+        // Only meaningful once this request is acked (peerLcpAcked
+        // gates its use); a Nak/Reject round overwrites it with
+        // the resubmitted request's terms before any ack.
+        // Downgrade guard: once the peer required auth, a later
+        // LCP renegotiation dropping the auth option must not
+        // turn this into a no-auth session.
+        if (authRequiredByPeer == true && !acceptedAuth &&
+            !authenticated) {
+            log("LCP renegotiation dropping auth ignored")
+        } else {
+            authRequiredByPeer = acceptedAuth
+            if (!acceptedAuth) authProtocol = null
         }
         return Triple(data, nak, reject)
     }
@@ -285,6 +339,7 @@ class PppSession(
                 }
                 val payload = byteArrayOf(user.size.toByte()) + user +
                     byteArrayOf(pass.size.toByte()) + pass
+                papRequestSent = true
                 sendControl(PROTO_PAP, 1, nextId(), payload)
             }
             PROTO_CHAP -> { /* wait for Challenge */ }
@@ -294,6 +349,12 @@ class PppSession(
     // ---------- Auth ----------
     private fun handlePap(p: ByteArray) {
         if (p.size < 4) return
+        // Unsolicited PAP Ack/Nak (we never sent credentials, or
+        // auth already settled) must not authenticate anyone.
+        if (!papRequestSent || authenticated) {
+            log("Unsolicited PAP message ignored")
+            return
+        }
         when (p[0].toInt() and 0xff) {
             2 -> authSucceeded(null) // Ack
             3 -> failAuth("PAP authentication failed")
@@ -320,6 +381,7 @@ class PppSession(
                         byteArrayOf(0)
                     val name = username.toByteArray(Charsets.UTF_8)
                     val payload = byteArrayOf(value.size.toByte()) + value + name
+                    chapResponseSent = true
                     sendControl(PROTO_CHAP, 2, id, payload)
                 } else { // CHAP-MD5
                     val md = java.security.MessageDigest.getInstance("MD5")
@@ -329,10 +391,17 @@ class PppSession(
                     val value = md.digest()
                     val name = username.toByteArray(Charsets.UTF_8)
                     val payload = byteArrayOf(value.size.toByte()) + value + name
+                    chapResponseSent = true
                     sendControl(PROTO_CHAP, 2, id, payload)
                 }
             }
             3 -> { // Success
+                // Unsolicited Success (no challenge we answered)
+                // authenticates nobody; ignore it outright.
+                if (!chapResponseSent || authenticated) {
+                    log("Unsolicited CHAP Success ignored")
+                    return
+                }
                 if (authAlgorithm == 0x81) {
                     val msg = String(p, 4, len - 4, Charsets.UTF_8)
                     val sValue = Regex("S=([0-9A-Fa-f]{40})")
@@ -359,7 +428,9 @@ class PppSession(
                     authSucceeded(keys?.hlak())
                 } else authSucceeded(null)
             }
-            4 -> failAuth("CHAP authentication failed (wrong username/password?)")
+            4 -> if (chapResponseSent && !authenticated)
+                failAuth("CHAP authentication failed (wrong username/password?)")
+                else log("Unsolicited CHAP Failure ignored")
         }
     }
 
@@ -391,6 +462,10 @@ class PppSession(
 
     private fun handleCcp(p: ByteArray) {
         if (p.size < 4) return
+        if (!authSatisfied()) {
+            log("CCP before authentication dropped")
+            return
+        }
         val code = p[0].toInt() and 0xff
         val id = p[1].toInt() and 0xff
         val len = minOf(u16At(p, 2), p.size)
@@ -412,6 +487,10 @@ class PppSession(
                             mppeKeyBits = keyBits
                             mppeStateless = stateless
                             ack = true
+                            if (keyBits < 128) log(
+                                "WARNING: peer negotiated weak " +
+                                    "MPPE-$keyBits (downgrade from " +
+                                    "128-bit); continuing")
                         }
                     }
                 }
@@ -454,6 +533,9 @@ class PppSession(
                             value[3].toInt() and 0x20 != 0 -> 40
                             else -> 128
                         }
+                        if (mppeKeyBits < 128) log(
+                            "WARNING: peer Nak'd MPPE down to " +
+                                "$mppeKeyBits-bit (weak); continuing")
                         sendControl(PROTO_CCP, 1, nextId(),
                             option(18, value))
                         return
@@ -462,7 +544,8 @@ class PppSession(
                 ccpDone = true; maybeStartIpcp()
             }
             4 -> { // Reject: no MPPE
-                log("MPPE rejected by peer; continuing without MPPE")
+                log("WARNING: CCP/MPPE rejected by peer; PPP " +
+                    "traffic will be PLAINTEXT inside the tunnel")
                 mppeSend = null; mppeReceive = null
                 ccpDone = true
                 maybeStartIpcp()
@@ -497,6 +580,13 @@ class PppSession(
 
     private fun handleIpcp(p: ByteArray) {
         if (p.size < 4) return
+        if (!authSatisfied()) {
+            // IPCP before auth (or before LCP proved auth is not
+            // required): never assign an IP / build a TUN for an
+            // unauthenticated peer.
+            log("IPCP before authentication dropped")
+            return
+        }
         if (!ccpDone) { // peer skipped CCP and went straight to IPCP
             ccpDone = true
             maybeStartIpcp()
@@ -558,6 +648,7 @@ class PppSession(
 
     private fun checkIpConfig() {
         if (ipConfig != null) return
+        if (!authSatisfied()) return
         if (ourIpcpAcked && localIp != "0.0.0.0") {
             val cfg = PppIpConfig(
                 localIp = localIp,

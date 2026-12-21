@@ -11,13 +11,16 @@ import java.util.TimeZone
  * 2026-12-20: «تاریخ انقضا هم بگیر از سرویس»).
  *
  * Honest per-provider reality (researched 2026-12-20):
- * - PIA / IPVanish / PrivateVPN: account username/password is what
- *   Kaveh stores, so account APIs can answer (see fetchers below).
+ * - PIA / IPVanish: account username/password is what Kaveh
+ *   stores, so account APIs can answer (see fetchers below).
  * - NordVPN: service credentials CANNOT fetch expiry; an access
  *   token from Nord Account can (GET /v1/users/services).
- * - Surfshark / TorGuard: manual/service credentials cannot fetch
- *   expiry and no verified consumer account API exists; UI says so
- *   and offers manual date entry instead of guessing.
+ * - PrivateVPN: no public account API, so expiry cannot be
+ *   fetched from the service at all; manual date entry only.
+ * - Surfshark / TorGuard / Windscribe: manual/service
+ *   credentials cannot fetch expiry and no verified consumer
+ *   account API exists; UI says so and offers manual date
+ *   entry instead of guessing.
  *
  * Passwords/tokens are sent only to the provider's own HTTPS API
  * via ResilientFetch (DoH fallback) and never logged.
@@ -98,9 +101,22 @@ object ProviderExpiry {
         return null
     }
 
-    fun jsonEscape(s: String): String = s.replace("\\", "\\\\")
-        .replace("\"", "\\\"").replace("\n", "\\n")
-        .replace("\r", "\\r")
+    /** Escape a string for embedding in JSON, including all
+     *  control characters (a raw tab/control in a password made
+     *  the login body invalid JSON). Pure, tested. */
+    fun jsonEscape(s: String): String = buildString {
+        for (ch in s) when (ch) {
+            '\\' -> append("\\\\")
+            '"' -> append("\\\"")
+            '\n' -> append("\\n")
+            '\r' -> append("\\r")
+            '\t' -> append("\\t")
+            '\b' -> append("\\b")
+            '\u000c' -> append("\\f")
+            else -> if (ch < ' ')
+                append("\\u%04x".format(ch.code)) else append(ch)
+        }
+    }
 
     fun formBody(vararg kv: Pair<String, String>): ByteArray =
         kv.joinToString("&") {
@@ -115,23 +131,56 @@ object ProviderExpiry {
     // ---- response parsers (pure, fixture-tested) ----
 
     /** Nord GET /v1/users/services: array, may include expired
-     *  services; pick the VPN service with the latest expiry. */
+     *  services; pick the service with the latest expiry and
+     *  take the plan name from THAT service object (the first
+     *  name in the array may belong to an expired/other plan). */
     fun parseNordServices(json: String): Info {
-        val expiries = Regex(
-            "\"expires_at\"\\s*:\\s*\"([^\"]+)\"")
-            .findAll(json).map { parseDateMs(it.groupValues[1]) }
-            .filter { it > 0 }.toList()
-        if (expiries.isEmpty()) return Info(
+        // Split into top-level objects (brace counting that
+        // respects strings/escapes) so each expires_at stays
+        // paired with the name in its own object.
+        val objects = mutableListOf<String>()
+        var depth = 0; var inStr = false; var esc = false
+        var objStart = -1
+        for (i in json.indices) {
+            val ch = json[i]
+            if (inStr) {
+                if (esc) esc = false
+                else if (ch == '\\') esc = true
+                else if (ch == '"') inStr = false
+                continue
+            }
+            when (ch) {
+                '"' -> inStr = true
+                '{' -> { if (depth == 0) objStart = i; depth++ }
+                '}' -> {
+                    if (depth > 0) depth--
+                    if (depth == 0 && objStart >= 0) {
+                        objects += json.substring(objStart, i + 1)
+                        objStart = -1
+                    }
+                }
+            }
+        }
+        var bestExpiry = 0L; var bestPlan = ""
+        for (obj in objects) {
+            val expiry = Regex(
+                "\"expires_at\"\\s*:\\s*\"([^\"]+)\"")
+                .find(obj)?.let { parseDateMs(it.groupValues[1]) }
+                ?: 0L
+            if (expiry <= bestExpiry) continue
+            bestExpiry = expiry
+            bestPlan = Regex("\"name\"\\s*:\\s*\"([^\"]+)\"")
+                .findAll(obj).map { it.groupValues[1] }
+                .firstOrNull { it.contains("Nord", true) ||
+                    it.contains("VPN", true) } ?: ""
+        }
+        if (bestExpiry <= 0L) return Info(
             noteFa = "Nord سرویس فعالی با تاریخ انقضا برنگردوند")
-        val names = Regex("\"name\"\\s*:\\s*\"([^\"]+)\"")
-            .findAll(json).map { it.groupValues[1] }
-            .filter { it.contains("Nord", true) ||
-                it.contains("VPN", true) }.toList()
-        return Info(expiryMs = expiries.max(),
-            plan = names.firstOrNull() ?: "NordVPN")
+        return Info(expiryMs = bestExpiry,
+            plan = bestPlan.ifBlank { "NordVPN" })
     }
 
-    /** Generic expiry fields used by PIA/IPVanish/PrivateVPN APIs. */
+    /** Generic expiry fields used by PIA/IPVanish APIs. */
     fun parseGenericExpiry(json: String, planKeys: List<String>): Info {
         val expiry = parseDateMs(jsonField(json,
             "expires_at", "expiry_date", "expiration_date",

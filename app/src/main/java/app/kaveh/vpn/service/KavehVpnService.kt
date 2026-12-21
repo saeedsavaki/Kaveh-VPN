@@ -9,16 +9,21 @@ import android.net.TrafficStats
 import android.net.VpnService
 import android.os.ParcelFileDescriptor
 import android.os.Process
+import app.kaveh.vpn.core.AppLog
 import app.kaveh.vpn.core.EngineKind
 import app.kaveh.vpn.core.IpValidation
 import app.kaveh.vpn.core.EngineRouter
 import app.kaveh.vpn.core.GeoUpdater
 import app.kaveh.vpn.core.Protocol
 import app.kaveh.vpn.core.ServerConfig
+import app.kaveh.vpn.core.SsObfsTlsRelay
+import app.kaveh.vpn.core.SsPlugin
 import app.kaveh.vpn.core.XrayConfigBuilder
 import app.kaveh.vpn.core.ppp.L2tpClient
 import app.kaveh.vpn.core.ppp.PppIpConfig
 import app.kaveh.vpn.core.ppp.SstpClient
+import app.kaveh.vpn.core.wg.AmneziaWgClient
+import app.kaveh.vpn.core.wg.WgIpConfig
 import libv2ray.CoreCallbackHandler
 import libv2ray.CoreController
 import libv2ray.Libv2ray
@@ -47,6 +52,8 @@ class KavehVpnService : VpnService() {
     private var controller: CoreController? = null
     private var sstp: SstpClient? = null
     private var l2tp: L2tpClient? = null
+    private var amnezia: AmneziaWgClient? = null
+    private var ssRelay: SsObfsTlsRelay? = null
     private var openConnect: LibOpenConnect? = null
     @Volatile private var running = false
     // Generation counter: every start/stop bumps it; stale engine
@@ -103,13 +110,43 @@ class KavehVpnService : VpnService() {
                     }
                 }.start()
                 when (EngineRouter.engineFor(protocol)) {
-                    EngineKind.XRAY ->
-                        intent.getStringExtra(EXTRA_XRAY_JSON)
-                            ?.let { startXray(it, gen) }
+                    EngineKind.XRAY -> {
+                        // obfs-tls Shadowsocks: loopback relay
+                        // must listen before the core dials it.
+                        val relayHost = intent
+                            .getStringExtra(EXTRA_SS_RELAY_HOST)
+                        if (!relayHost.isNullOrBlank()) {
+                            val relay = SsObfsTlsRelay(
+                                relayHost,
+                                intent.getIntExtra(
+                                    EXTRA_SS_RELAY_PORT, 443),
+                                intent.getStringExtra(
+                                    EXTRA_SS_RELAY_OBFS_HOST)
+                                    ?: relayHost,
+                                protect = { sock ->
+                                    protect(sock) })
+                            try {
+                                relay.start()
+                                ssRelay = relay
+                            } catch (e: Exception) {
+                                VpnState.setError(
+                                    "رله obfs شروع نشد: " +
+                                        (e.message
+                                            ?: e.javaClass
+                                                .simpleName))
+                            }
+                        }
+                        if (VpnState.lastError == null)
+                            intent.getStringExtra(EXTRA_XRAY_JSON)
+                                ?.let { startXray(it, gen) }
+                        else { stopTunnel(gen); stopSelf() }
+                    }
                     EngineKind.SSTP -> startSstp(intent, gen)
                     EngineKind.L2TP -> startL2tp(intent, gen)
                     EngineKind.OPENCONNECT ->
                         startOpenConnect(intent, gen)
+                    EngineKind.AMNEZIAWG ->
+                        startAmnezia(intent, gen)
                     else -> VpnState.setError("موتور پشتیبانی نمی‌شه")
                 }
             }
@@ -135,7 +172,7 @@ class KavehVpnService : VpnService() {
         } catch (e: Exception) {
             VpnState.setError("هسته Xray شروع نشد: " +
                 (e.message ?: e.javaClass.simpleName))
-            if (gen == generation) { stopTunnel(); stopSelf() }
+            if (gen == generation) { stopTunnel(gen); stopSelf() }
             return
         }
         if (!proxyMode) {
@@ -176,7 +213,7 @@ class KavehVpnService : VpnService() {
                 VpnState.setError(VpnState.lastError
                     ?: "اجازه VPN نیست یا VPN دیگه‌ای فعاله")
                 // No zombie foreground service without a TUN.
-                if (gen == generation) { stopTunnel(); stopSelf() }
+                if (gen == generation) { stopTunnel(gen); stopSelf() }
                 return
             }
         }
@@ -208,8 +245,16 @@ class KavehVpnService : VpnService() {
                     if (VpnState.phase == VpnPhase.CONNECTING)
                         VpnState.setError(
                             "هسته Xray قبل از اتصال کامل متوقف شد")
-                    stopTunnel()
-                    stopSelf()
+                    if (prefs.getBoolean("kill_switch", false) &&
+                        VpnState.phase == VpnPhase.CONNECTED) {
+                        // Keep TUN blackhole, don't leak.
+                        running = false
+                        if (gen == generation) controller = null
+                        VpnState.setConnected(false)
+                    } else {
+                        stopTunnel(gen)
+                        stopSelf()
+                    }
                 }
             } catch (e: Exception) {
                 if (gen != generation) return@Thread
@@ -218,10 +263,10 @@ class KavehVpnService : VpnService() {
                 // Kill switch: keep the TUN up (blackhole) instead of
                 // leaking traffic outside a dead tunnel.
                 if (!prefs.getBoolean("kill_switch", false)) {
-                    stopTunnel()
+                    stopTunnel(gen)
                 } else {
                     running = false
-                    controller = null
+                    if (gen == generation) controller = null
                 }
             }
         }.start()
@@ -256,15 +301,32 @@ class KavehVpnService : VpnService() {
                     if (n <= 0) break
                     send(buf.copyOf(n))
                 }
-            } catch (e: Exception) { /* tunnel closed */ }
+            } catch (e: Exception) {
+                // Send failure while still current = dead
+                // tunnel; surface it instead of silent blackhole.
+                if (gen == generation && running) {
+                    VpnState.setError(
+                        "تونل قطع شد: " +
+                        (e.message ?: e.javaClass.simpleName))
+                    stopTunnel(gen)
+                    stopSelf()
+                }
+            }
         }.start()
     }
+
+    @Volatile private var tunOut: FileOutputStream? = null
+    @Volatile private var tunOutGen: Int = -1
 
     private fun writeToTun(gen: Int, packet: ByteArray) {
         if (gen != generation) return
         val fd = tunFd ?: return
         try {
-            FileOutputStream(fd.fileDescriptor).write(packet)
+            if (tunOutGen != gen || tunOut == null) {
+                tunOut = FileOutputStream(fd.fileDescriptor)
+                tunOutGen = gen
+            }
+            synchronized(this) { tunOut?.write(packet) }
         } catch (e: Exception) { }
     }
 
@@ -309,7 +371,7 @@ class KavehVpnService : VpnService() {
                     onClosed = { reason ->
                         if (gen == generation) {
                             VpnState.setError(reason)
-                            stopTunnel()
+                            stopTunnel(gen)
                         }
                     },
                 )
@@ -371,7 +433,7 @@ class KavehVpnService : VpnService() {
                     onClosed = { reason ->
                         if (gen == generation) {
                             VpnState.setError(reason)
-                            stopTunnel()
+                            stopTunnel(gen)
                         }
                     },
                 )
@@ -389,6 +451,102 @@ class KavehVpnService : VpnService() {
                 }
                 VpnState.setError(
                     "L2TP وصل نشد: ${e.message ?: e.javaClass.simpleName}")
+                stopTunnel()
+                stopSelf()
+            }
+        }.start()
+    }
+
+    // ---------- AmneziaWG (pure Kotlin, core/wg) ----------
+    private fun establishWgTun(cfg: WgIpConfig):
+            ParcelFileDescriptor? {
+        val prefs = getSharedPreferences("kaveh", Context.MODE_PRIVATE)
+        val builder = Builder()
+            .setSession("Kaveh")
+            .setMtu(cfg.mtu.coerceIn(576, 1500))
+        var anyAddress = false
+        var anyRoute = false
+        for ((ip, prefix) in cfg.addresses)
+            runCatching { builder.addAddress(ip, prefix) }
+                .onSuccess { anyAddress = true }
+        for ((ip, prefix) in cfg.allowedIps)
+            runCatching { builder.addRoute(ip, prefix) }
+                .onSuccess { anyRoute = true }
+        cfg.dns.ifEmpty { listOf("1.1.1.1") }.forEach {
+            runCatching { builder.addDnsServer(it) } }
+        // Split tunnel parity with Xray path.
+        if (prefs.getBoolean("split_tunnel", false)) {
+            val bypass = prefs.getStringSet("split_packages",
+                emptySet()) ?: emptySet()
+            for (pkg in bypass)
+                if (pkg != packageName)
+                    runCatching {
+                        builder.addDisallowedApplication(pkg) }
+        }
+        // Outer UDP socket is protect()ed, app stays in TUN so
+        // leak/speed tests measure through the tunnel.
+        return builder.establish()
+    }
+
+    private fun startAmnezia(intent: Intent, gen: Int) {
+        val configId = intent.getStringExtra(EXTRA_CONFIG_ID)
+        Thread {
+            var client: AmneziaWgClient? = null
+            try {
+                val cfg = SecureConfigStore.readConfigs(this)
+                    .firstOrNull { it.id == configId }
+                    ?: throw IllegalStateException(
+                        "کانفیگ AmneziaWG پیدا نشد")
+                val c = AmneziaWgClient(
+                    config = cfg,
+                    protect = { sock -> protect(sock) },
+                    log = { if (gen == generation)
+                        VpnState.setLog(it) },
+                    onIpConfig = { ipCfg ->
+                        if (gen != generation)
+                            throw IllegalStateException("cancelled")
+                        val fd = try {
+                            establishWgTun(ipCfg)
+                        } catch (e: Exception) {
+                            throw IllegalStateException(
+                                "TUN ساخته نشد: " +
+                                    (e.message
+                                        ?: e.javaClass.simpleName))
+                        }
+                        if (fd == null) throw IllegalStateException(
+                            "TUN ساخته نشد؛ اجازه VPN نیست یا " +
+                                "VPN دیگه‌ای فعاله")
+                        if (gen != generation) {
+                            try { fd.close() } catch (e: Exception) { }
+                            throw IllegalStateException("cancelled")
+                        }
+                        tunFd = fd
+                        VpnState.setConnected(true, sessionConfigId)
+                    },
+                    onIpPacket = { pkt -> writeToTun(gen, pkt) },
+                    onClosed = { reason ->
+                        if (gen == generation) {
+                            VpnState.setError(reason)
+                            stopTunnel(gen)
+                        }
+                    },
+                )
+                client = c
+                if (gen != generation) { c.close(); return@Thread }
+                amnezia = c
+                c.connect()
+                if (gen != generation) { c.close(); return@Thread }
+                startTunPump(gen) { pkt -> c.sendIpPacket(pkt) }
+                c.runLoop()
+            } catch (e: Exception) {
+                if (gen != generation) {
+                    try { client?.close() }
+                    catch (ignored: Exception) { }
+                    return@Thread
+                }
+                VpnState.setError(
+                    "AmneziaWG وصل نشد: " +
+                        (e.message ?: e.javaClass.simpleName))
                 stopTunnel()
                 stopSelf()
             }
@@ -417,11 +575,24 @@ class KavehVpnService : VpnService() {
                 val conn = object : LibOpenConnect("Kaveh") {
                     override fun onProcessAuthForm(
                         authForm: AuthForm): Int {
+                        // Fill only the FIRST field of each kind:
+                        // spraying credentials into every text/
+                        // password field leaks them to group/
+                        // challenge prompts.
+                        var filledText = false
+                        var filledPass = false
+                        var filledToken = false
                         for (opt in authForm.opts) {
                             when (opt.type) {
-                                OC_FORM_OPT_TEXT -> opt.value = user
-                                OC_FORM_OPT_PASSWORD -> opt.value = pass
-                                OC_FORM_OPT_TOKEN -> opt.value = otp
+                                OC_FORM_OPT_TEXT -> if (!filledText) {
+                                    opt.value = user; filledText = true }
+                                OC_FORM_OPT_PASSWORD ->
+                                    if (!filledPass) {
+                                        opt.value = pass
+                                        filledPass = true }
+                                OC_FORM_OPT_TOKEN -> if (!filledToken) {
+                                    opt.value = otp
+                                    filledToken = true }
                             }
                         }
                         return OC_FORM_RESULT_OK
@@ -448,15 +619,25 @@ class KavehVpnService : VpnService() {
                         try {
                             val builder = Builder()
                                 .setSession("Kaveh")
-                                .setMtu(if (info.MTU > 0) info.MTU
+                                .setMtu(if (info.MTU in 576..1500) info.MTU
                                     else 1400)
                             info.addr?.let { addr ->
                                 val prefix =
                                     netmaskToPrefix(info.netmask)
                                 builder.addAddress(addr, prefix)
                             }
+                            info.addr6?.let { addr6 ->
+                                runCatching {
+                                    builder.addAddress(addr6,
+                                        info.netmask6
+                                            ?.substringAfter('/')
+                                            ?.toIntOrNull() ?: 128)
+                                }
+                            }
                             if (info.splitIncludes.isNullOrEmpty()) {
                                 builder.addRoute("0.0.0.0", 0)
+                                if (info.addr6 != null) runCatching {
+                                    builder.addRoute("::", 0) }
                             } else {
                                 for (route in info.splitIncludes) {
                                     val parts = route.split("/")
@@ -508,8 +689,10 @@ class KavehVpnService : VpnService() {
                 if (gen != generation) return@Thread
                 openConnect = conn
                 conn.setCAFile(caFile.absolutePath)
-                val url = if (port == 443) "https://$host"
-                    else "https://$host:$port"
+                val urlHost = if (host.contains(':') &&
+                    !host.startsWith("[")) "[$host]" else host
+                val url = if (port == 443) "https://$urlHost"
+                    else "https://$urlHost:$port"
                 var rc = conn.parseURL(url)
                 if (rc != 0) throw IllegalStateException("parseURL rc=$rc")
                 rc = conn.obtainCookie()
@@ -555,7 +738,8 @@ class KavehVpnService : VpnService() {
     // ---------- stop / counters ----------
     private fun sessionBytes(): Long {
         val pppBytes = (sstp?.let { it.bytesIn + it.bytesOut } ?: 0) +
-            (l2tp?.let { it.bytesIn + it.bytesOut } ?: 0)
+            (l2tp?.let { it.bytesIn + it.bytesOut } ?: 0) +
+            (amnezia?.let { it.bytesIn + it.bytesOut } ?: 0)
         if (pppBytes > 0) return pppBytes
         val rx = TrafficStats.getUidRxBytes(Process.myUid()) - uidRxStart
         val tx = TrafficStats.getUidTxBytes(Process.myUid()) - uidTxStart
@@ -563,10 +747,15 @@ class KavehVpnService : VpnService() {
     }
 
     @Synchronized
-    private fun stopTunnel() {
+    private fun stopTunnel(expectedGen: Int? = null) {
+        // A stale thread that checked gen, then lost a race with
+        // a fast switch, must not kill the NEW tunnel.
+        if (expectedGen != null && expectedGen != generation)
+            return
         generation++
         val wasRunning = running || controller != null ||
-            sstp != null || l2tp != null || openConnect != null
+            sstp != null || l2tp != null || openConnect != null ||
+            amnezia != null || ssRelay != null
         running = false
         if (wasRunning && sessionConfigId != null) {
             val bytes = sessionBytes()
@@ -584,8 +773,13 @@ class KavehVpnService : VpnService() {
         sstp = null
         try { l2tp?.close() } catch (e: Exception) { }
         l2tp = null
+        try { amnezia?.close() } catch (e: Exception) { }
+        amnezia = null
+        try { ssRelay?.stop() } catch (e: Exception) { }
+        ssRelay = null
         try { openConnect?.cancel() } catch (e: Exception) { }
         openConnect = null
+        tunOut = null; tunOutGen = -1
         try { tunFd?.close() } catch (e: Exception) { }
         tunFd = null
         VpnState.setConnected(false)
@@ -593,7 +787,18 @@ class KavehVpnService : VpnService() {
     }
 
     override fun onRevoke() { stopTunnel(); super.onRevoke() }
-    override fun onDestroy() { stopTunnel(); super.onDestroy() }
+    override fun onCreate() {
+        super.onCreate()
+        // Probe sockets bypass our tunnel, same as connect.
+        app.kaveh.vpn.core.HandshakeTester.protectTcp = { protect(it) }
+        app.kaveh.vpn.core.HandshakeTester.protectUdp = { protect(it) }
+    }
+
+    override fun onDestroy() {
+        app.kaveh.vpn.core.HandshakeTester.protectTcp = null
+        app.kaveh.vpn.core.HandshakeTester.protectUdp = null
+        stopTunnel(); super.onDestroy()
+    }
 
     private fun buildNotification(): Notification {
         val nm = getSystemService(NotificationManager::class.java)
@@ -629,6 +834,9 @@ class KavehVpnService : VpnService() {
         const val EXTRA_PASSWORD = "password"
         const val EXTRA_PSK = "psk"
         const val EXTRA_OTP = "otp"
+        const val EXTRA_SS_RELAY_HOST = "ss_relay_host"
+        const val EXTRA_SS_RELAY_PORT = "ss_relay_port"
+        const val EXTRA_SS_RELAY_OBFS_HOST = "ss_relay_obfs_host"
         private const val CHANNEL = "kaveh_vpn"
         private const val NOTIF_ID = 1
 
@@ -645,6 +853,13 @@ class KavehVpnService : VpnService() {
                     config.params["password"] ?: "")
                 putExtra(EXTRA_PSK, config.params["psk"] ?: "")
                 putExtra(EXTRA_OTP, config.params["otp"] ?: "")
+                (SsPlugin.plan(config)
+                    as? SsPlugin.Plan.RelayTls)?.let { relay ->
+                    putExtra(EXTRA_SS_RELAY_HOST, config.host)
+                    putExtra(EXTRA_SS_RELAY_PORT, config.port)
+                    putExtra(EXTRA_SS_RELAY_OBFS_HOST,
+                        relay.obfsHost)
+                }
                 if (EngineRouter.engineFor(config.protocol) ==
                     EngineKind.XRAY) {
                     // Settings toggles actually reach the core now
@@ -664,12 +879,34 @@ class KavehVpnService : VpnService() {
                         noise = prefs.getBoolean("noise", false),
                         sharing = prefs.getBoolean(
                             "connection_sharing", false),
+                        sharingUser = "kaveh",
+                        sharingPass = sharingPassword(prefs),
                         dnsServer = prefs.getString(
                             "dns_server", "1.1.1.1") ?: "1.1.1.1",
-                        chain = loadChainConfig(context, prefs,
-                            config.id)))
+                        chain = if (config.protocol ==
+                                Protocol.WIREGUARD) null
+                            else loadChainConfig(context, prefs,
+                                config.id)))
                 }
             }
+
+        /** LAN sharing proxy password: generated once, shown
+         *  in Settings. Never empty while sharing is on. */
+        fun sharingPassword(
+            prefs: android.content.SharedPreferences): String {
+            var pw = prefs.getString("sharing_password", "")
+                ?: ""
+            if (pw.length < 10) {
+                val chars = "abcdefghjkmnpqrstuvwxyz23456789"
+                val rnd = java.security.SecureRandom()
+                pw = (1..12).map {
+                    chars[rnd.nextInt(chars.length)]
+                }.joinToString("")
+                prefs.edit().putString("sharing_password", pw)
+                    .apply()
+            }
+            return pw
+        }
 
         private fun loadChainConfig(
             context: Context,
@@ -681,6 +918,13 @@ class KavehVpnService : VpnService() {
             return try {
                 SecureConfigStore.readConfigs(context)
                     .firstOrNull { it.id == chainId }
+                    // Stale chain (e.g. later turned into
+                    // AmneziaWG) must not silently become a
+                    // direct/freedom outbound.
+                    ?.takeIf {
+                        EngineRouter.engineFor(it.protocol) ==
+                            EngineKind.XRAY &&
+                        it.protocol != Protocol.WIREGUARD }
             } catch (e: Exception) { null }
         }
     }
@@ -695,6 +939,7 @@ object VpnState {
 
     @Synchronized
     fun setConnecting(configId: String?) {
+        AppLog.add("در حال اتصال…")
         phase = VpnPhase.CONNECTING
         connectingConfigId = configId
         // Stale connected id from the previous session must not
@@ -709,12 +954,13 @@ object VpnState {
 
     @Synchronized
     fun setConnected(v: Boolean, configId: String? = null) {
+        AppLog.add(if (v) "وصل شد" else "قطع شد")
         phase = if (v) VpnPhase.CONNECTED else VpnPhase.IDLE
         connectedConfigId = if (v) configId else null
         if (!v) connectingConfigId = null
         if (v) lastError = null
     }
-    fun setError(e: String) { lastError = e }
+    fun setError(e: String) { lastError = e; AppLog.add("خطا: $e") }
     fun clearError() { lastError = null }
     fun setLog(s: String) { lastLog = s }
 }
