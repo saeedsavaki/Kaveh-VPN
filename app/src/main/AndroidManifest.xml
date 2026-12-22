@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
@@ -7,11 +8,32 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.CAMERA" />
+    <!-- In-app (delta) update: hand the verified APK to the
+         system installer; user confirms there, no silent
+         install. See update/DeltaAndroid.kt. -->
+    <uses-permission
+        android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <!-- No location permission: GPS mock uses test providers
          (mock-location app selection), not real location. -->
     <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS"
         tools:ignore="ProtectedPermissions"
         xmlns:tools="http://schemas.android.com/tools" />
+    <!-- Split-tunnel picker: without this, Android 11+
+         package-visibility filtering hides almost every
+         user app from queryIntentActivities and the picker
+         is near-empty. QUERY_ALL_PACKAGES is the broad
+         permission VPN clients use for per-app bypass
+         (non-launcher apps must be selectable too). -->
+    <uses-permission
+        android:name="android.permission.QUERY_ALL_PACKAGES"
+        tools:ignore="QueryAllPackagesPermission" />
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category
+                android:name="android.intent.category.LAUNCHER" />
+        </intent>
+    </queries>
 
     <application
         android:allowBackup="false"
@@ -50,6 +72,18 @@
             android:exported="false"
             android:screenOrientation="portrait" />
 
+        <!-- In-app update: shares only cacheDir/update/ (the
+             verified candidate APK) with the system installer. -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
+
         <!-- Device Controls (bottom panel) -->
         <service
             android:name=".service.KavehControlsService"
@@ -61,15 +95,23 @@
             </intent-filter>
         </service>
 
+        <!-- Auto-connect watcher: foreground service so
+             Android does not kill it in the background and
+             its service starts are background-safe. -->
         <service
             android:name=".service.AutoConnectService"
-            android:exported="false" />
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Auto-connect watcher (usage access)" />
+        </service>
 
         <!-- Quick Settings tile -->
         <service
             android:name=".service.KavehTileService"
             android:exported="true"
-            android:icon="@drawable/derafsh"
+            android:icon="@drawable/ic_tile_derafsh"
             android:label="Kaveh"
             android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
             <intent-filter>

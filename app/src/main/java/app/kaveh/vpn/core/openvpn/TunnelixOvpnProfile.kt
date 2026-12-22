@@ -1,0 +1,336 @@
+/*
+ * Adapted from Tunnelix 2.3.1 by Wolfix (Wolfix-code/Tunnelix),
+ * Copyright (C) 2026 Wolfix.
+ *
+ * This file is part of Kaveh. It is free software under the
+ * GNU General Public License, version 3 or (at your option)
+ * any later version. See THIRD_PARTY_NOTICES.md and the
+ * bundled GPL-3.0 text for the full licence and attribution.
+ *
+ * Modifications for Kaveh are marked in the code where the
+ * behaviour differs from Tunnelix 2.3.1.
+ */
+
+package app.kaveh.vpn.core.openvpn
+
+/** One `remote` line of an OpenVPN profile. */
+data class TunnelixOvpnRemote(val host: String, val port: Int, val tcp: Boolean) {
+    override fun toString() = "$host:$port/${if (tcp) "TCP" else "UDP"}"
+}
+
+/**
+ * The subset of an OpenVPN client profile (.ovpn) that the built-in client understands.
+ * Unsupported directives that would change the wire protocol make [parse] throw with a readable reason.
+ */
+class TunnelixOvpnProfile(
+    val remotes: List<TunnelixOvpnRemote>,
+    val cipher: String,
+    val dataCiphers: List<String>,
+    val auth: String,
+    val ca: String?,
+    val cert: String?,
+    val key: String?,
+    /** 256-byte OpenVPN static key for tls-auth, or null. */
+    val tlsAuth: ByteArray?,
+    /** key-direction for tls-auth (0, 1 or null = bidirectional). */
+    val keyDirection: Int?,
+    /** 256-byte OpenVPN static key for tls-crypt, or null. */
+    val tlsCrypt: ByteArray?,
+    val authUserPass: Boolean,
+    /** Inline credentials from an <auth-user-pass> block. */
+    val inlineUser: String?,
+    val inlinePass: String?,
+    /** "lzo" (comp-lzo), "stub", "stub-v2", "lz4", "lz4-v2" or null. */
+    val compression: String?,
+    val tunMtu: Int?,
+    val tlsVersionMin: String?,
+    val warnings: List<String>,
+    // Kaveh extensions: routing / verification directives the
+    // TUN plan and TLS check must honour (Tunnelix ignored them).
+    val routes: List<String> = emptyList(),
+    val excludedRoutes: List<String> = emptyList(),
+    val redirectGatewayV4: Boolean = false,
+    val redirectGatewayV6: Boolean = false,
+    val routeNopull: Boolean = false,
+    val pingSec: Int? = null,
+    val pingRestartSec: Int? = null,
+    val renegSec: Int? = null,
+    /** Default ON: a CA-signed client cert is not a server.
+     *  `remote-cert-tls client|none` in an untrusted profile
+     *  does not turn this off (see parse). */
+    val remoteCertTlsServer: Boolean = true,
+    val verifyX509Name: String? = null,
+    val verifyX509Type: String? = null,
+    val staticChallenge: Boolean = false,
+    val dhcpDns: List<String> = emptyList(),
+    val dhcpSearchDomains: List<String> = emptyList(),
+    val blockIpv6: Boolean = false,
+    /** True when the profile carried an explicit
+     *  data-ciphers/ncp-ciphers list: IV_CIPHERS must then
+     *  advertise exactly that list — the legacy/fallback
+     *  cipher is NOT added back (downgrade). */
+    val dataCiphersRestricted: Boolean = false,
+) {
+    val firstRemote get() = remotes.first()
+    val hasClientCert get() = cert != null && key != null
+
+    fun describe(): String = buildString {
+        append(remotes.joinToString { it.toString() })
+        append(" · ").append(dataCiphers.firstOrNull() ?: cipher)
+        if (tlsCrypt != null) append(" · tls-crypt") else if (tlsAuth != null) append(" · tls-auth")
+        if (authUserPass) append(" · user/password")
+    }
+
+    companion object {
+        val SUPPORTED_CIPHERS = listOf("AES-256-GCM", "AES-128-GCM", "AES-192-GCM", "CHACHA20-POLY1305", "AES-256-CBC", "AES-128-CBC", "AES-192-CBC")
+        val SUPPORTED_AUTH = listOf("SHA1", "SHA256", "SHA384", "SHA512", "MD5")
+
+        /** Quick check used by import: does this text look like an OpenVPN profile at all? */
+        fun looksLike(text: String) = Regex("(?m)^\\s*remote\\s+\\S+").containsMatchIn(text) &&
+            (text.contains("<ca>") || Regex("(?m)^\\s*(client|tls-client|dev\\s+tun)").containsMatchIn(text))
+
+        fun parse(text: String): TunnelixOvpnProfile {
+            val blocks = HashMap<String, String>()
+            val lines = ArrayList<String>()
+            var cur: String? = null
+            val sb = StringBuilder()
+            for (raw in text.replace("\r", "").lines()) {
+                val l = raw.trim()
+                if (cur != null) {
+                    if (l.equals("</$cur>", true)) { blocks[cur] = sb.toString().trim(); cur = null; sb.setLength(0) }
+                    else sb.append(raw).append('\n')
+                    continue
+                }
+                val open = Regex("^<([a-z0-9-]+)>$", RegexOption.IGNORE_CASE).find(l)
+                if (open != null) { cur = open.groupValues[1].lowercase(); continue }
+                if (l.isEmpty() || l.startsWith("#") || l.startsWith(";")) continue
+                lines += l
+            }
+            val warnings = ArrayList<String>()
+            var defPort = 1194
+            var defTcp = false
+            data class R(val host: String, val port: Int?, val tcp: Boolean?)
+            val rs = ArrayList<R>()
+            var cipher = "BF-CBC"
+            var dataCiphers = emptyList<String>()
+            var auth = "SHA1"
+            var keyDir: Int? = null
+            var aup = false
+            var comp: String? = null
+            var tunMtu: Int? = null
+            var tlsMin: String? = null
+            var caFile: String? = null
+            var certFile: String? = null
+            var keyFile: String? = null
+            var tlsAuthFile: String? = null
+            var tlsCryptFile: String? = null
+            var cipherExplicit = false
+            var fallbackCipher: String? = null
+            val routes = ArrayList<String>()
+            val excludedRoutes = ArrayList<String>()
+            var redirectV4 = false; var redirectV6 = false
+            var routeNopull = false
+            var pingSec: Int? = null; var pingRestartSec: Int? = null
+            var renegSec: Int? = null
+            var remoteCertTlsServer = true // default on; client/none cannot disable
+            var verifyName: String? = null; var verifyType: String? = null
+            var staticChallenge = false
+            val dhcpDns = ArrayList<String>()
+            val dhcpDomains = ArrayList<String>()
+            var blockIpv6 = false
+            fun prefixOf(mask: String?): Int? {
+                if (mask == null) return null
+                if (!mask.contains('.')) return mask.toIntOrNull()?.takeIf { it in 0..32 }
+                val bits = mask.split('.').map { it.toIntOrNull() ?: return null }
+                if (bits.size != 4 || bits.any { it !in 0..255 }) return null
+                val v = bits.fold(0L) { acc, b -> (acc shl 8) or b.toLong() }
+                val inv = v.inv() and 0xFFFFFFFFL
+                if (inv and (inv + 1) != 0L) return null
+                return java.lang.Long.bitCount(v)
+            }
+            fun routeEntry(host: String?, mask: String?, v6: Boolean): String? {
+                if (host == null) return null
+                if (host.contains('/')) return host
+                val p = if (v6) (mask?.toIntOrNull()?.takeIf { it in 0..128 } ?: 128)
+                    else (prefixOf(mask) ?: 32)
+                return "$host/$p"
+            }
+            fun protoTcp(p: String): Boolean = when {
+                p.lowercase().startsWith("tcp") -> true
+                p.lowercase().startsWith("udp") -> false
+                else -> throw IllegalArgumentException(
+                    "Unsupported proto '$p' in OpenVPN profile")
+            }
+            fun validPort(v: String?, what: String): Int? {
+                if (v == null) return null
+                val n = v.toIntOrNull()
+                if (n == null || n !in 1..65535)
+                    throw IllegalArgumentException(
+                        "Invalid $what port '$v' in OpenVPN profile")
+                return n
+            }
+            for (l in lines) {
+                val a = splitArgs(l)
+                if (a.isEmpty()) continue
+                val v = a.getOrNull(1)
+                when (a[0].lowercase()) {
+                    "remote" -> if (v != null) {
+                        // remote host [port] [proto]: a proto in
+                        // the port slot is accepted, anything
+                        // else non-numeric / out of range is a
+                        // hard error (it used to silently become
+                        // the default port / UDP).
+                        val p2 = a.getOrNull(2)
+                        val p3 = a.getOrNull(3)
+                        when {
+                            p2 == null -> rs += R(v, null, null)
+                            p2.lowercase().startsWith("tcp") ||
+                                p2.lowercase().startsWith("udp") ->
+                                rs += R(v, null, protoTcp(p2))
+                            else -> rs += R(v, validPort(p2, "remote"),
+                                p3?.let { protoTcp(it) })
+                        }
+                    }
+                    "proto" -> if (v != null) defTcp = protoTcp(v)
+                    "port", "rport" -> validPort(v, a[0].lowercase())?.let { defPort = it }
+                    "cipher" -> if (v != null) { cipher = v.uppercase(); cipherExplicit = true }
+                    "data-ciphers", "ncp-ciphers" -> if (v != null) dataCiphers = v.split(':').map { it.trim().trimEnd('?').uppercase() }.filter { it.isNotEmpty() }
+                    "auth" -> if (v != null) auth = v.uppercase()
+                    "key-direction" -> keyDir = v?.toIntOrNull()
+                    "auth-user-pass" -> aup = true
+                    "comp-lzo" -> comp = "lzo"
+                    "compress" -> comp = when (v?.lowercase()) { null, "" -> "stub"; "stub", "stub-v2", "lz4", "lz4-v2", "lzo" -> v.lowercase(); else -> "stub" }
+                    "tun-mtu" -> tunMtu = v?.toIntOrNull()
+                    "tls-version-min" -> tlsMin = v
+                    "dev" -> if (v != null && v.lowercase().startsWith("tap")) throw IllegalArgumentException("TAP (layer-2) profiles are not supported – only 'dev tun'")
+                    "dev-type" -> if (v?.lowercase() == "tap") throw IllegalArgumentException("TAP (layer-2) profiles are not supported – only 'dev tun'")
+                    "secret" -> throw IllegalArgumentException("Static-key (non-TLS) OpenVPN profiles are not supported")
+                    "tls-auth" -> { if (v != null && v != "[inline]") tlsAuthFile = v; a.getOrNull(2)?.toIntOrNull()?.let { keyDir = it } }
+                    "tls-crypt" -> if (v != null && v != "[inline]") tlsCryptFile = v
+                    "tls-crypt-v2" -> throw IllegalArgumentException("tls-crypt-v2 is not supported")
+                    "ca" -> if (v != null && v != "[inline]") caFile = v
+                    "cert" -> if (v != null && v != "[inline]") certFile = v
+                    "key" -> if (v != null && v != "[inline]") keyFile = v
+                    "pkcs12" -> if (v != null && v != "[inline]")
+                        throw IllegalArgumentException(
+                            "pkcs12 file profiles are not supported – export inline <ca>/<cert>/<key>")
+                    "fragment" -> warnings += "'fragment' is ignored"
+                    // Kaveh extensions (see profile fields).
+                    "route" -> routeEntry(v, a.getOrNull(2), false)?.let {
+                        if (a.any { it == "net_gateway" }) excludedRoutes += it else routes += it }
+                    "route-ipv6" -> routeEntry(v, a.getOrNull(2), true)?.let {
+                        if (a.any { it == "net_gateway" }) excludedRoutes += it else routes += it }
+                    "redirect-gateway" -> {
+                        redirectV4 = true
+                        if (a.any { it == "ipv6" }) redirectV6 = true
+                        if (a.any { it == "block-local" }) warnings += "'redirect-gateway block-local' is ignored"
+                    }
+                    "route-nopull" -> routeNopull = true
+                    "ping" -> pingSec = v?.toIntOrNull()
+                    "ping-restart" -> pingRestartSec = v?.toIntOrNull()
+                    "reneg-sec" -> renegSec = v?.toIntOrNull()
+                    "remote-cert-tls" -> if (v?.lowercase() != "server")
+                        warnings += "'remote-cert-tls $v' ignored – server certificate identity check stays on"
+                    "ns-cert-type" -> if (v?.lowercase() != "server")
+                        warnings += "'ns-cert-type $v' ignored – server certificate identity check stays on"
+                    "verify-x509-name" -> { verifyName = v; verifyType = a.getOrNull(2) }
+                    "tls-remote" -> { verifyName = v; verifyType = "name" }
+                    "static-challenge" -> staticChallenge = true
+                    "block-ipv6" -> blockIpv6 = true
+                    "dhcp-option" -> when (v?.uppercase()) {
+                        "DNS", "DNS6" -> a.getOrNull(2)?.let { dhcpDns += it }
+                        "DOMAIN", "DOMAIN-SEARCH" -> a.getOrNull(2)?.let { dhcpDomains += it }
+                        else -> warnings += "dhcp-option $v is ignored"
+                    }
+                    "data-ciphers-fallback" -> if (v != null)
+                        fallbackCipher = v.uppercase()
+                    "allow-compression" -> if (v?.lowercase() == "asym" && comp == null) comp = "stub"
+                    "http-proxy", "socks-proxy" -> warnings += "'${a[0]}' in the profile is ignored – use the app's upstream proxy setting"
+                }
+            }
+            if (rs.isEmpty()) throw IllegalArgumentException("No 'remote' line in the profile")
+            if (blocks.containsKey("tls-crypt-v2")) throw IllegalArgumentException("tls-crypt-v2 is not supported")
+            // External key/cert files cannot be read here.
+            // Proceeding without them silently dropped
+            // tls-auth/tls-crypt wrapping, CA verification or
+            // client-cert auth — abort instead, unless the
+            // same material is also inline.
+            fun externalAbort(directive: String, file: String?, block: String) {
+                if (file != null && !blocks.containsKey(block))
+                    throw IllegalArgumentException(
+                        "$directive refers to an external file ($file) – paste it inline as <$block>")
+            }
+            externalAbort("ca", caFile, "ca")
+            externalAbort("cert", certFile, "cert")
+            externalAbort("key", keyFile, "key")
+            externalAbort("tls-auth", tlsAuthFile, "tls-auth")
+            externalAbort("tls-crypt", tlsCryptFile, "tls-crypt")
+            val remotes = rs.map { TunnelixOvpnRemote(it.host, it.port ?: defPort, it.tcp ?: defTcp) }.distinct()
+            val key = blocks["key"]
+            if (key != null && key.contains("ENCRYPTED")) throw IllegalArgumentException("Password-protected private keys are not supported – export the key without a passphrase")
+            fun normCipher(c: String) =
+                if (c == "CHACHA20POLY1305") "CHACHA20-POLY1305" else c
+            val restricted = dataCiphers.isNotEmpty()
+            // With an explicit data-ciphers list the fallback /
+            // legacy cipher is not advertised and cannot rescue
+            // an all-unsupported list. Without one, the legacy
+            // cipher (or fallback) is the profile's cipher.
+            if (!cipherExplicit && fallbackCipher != null)
+                cipher = fallbackCipher!!
+            val advertised = if (restricted)
+                dataCiphers.map(::normCipher).distinct()
+            else listOf(normCipher(cipher))
+            if (advertised.none { it in SUPPORTED_CIPHERS })
+                throw IllegalArgumentException("Unsupported cipher: ${advertised.joinToString()} (supported: ${SUPPORTED_CIPHERS.joinToString()})")
+            if (auth !in SUPPORTED_AUTH) throw IllegalArgumentException("Unsupported auth digest $auth")
+            val inline = blocks["auth-user-pass"]?.lines()?.map { it.trim() }?.filter { it.isNotEmpty() }
+            return TunnelixOvpnProfile(
+                remotes = remotes, cipher = normCipher(cipher), dataCiphers = advertised.filter { it in SUPPORTED_CIPHERS }, auth = auth,
+                ca = blocks["ca"], cert = blocks["cert"], key = key,
+                tlsAuth = blocks["tls-auth"]?.let { staticKey(it) }, keyDirection = keyDir,
+                tlsCrypt = blocks["tls-crypt"]?.let { staticKey(it) },
+                authUserPass = aup || inline != null, inlineUser = inline?.getOrNull(0), inlinePass = inline?.getOrNull(1),
+                compression = comp, tunMtu = tunMtu, tlsVersionMin = tlsMin, warnings = warnings,
+                routes = routes.distinct(), excludedRoutes = excludedRoutes.distinct(),
+                redirectGatewayV4 = redirectV4, redirectGatewayV6 = redirectV6,
+                routeNopull = routeNopull, pingSec = pingSec,
+                pingRestartSec = pingRestartSec, renegSec = renegSec,
+                remoteCertTlsServer = remoteCertTlsServer,
+                verifyX509Name = verifyName, verifyX509Type = verifyType,
+                staticChallenge = staticChallenge, dhcpDns = dhcpDns.distinct(),
+                dhcpSearchDomains = dhcpDomains.distinct(), blockIpv6 = blockIpv6,
+                dataCiphersRestricted = restricted,
+            )
+        }
+
+        /** Parses an "OpenVPN Static key V1" block (hex) into its 256 bytes. */
+        fun staticKey(block: String): ByteArray {
+            val hex = block.lines().map { it.trim() }.filter { it.isNotEmpty() && !it.startsWith("-----") && !it.startsWith("#") }.joinToString("")
+            if (hex.length < 512 || !hex.all { it.isDigit() || it.lowercaseChar() in 'a'..'f' }) throw IllegalArgumentException("Invalid OpenVPN static key")
+            return ByteArray(256) { i -> hex.substring(i * 2, i * 2 + 2).toInt(16).toByte() }
+        }
+
+        private fun splitArgs(l: String): List<String> {
+            // Inline comments (# / ;) outside quotes end the
+            // directive: "remote h 1194 # tcp" must not parse
+            // the comment as the proto, "proto udp ; x" neither.
+            // A # glued to a token (host#frag) is kept.
+            val out = ArrayList<String>(); val sb = StringBuilder(); var q: Char? = null
+            var prevWs = true
+            for (c in l) {
+                when {
+                    q != null -> { if (c == q) q = null else sb.append(c); prevWs = false }
+                    c == '"' || c == '\'' -> { q = c; prevWs = false }
+                    (c == '#' || c == ';') && prevWs -> break
+                    c.isWhitespace() -> {
+                        if (sb.isNotEmpty()) { out += sb.toString(); sb.setLength(0) }
+                        prevWs = true
+                    }
+                    else -> { sb.append(c); prevWs = false }
+                }
+            }
+            if (sb.isNotEmpty()) out += sb.toString()
+            return out
+        }
+    }
+}

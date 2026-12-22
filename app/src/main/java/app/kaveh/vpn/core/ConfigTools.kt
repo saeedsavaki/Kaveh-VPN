@@ -19,15 +19,27 @@ object ConfigTools {
      * never deleted as such.
      */
     fun dedupeKey(c: ServerConfig): String {
-        val rawIdentity = c.raw.trim().substringBefore('#')
+        // Link fragment is only the display name; an
+        // OpenVPN/WireGuard profile body is identity whole
+        // (an early comment must not hide a different CA).
+        val rawTrim = c.raw.trim()
+        val rawIdentity = if ('\n' in rawTrim) rawTrim
+            else rawTrim.substringBefore('#')
+        // Volatile metadata is not identity: after a test
+        // sweep one copy carries test_error/last_tested_ms
+        // and its twin does not, and dedupe silently kept
+        // both. Same for VPN Gate reported numbers.
         val paramsIdentity = c.params.entries
+            .filter { (k, _) ->
+                k != "test_error" && k != "last_tested_ms" &&
+                    k != "snapshot" && !k.startsWith("gate_") }
             .sortedBy { it.key }
             .joinToString("\n") { "${it.key}=${it.value}" }
         val digest = MessageDigest.getInstance("SHA-256")
             .digest((rawIdentity + "\n" + paramsIdentity)
                 .toByteArray(Charsets.UTF_8))
             .joinToString("") { "%02x".format(it) }
-        return listOf(c.protocol.name, c.host.lowercase(),
+        return listOf(c.group, c.protocol.name, c.host.lowercase(),
             c.port.toString(),
             (c.params["transport"] ?: "").lowercase(),
             (c.params["username"] ?: "").lowercase(),
@@ -38,27 +50,72 @@ object ConfigTools {
      *  lose to tested ones. Returns kept list + removed count. */
     fun dedupe(configs: List<ServerConfig>):
             Pair<List<ServerConfig>, Int> {
-        val best = LinkedHashMap<String, ServerConfig>()
-        for (c in configs) {
+        // Keep the best OBJECT itself (with its own ping /
+        // stats), in the order the kept copies appeared.
+        // Filtering the input by kept ids returned the FIRST
+        // copy sharing an id, silently discarding the best
+        // copy's ping when duplicates shared an id.
+        val best = LinkedHashMap<String,
+            Pair<Int, ServerConfig>>()
+        // Rank: alive < untested < dead (test_error), then
+        // lowest ping. A verdict >24h fresher than the
+        // other's wins outright — a stale alive ping must
+        // not hide today's failure (and vice versa).
+        fun category(c: ServerConfig) = when {
+            c.params["test_error"] != null -> 2
+            c.pingMs != null -> 0
+            else -> 1
+        }
+        fun testedAt(c: ServerConfig) =
+            c.params["last_tested_ms"]?.toLongOrNull() ?: 0L
+        fun better(a: ServerConfig, b: ServerConfig): Boolean {
+            val ta = testedAt(a); val tb = testedAt(b)
+            if (ta > 0 && tb > 0 &&
+                kotlin.math.abs(ta - tb) > 86_400_000L)
+                return ta > tb
+            if (category(a) != category(b))
+                return category(a) < category(b)
+            val pa = a.pingMs ?: Long.MAX_VALUE
+            val pb = b.pingMs ?: Long.MAX_VALUE
+            if (pa != pb) return pa < pb
+            if (ta != tb) return ta > tb
+            return (a.speedMbps ?: 0.0) > (b.speedMbps ?: 0.0)
+        }
+        for ((index, c) in configs.withIndex()) {
             val k = dedupeKey(c)
             val cur = best[k]
-            if (cur == null) { best[k] = c; continue }
-            val curPing = cur.pingMs ?: Long.MAX_VALUE
-            val newPing = c.pingMs ?: Long.MAX_VALUE
-            if (newPing < curPing) best[k] = c
+            if (cur == null) { best[k] = index to c; continue }
+            val winner = if (better(c, cur.second)) c
+                else cur.second
+            val loser = if (winner === c) cur.second else c
+            // Usage stats are cumulative history, not a
+            // verdict: never discard the larger counters.
+            val merged = if (loser.usedBytes <=
+                    winner.usedBytes &&
+                    loser.sessions <= winner.sessions) winner
+                else winner.copy(
+                    usedBytes = maxOf(winner.usedBytes,
+                        loser.usedBytes),
+                    sessions = maxOf(winner.sessions,
+                        loser.sessions))
+            best[k] = (if (winner === c) index
+                else cur.first) to merged
         }
-        val keptIds = best.values.map { it.id }.toSet()
-        // Preserve original order of the kept copies.
-        val kept = configs.filter { it.id in keptIds }
-            .distinctBy { it.id }
+        val kept = best.values.sortedBy { it.first }
+            .map { it.second }
         return kept to (configs.size - kept.size)
     }
 
     /** Lowest ping first; untested/dead (null ping) last. Stable
      *  for equal pings so the list does not jump around. */
-    fun sortByPing(configs: List<ServerConfig>): List<ServerConfig> =
+    fun sortByPing(configs: List<ServerConfig>):
+            List<ServerConfig> =
+        // Dead (test_error) last even with a stale ping:
+        // it used to rank among the alive by that ping.
         configs.sortedWith(compareBy(
-            { it.pingMs == null }, { it.pingMs ?: Long.MAX_VALUE }))
+            { it.params["test_error"] != null },
+            { it.pingMs == null },
+            { it.pingMs ?: Long.MAX_VALUE }))
 
     /**
      * Clipboard export text: name / protocol / host / port only,

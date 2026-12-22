@@ -29,6 +29,11 @@ object XrayEnv {
      *  mismatch against the sidecar, or an empty file now forces
      *  re-extraction. (GeoUpdater.installedTag defaults to the
      *  bundled tag when tag.txt is absent, so read it directly.) */
+    // Synchronized: startIntent, the service and test probes
+    // call this concurrently; two extractions interleaving
+    // tmp/rename/tag writes could leave a tag claiming files
+    // the other thread had half-replaced.
+    @Synchronized
     fun ensureGeo(context: Context): File {
         val dir = File(context.filesDir, "geo").apply { mkdirs() }
         val tagFile = File(dir, "tag.txt")
@@ -53,8 +58,18 @@ object XrayEnv {
             // sizes so later truncation is caught. A bundled-tag
             // install without matching sizes is unverified (e.g.
             // written by the old code) and re-extracts once below.
-            if (sizesOk) return dir
-            if (tag > GeoUpdater.BUNDLED_TAG) {
+            // Same tag but NOT the bundled full sizes = leftover
+            // slim geo from versionCode 142; re-extract the full
+            // bundled geo instead of keeping the slim files.
+            if (sizesOk && (tag > GeoUpdater.BUNDLED_TAG ||
+                    sizes == GeoUpdater.BUNDLED_SIZES)) return dir
+            if (tag > GeoUpdater.BUNDLED_TAG &&
+                !sizesFile.exists()) {
+                // First run after a verified update with no
+                // sidecar yet: record sizes once. A PRESENT
+                // sidecar that mismatches means truncation:
+                // fall through and re-extract the bundled
+                // geo instead of blessing the corrupt file.
                 writeSizes(dir, sizesFile)
                 return dir
             }
@@ -91,9 +106,16 @@ object XrayEnv {
 
     private fun writeSizes(dir: File, sizesFile: File) {
         try {
-            sizesFile.writeText(GeoUpdater.FILES.joinToString(",") {
+            // Atomic via tmp+rename: a crash mid-write must not
+            // leave a truncated sidecar that geoOk then trusts.
+            val tmp = File(dir, "sizes.txt.tmp")
+            tmp.writeText(GeoUpdater.FILES.joinToString(",") {
                 File(dir, it).length().toString()
             })
+            if (!tmp.renameTo(sizesFile)) {
+                tmp.copyTo(sizesFile, overwrite = true)
+                tmp.delete()
+            }
         } catch (e: Exception) { }
     }
 
@@ -116,7 +138,22 @@ object XrayEnv {
      *  instead of failing the connect. */
     fun geoOk(context: Context): Boolean {
         val dir = File(context.filesDir, "geo")
-        return GeoUpdater.FILES.all { File(dir, it).length() > 0 }
+        // Size-checked against the sidecar ensureGeo wrote:
+        // length>0 alone trusted a truncated geo file forever
+        // and the core then refused the whole config. No
+        // sidecar = unverified = not ok (ensureGeo runs first
+        // on the connect path and writes it).
+        val sizes = try {
+            val f = File(dir, "sizes.txt")
+            if (f.exists()) f.readText().trim().split(',')
+                .mapNotNull { it.trim().toLongOrNull() }
+            else emptyList()
+        } catch (e: Exception) { emptyList() }
+        if (sizes.size != GeoUpdater.FILES.size) return false
+        return GeoUpdater.FILES.indices.all {
+            val len = File(dir, GeoUpdater.FILES[it]).length()
+            len > 0 && len == sizes[it]
+        }
     }
 
     /** Call before measureOutboundDelay / startLoop, every time.

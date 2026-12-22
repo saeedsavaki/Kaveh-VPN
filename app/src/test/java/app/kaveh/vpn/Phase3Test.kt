@@ -62,17 +62,27 @@ class Phase3CryptoTest {
             MsChapV2.passwordHashHash(password).toHex())
 
         val keys = MppeKeys(password, ntResponse)
-        // RFC 3079: MasterKey fdece371..., SendStartKey128 8b7cdc14...
-        assertEquals("8b7cdc149b993a1ba118cb153f56dccb",
+        // RFC 3079 sample derivations are from the SERVER side
+        // (IsServer=TRUE): its SendStartKey128 8b7cdc14... is
+        // the client's RECEIVE master key. Client send uses
+        // Magic2, client receive Magic3.
+        assertEquals("d5f0e9521e3ea9589645e86051c82226",
             keys.masterSendKey.toHex())
-        // Initial 128-bit send session key + RC4 sample.
+        assertEquals("8b7cdc149b993a1ba118cb153f56dccb",
+            keys.masterReceiveKey.toHex())
+        // Initial 128-bit session keys: receive matches the
+        // RFC sample's send session key 405cb224...
         val sendKey = keys.initialSessionKey(true, 128)
-        assertEquals("405cb2247a7956e6e211007ae27b22d4", sendKey.toHex())
-        assertEquals("81848317df68846272fb5abe",
+        assertEquals("49d11d0f0cc6befba2a9b4b688f91eee", sendKey.toHex())
+        assertEquals("405cb2247a7956e6e211007ae27b22d4",
+            keys.initialSessionKey(false, 128).toHex())
+        assertEquals("b56ca95695e14acb15f1ba3c",
             Rc4.crypt(sendKey, "test message".toByteArray()).toHex())
-        // 40-bit initial send key sample.
-        assertEquals("d1269ec49fa62e3e",
+        // 40-bit initial keys (receive = RFC sample value).
+        assertEquals("d1269ed2ae999038",
             keys.initialSessionKey(true, 40).toHex())
+        assertEquals("d1269ec49fa62e3e",
+            keys.initialSessionKey(false, 40).toHex())
         // HLAK is send|receive, 32 bytes.
         assertEquals(32, keys.hlak().size)
         assertArrayEquals(keys.masterSendKey + keys.masterReceiveKey,
@@ -245,7 +255,9 @@ class Phase3SstpTest {
         check(isControl) { "expected control" }
         check(body[1].toInt() == 1) { "expected Call Connect Request" }
         val nonce = ByteArray(32) { (it + 7).toByte() }
-        val attrValue = byteArrayOf(0, 0, 0x03, 0) + nonce // SHA1|SHA256
+        // Crypto Binding Request: reserved(3) + bitmask(1)
+        // + nonce(32); bitmask is the FOURTH byte.
+        val attrValue = byteArrayOf(0, 0, 0, 0x03) + nonce // SHA1|SHA256
         val attr = byteArrayOf(0, 4, 0, (4 + attrValue.size).toByte()) +
             attrValue
         writeControl(2, attr, 1)

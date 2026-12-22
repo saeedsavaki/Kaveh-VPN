@@ -16,12 +16,11 @@ android {
         minSdk = 26
         targetSdk = 34
         // Base versionCode; per-ABI splits override it below as
-        // base * 10 + abiCode. Base 3 (2026-12-22 v0.2-beta release,
-        // versionName 0.2-beta): armv7=31, arm64=32,
-        // universal=30, so it installs over the v0.1 build
-        // (codes 11/12/10) without uninstalling.
-        versionCode = 3
-        versionName = "0.2-beta"
+        // base * 10 + abiCode. Base 20 (2026-12-23 deep bug-fix
+        // round over base-19 GP HIP async + YPtun selective):
+        // armv7=201, arm64=202, universal=200.
+        versionCode = 20
+        versionName = "0.3-beta"
         // Only these two ABIs ship; keeps x86/x86_64 native libs (from the
         // Xray/OpenVPN AARs) out of the universal APK.
         ndk { abiFilters += listOf("armeabi-v7a", "arm64-v8a") }
@@ -80,16 +79,22 @@ android {
     buildFeatures { compose = true }
     packaging {
         resources.excludes += "/META-INF/{AL2.0,LGPL2.1}"
-        // Geo .dat assets from the Xray AAR must stay compressible to keep
-        // the full geo files from bloating the APK.
+        // Note: the Xray AAR also bundles an unused
+        // geoip-only-cn-private.dat asset (~19KB compressed);
+        // packaging excludes do not drop AAR assets, and
+        // Kaveh's own full geoip.dat/geosite.dat in
+        // src/main/assets win the merge over the AAR's.
+        // Geo .dat assets must stay compressible (never add
+        // them to noCompress): the full databases ship
+        // deflate-compressed inside the APK.
         // Legacy packaging compresses libgojni.so inside the APK
         // (extracted at install) — much smaller download size.
         jniLibs.useLegacyPackaging = true
     }
 }
 
-// Distinct versionCode per output: base (3) * 10 + abiCode.
-// Universal (no ABI filter) gets 30, lower than splits (31/32) so a
+// Distinct versionCode per output: base (20) * 10 + abiCode.
+// Universal (no ABI filter) gets 200, lower than splits (201/202) so a
 // split APK update always wins over the universal one.
 val abiVersionCodes = mapOf("armeabi-v7a" to 1, "arm64-v8a" to 2)
 androidComponents {
@@ -98,7 +103,7 @@ androidComponents {
             val abi = output.filters
                 .firstOrNull { it.filterType.name == "ABI" }?.identifier
             val abiCode = abiVersionCodes[abi] ?: 0
-            output.versionCode.set(3 * 10 + abiCode)
+            output.versionCode.set(20 * 10 + abiCode)
         }
     }
 }
@@ -114,10 +119,12 @@ dependencies {
     implementation("androidx.compose.foundation:foundation")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
     // Real Xray core (AndroidLibXrayLite v26.12.11, libv2ray.aar).
-    // Contains libgojni.so per ABI + geoip.dat/geosite.dat assets.
+    // Contains libgojni.so per ABI + its own geo assets, which
+    // Kaveh's full bundled geo (src/main/assets) overrides.
     implementation(files("libs/libv2ray.aar"))
-    // Phase 2: real OpenVPN3 engine (Maven Central AAR) + QR decode.
-    implementation("io.github.tim06:openvpn:1.1.3")
+    // OpenVPN: lightweight Kotlin engine adapted from
+    // Tunnelix 2.3.1 (GPL-3.0-or-later), no native lib.
+    // QR decode:
     implementation("com.google.zxing:core:3.5.3")
     // Phase 3: background auto-ranking (6h, unmetered only).
     implementation("androidx.work:work-runtime-ktx:2.9.0")

@@ -34,10 +34,47 @@ class WgInitiator(
     private var ephemeralPriv = ByteArray(0)
     private var lastInitiation: ByteArray? = null
     private var cookie: ByteArray? = null
+    private var cookieReceivedMs = 0L
     private var responseConsumed = false
-    /** Cookie survives initiator replacement across retries. */
+    /** True only between buildInitiation and a consumed
+     *  response: a cookie reply is meaningful solely as an
+     *  answer to an outstanding initiation. Accepting one at
+     *  any other time let a stray/replayed cookie (receiver
+     *  index is not secret) poison mac2 for the next attempt. */
+    private var awaitingResponse = false
+    /** Cookie survives initiator replacement across retries,
+     *  with its receipt time: WireGuard cookies are short
+     *  lived (~120s); a stale cookie in mac2 is worse than
+     *  none, so expiry travels with the cookie. */
     fun exportCookie(): ByteArray? = cookie
-    fun importCookie(c: ByteArray?) { cookie = c }
+    fun exportCookieWithTime(): Pair<ByteArray, Long>? =
+        cookie?.let { it to cookieReceivedMs }
+    fun importCookie(c: ByteArray?) {
+        cookie = c
+        cookieReceivedMs = if (c != null)
+            System.currentTimeMillis() else 0L
+    }
+    fun importCookie(c: ByteArray?, receivedMs: Long) {
+        cookie = c
+        cookieReceivedMs = if (c != null) receivedMs else 0L
+    }
+
+    /** X25519 with the all-zero output rejected: a low-order
+     *  peer/ephemeral public key yields a predictable shared
+     *  secret (RFC 7748 contributory check). Returns null
+     *  instead of a key an attacker already knows. */
+    private fun dh(priv: ByteArray, pub: ByteArray): ByteArray? {
+        // X25519.x25519 itself now rejects the all-zero
+        // output; map that to this layer's null-reject so a
+        // low-order responder ephemeral drops the response
+        // packet instead of throwing out of handlePacket.
+        val out = try {
+            X25519.x25519(priv, pub)
+        } catch (e: IllegalArgumentException) {
+            return null
+        }
+        return if (out.all { it == 0.toByte() }) null else out
+    }
 
     private fun kdf(ck: ByteArray, input: ByteArray, n: Int):
             List<ByteArray> {
@@ -55,6 +92,11 @@ class WgInitiator(
      *  Amnezia transform is applied by the caller). Each call is
      *  a fresh ephemeral, as the spec requires per attempt. */
     fun buildInitiation(headerMagic: Long = 1): ByteArray {
+        // A fresh initiation is a fresh attempt: clear the
+        // consumed flag from any previous response on this
+        // initiator, or a reused initiator could never
+        // accept a response again.
+        responseConsumed = false
         val construction = "Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s"
             .toByteArray(Charsets.UTF_8)
         val identifier = "WireGuard v1 zx2c4 Jason@zx2c4.com"
@@ -69,12 +111,18 @@ class WgInitiator(
         h = Blake2s.hash(h + ephemeralPub)
 
         var key: ByteArray
-        kdf(ck, X25519.x25519(ephemeralPriv, peerPub), 2).let {
+        val dhEph = dh(ephemeralPriv, peerPub)
+            ?: throw IllegalStateException(
+                "کلید عمومی سرور WireGuard نامعتبره (low-order)")
+        kdf(ck, dhEph, 2).let {
             ck = it[0]; key = it[1] }
         val encStatic = ChaChaPoly.encrypt(key, 0, h, staticPub)
         h = Blake2s.hash(h + encStatic)
 
-        kdf(ck, X25519.x25519(staticPriv, peerPub), 2).let {
+        val dhStatic = dh(staticPriv, peerPub)
+            ?: throw IllegalStateException(
+                "کلید عمومی سرور WireGuard نامعتبره (low-order)")
+        kdf(ck, dhStatic, 2).let {
             ck = it[0] }
         // psk2 mixing: C,T,K = KDF3(C, preshared); H = Hash(H||T)
         val psk = if (presharedKey.size == 32) presharedKey
@@ -98,9 +146,18 @@ class WgInitiator(
         encTs.copyInto(msg, 88)
         val mac1Key = Blake2s.hash("mac1----".toByteArray() + peerPub)
         Blake2s.hash(msg.copyOf(116), mac1Key, 16).copyInto(msg, 116)
+        // Expired cookie (~120s) is dropped, not sent: the
+        // server would reject mac2 and the attempt looks dead.
+        if (cookie != null && cookieReceivedMs != 0L &&
+            System.currentTimeMillis() - cookieReceivedMs >
+            COOKIE_TTL_MS) {
+            cookie = null
+            cookieReceivedMs = 0L
+        }
         cookie?.let { c ->
             Blake2s.hash(msg.copyOf(132), c, 16).copyInto(msg, 132) }
         lastInitiation = msg
+        awaitingResponse = true
         return msg
     }
 
@@ -114,6 +171,11 @@ class WgInitiator(
         // response must not reset transport keys + counters
         // (same send key, counter back to 0 = keystream reuse).
         if (responseConsumed) return null
+        // No initiation built yet: chaining state is empty
+        // and the DH below would run on a zero-length
+        // ephemeral key instead of rejecting the packet.
+        if (!awaitingResponse || ephemeralPriv.size != 32 ||
+            chainingKey.isEmpty()) return null
         // First 4 bytes may carry the Amnezia H2 magic instead
         // of type 2; caller validated the range, MAC covers them.
         if (resp.size != 92) return null
@@ -127,9 +189,13 @@ class WgInitiator(
         var h = Blake2s.hash(hash + peerEphemeral)
         var ck = chainingKey
         var key: ByteArray
-        kdf(ck, X25519.x25519(ephemeralPriv, peerEphemeral), 2).let {
+        // Low-order responder ephemeral: all-zero DH on either
+        // leg means the "shared" secret is public knowledge.
+        val dhEph = dh(ephemeralPriv, peerEphemeral) ?: return null
+        kdf(ck, dhEph, 2).let {
             ck = it[0]; key = it[1] }
-        kdf(ck, X25519.x25519(staticPriv, peerEphemeral), 2).let {
+        val dhStatic = dh(staticPriv, peerEphemeral) ?: return null
+        kdf(ck, dhStatic, 2).let {
             ck = it[0]; key = it[1] }
         val psk = if (presharedKey.size == 32) presharedKey
             else ByteArray(32)
@@ -139,7 +205,15 @@ class WgInitiator(
             key, 0, h, resp.copyOfRange(44, 60)) ?: return null
         if (empty.isNotEmpty()) return null
         responseConsumed = true
+        awaitingResponse = false
         val keys = kdf(ck, ByteArray(0), 2)
+        // Initiator state is spent: wipe ephemeral/chaining
+        // material so a retained initiator object cannot be
+        // replayed or leak key material after the response.
+        ephemeralPriv.fill(0)
+        chainingKey.fill(0)
+        hash.fill(0)
+        lastInitiation = null
         return WgTransportKeys(
             sendKey = keys[0], receiveKey = keys[1],
             peerIndex = resp.copyOfRange(4, 8),
@@ -152,6 +226,9 @@ class WgInitiator(
      * Returns true if it was a valid cookie for us.
      */
     fun processCookieReply(pkt: ByteArray): Boolean {
+        // Only while an initiation is outstanding (see
+        // awaitingResponse): otherwise this is stray/replayed.
+        if (!awaitingResponse) return false
         if (pkt.size != 64) return false // H3 magic may replace type 3
         if (!pkt.copyOfRange(4, 8).contentEquals(senderIndex))
             return false
@@ -163,18 +240,47 @@ class WgInitiator(
             pkt.copyOfRange(32, 64)) ?: return false
         if (plain.size != 16) return false
         cookie = plain
+        cookieReceivedMs = System.currentTimeMillis()
         return true
     }
 
-    private fun tai64n(): ByteArray {
-        val nowMs = System.currentTimeMillis()
-        val secs = nowMs / 1000 + 4611686018427387914L
-        val nanos = (nowMs % 1000) * 1_000_000
-        val out = ByteArray(12)
-        for (i in 0 until 8) out[i] = (secs ushr (56 - 8 * i)).toByte()
-        for (i in 0 until 4) out[8 + i] =
-            (nanos ushr (24 - 8 * i)).toByte()
-        return out
+    private fun tai64n(): ByteArray =
+        nextTai64n(System.currentTimeMillis())
+
+    companion object {
+        const val COOKIE_TTL_MS = 120_000L
+
+        // Last issued timestamp (TAI seconds, nanos), process
+        // wide: WireGuard responders reject an initiation whose
+        // timestamp is not strictly greater than the last one
+        // seen from this static key. Two attempts inside the
+        // same millisecond (or after a clock rollback) used to
+        // repeat/go backwards and get silently dropped.
+        private var lastSecs = 0L
+        private var lastNanos = 0L
+
+        @Synchronized
+        internal fun nextTai64n(nowMs: Long): ByteArray {
+            var secs = nowMs / 1000 + 4611686018427387914L
+            var nanos = (nowMs % 1000) * 1_000_000L
+            if (secs < lastSecs ||
+                (secs == lastSecs && nanos <= lastNanos)) {
+                secs = lastSecs
+                nanos = lastNanos + 1
+                if (nanos >= 1_000_000_000L) {
+                    secs += 1
+                    nanos -= 1_000_000_000L
+                }
+            }
+            lastSecs = secs
+            lastNanos = nanos
+            val out = ByteArray(12)
+            for (i in 0 until 8)
+                out[i] = (secs ushr (56 - 8 * i)).toByte()
+            for (i in 0 until 4)
+                out[8 + i] = (nanos ushr (24 - 8 * i)).toByte()
+            return out
+        }
     }
 }
 
@@ -208,15 +314,16 @@ class WgTransport(private val keys: WgTransportKeys) {
         // headroom lets the caller put the Amnezia S4 prefix in
         // the same array instead of concatenating (one copy less
         // per packet on the hot path).
-        val out = ByteArray(headroom + 16 + cipher.size)
+        val head = headroom.coerceAtLeast(0)
+        val out = ByteArray(head + 16 + cipher.size)
         for (i in 0 until 4)
-            out[headroom + i] =
+            out[head + i] =
                 (headerMagic ushr (8 * i)).toByte()
-        keys.peerIndex.copyInto(out, headroom + 4)
+        keys.peerIndex.copyInto(out, head + 4)
         for (i in 0 until 8)
-            out[headroom + 8 + i] =
+            out[head + 8 + i] =
                 (counter ushr (8 * i)).toByte()
-        cipher.copyInto(out, headroom + 16)
+        cipher.copyInto(out, head + 16)
         return out
     }
 
@@ -253,6 +360,15 @@ class WgTransport(private val keys: WgTransportKeys) {
             else -> return null
         }
         if (ipLen < 20 || ipLen > plain.size) return null
+        // Header-length sanity: an IPv4 packet whose IHL
+        // exceeds its total length (or is under 20), and an
+        // IPv6 packet shorter than its 40-byte header, are
+        // malformed — delivering them to the TUN just moves
+        // the failure somewhere harder to see.
+        if (version == 4) {
+            val ihl = (plain[0].toInt() and 0x0f) * 4
+            if (ihl < 20 || ihl > ipLen) return null
+        } else if (ipLen < 40) return null
         return plain.copyOf(ipLen)
     }
 

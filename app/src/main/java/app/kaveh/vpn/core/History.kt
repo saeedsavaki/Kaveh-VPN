@@ -29,14 +29,35 @@ object History {
                     ?.takeIf { it.isFinite() && it >= 0 }, f[3])
         }.toList()
 
-    /** Keep at most 30 days, cap points for low power/storage. */
-    fun prune(points: List<HistoryPoint>, nowMs: Long): List<HistoryPoint> =
-        points.filter { it.epochMs <= nowMs &&
+    /** Keep at most 30 days, cap points for low power/storage.
+     *  Sorted first: takeLast on an unsorted (hand-edited /
+     *  clock-skewed) file kept arbitrary points, not newest. */
+    fun prune(points: List<HistoryPoint>, nowMs: Long):
+            List<HistoryPoint> =
+        // Clock skew: points up to a day in the future are
+        // kept (device clock moved back), far-future corrupt
+        // points are dropped instead of dominating takeLast
+        // and never ageing out.
+        points.filter { it.epochMs > 0 &&
+            it.epochMs <= nowMs + 24L * 3600 * 1000 &&
             nowMs - it.epochMs <= 30L * 24 * 3600 * 1000 }
+            .sortedBy { it.epochMs }
             .takeLast(2000)
 
-    fun today(points: List<HistoryPoint>, dayStartMs: Long): List<HistoryPoint> =
-        points.filter { it.epochMs >= dayStartMs }
+    /** Append a whole sweep's points at once (one prune, one
+     *  file write by the caller) instead of rewriting the
+     *  history file per tested config. Infra failures and
+     *  failures without a ping are the caller's to exclude. */
+    fun appendBatch(points: List<HistoryPoint>,
+                    fresh: List<HistoryPoint>,
+                    nowMs: Long): List<HistoryPoint> =
+        prune(points + fresh, nowMs)
+
+    fun today(points: List<HistoryPoint>, dayStartMs: Long):
+            List<HistoryPoint> =
+        // Upper bound too: tomorrow's points are not today.
+        points.filter { it.epochMs >= dayStartMs &&
+            it.epochMs < dayStartMs + 24L * 3600 * 1000 }
             .sortedBy { it.epochMs }
 
     /** Best/worst 3-hour window by average speed (fallback: ping). */
@@ -55,7 +76,9 @@ object History {
         if (windows.isEmpty()) return null
         val best = windows.maxByOrNull { it.second!! }!!.first
         val worst = windows.minByOrNull { it.second!! }!!.first
-        return (best..best + 3) to (worst..worst + 3)
+        // Inclusive hour range of the 3-hour window
+        // (best..best+3 spanned four hours).
+        return (best..best + 2) to (worst..worst + 2)
     }
 
     /** Fastest city today by best recorded speed. City only. */

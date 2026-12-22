@@ -36,7 +36,9 @@ class Bugfix2Test {
     }
 
     @Test fun builderSanitizesInvalidDns() {
-        val json = XrayConfigBuilder.build(cfg(), dnsServer = "1.1.")
+        val json = XrayConfigBuilder.build(
+            cfg(params = mapOf("userinfo" to "123e4567-e89b-12d3-a456-426614174000")),
+            dnsServer = "1.1.")
         assertTrue(json.contains("\"1.1.1.1\""))
         assertFalse(json.contains("\"1.1.\""))
     }
@@ -77,7 +79,7 @@ class Bugfix2Test {
     // 9: VMess blank net/sni/scy
     @Test fun vmessBlankParamsTreatedAbsent() {
         val c = cfg(Protocol.VMESS, mapOf(
-            "id" to "uuid", "aid" to "", "net" to "", "tls" to "",
+            "id" to "123e4567-e89b-12d3-a456-426614174000", "aid" to "", "net" to "", "tls" to "",
             "sni" to "", "path" to "", "host" to "", "scy" to ""))
         val json = XrayConfigBuilder.build(c)
         assertTrue(json.contains("\"network\": \"tcp\""))
@@ -87,7 +89,7 @@ class Bugfix2Test {
     }
 
     @Test fun vmessLinkBlankFieldsBuild() {
-        val raw = """{"v":"2","ps":"x","add":"h.example","port":"443","id":"uuid","aid":"0","net":"","type":"none","host":"","path":"","tls":"","sni":"","scy":""}"""
+        val raw = """{"v":"2","ps":"x","add":"h.example","port":"443","id":"123e4567-e89b-12d3-a456-426614174000","aid":"0","net":"","type":"none","host":"","path":"","tls":"","sni":"","scy":""}"""
         val link = "vmess://" + Base64.getEncoder()
             .encodeToString(raw.toByteArray())
         val parsed = ConfigParser.parseLink(link)
@@ -98,30 +100,31 @@ class Bugfix2Test {
 
     // 10: wireguard:// userinfo + presharedKey
     @Test fun wireguardLinkUserinfoAndPreshared() {
-        val priv = "aGVsbG8td29ybGQtdGhpcy1pcy1hLWtleS0xMjM0NTY="
+        val priv = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
         val link = "wireguard://" +
             java.net.URLEncoder.encode(priv, "UTF-8") +
-            "@wg.example:51820?publickey=PUBKEY" +
-            "&presharedkey=PSKKEY&address=10.0.0.2/32#wg"
+            "@wg.example:51820?publickey=AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=" +
+            "&presharedkey=AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=&address=10.0.0.2/32#wg"
         val parsed = ConfigParser.parseLink(link)
         assertNotNull(parsed)
         assertEquals(priv, parsed!!.params["privateKey"])
-        assertEquals("PUBKEY", parsed.params["publicKey"])
-        assertEquals("PSKKEY", parsed.params["presharedKey"])
+        assertEquals("AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=", parsed.params["publicKey"])
+        assertEquals("AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=", parsed.params["presharedKey"])
         val json = XrayConfigBuilder.build(parsed)
         assertTrue(json.contains("\"secretKey\": \"$priv\""))
-        assertTrue(json.contains("\"preSharedKey\": \"PSKKEY\""))
-        assertTrue(json.contains("\"publicKey\": \"PUBKEY\""))
+        assertTrue(json.contains("\"preSharedKey\": \"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=\""))
+        assertTrue(json.contains("\"publicKey\": \"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=\""))
     }
 
     @Test fun wireguardBuilderFallsBackToUserinfo() {
         // Config stored before the parser fix: only userinfo set.
         val c = cfg(Protocol.WIREGUARD, mapOf(
-            "userinfo" to "PRIV", "publickey" to "PUB",
-            "presharedkey" to "PSK"))
+            "userinfo" to "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", "publickey" to "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+            "presharedkey" to "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=",
+            "address" to "10.0.0.2/32"))
         val json = XrayConfigBuilder.build(c)
-        assertTrue(json.contains("\"secretKey\": \"PRIV\""))
-        assertTrue(json.contains("\"preSharedKey\": \"PSK\""))
+        assertTrue(json.contains("\"secretKey\": \"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\""))
+        assertTrue(json.contains("\"preSharedKey\": \"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=\""))
     }
 
     // 11: re-import merge updates credentials, keeps stats
@@ -137,7 +140,7 @@ class Bugfix2Test {
         assertEquals(1, result.updated)
         assertEquals("new", result.configs[0].params["username"])
         assertEquals("newpw", result.configs[0].params["password"])
-        assertEquals(42L, result.configs[0].pingMs)
+        assertEquals(null, result.configs[0].pingMs) // credential changed: old verdict invalidated
         assertEquals(1000L, result.configs[0].usedBytes)
         assertEquals(3, result.configs[0].sessions)
     }
@@ -198,7 +201,7 @@ class Bugfix2Test {
         val list = ConfigParser.parseMany(
             "http://user:pw@proxy.example:8080#h\n" +
                 "https://user:pw@proxy2.example:8443#s\n" +
-                "vless://uuid@h.example:443#v")
+                "vless://123e4567-e89b-12d3-a456-426614174000@h.example:443#v")
         assertEquals(3, list.size)
         assertEquals(2, list.count { it.protocol == Protocol.HTTP })
     }
@@ -215,20 +218,20 @@ class Bugfix2Test {
     }
 
     @Test fun parserPortValidationNoCrash() {
-        assertNull(ConfigParser.parseLink("vless://u@h.example:99999#x"))
-        assertNull(ConfigParser.parseLink("vless://u@h.example:abc#x"))
-        assertNull(ConfigParser.parseLink("vless://u@h.example:0#x"))
+        assertNull(ConfigParser.parseLink("vless://123e4567-e89b-12d3-a456-426614174000@h.example:99999#x"))
+        assertNull(ConfigParser.parseLink("vless://123e4567-e89b-12d3-a456-426614174000@h.example:abc#x"))
+        assertNull(ConfigParser.parseLink("vless://123e4567-e89b-12d3-a456-426614174000@h.example:0#x"))
         assertNull(ConfigParser.parseLink(
-            "vless://u@h.example:999999999999999999#x"))
+            "vless://123e4567-e89b-12d3-a456-426614174000@h.example:999999999999999999#x"))
         // No port -> default, IPv6 bracket forms work.
         assertEquals(443, ConfigParser.parseLink(
-            "vless://u@h.example#x")!!.port)
+            "vless://123e4567-e89b-12d3-a456-426614174000@h.example#x")!!.port)
         val v6 = ConfigParser.parseLink(
-            "vless://u@[2001:db8::1]:8443#x")
+            "vless://123e4567-e89b-12d3-a456-426614174000@[2001:db8::1]:8443#x")
         assertEquals("2001:db8::1", v6!!.host)
         assertEquals(8443, v6.port)
         assertNull(ConfigParser.parseLink(
-            "vless://u@[2001:db8::1]:99999#x"))
+            "vless://123e4567-e89b-12d3-a456-426614174000@[2001:db8::1]:99999#x"))
     }
 
     // 14: OpenVPN remote tcp arg + port range
@@ -260,7 +263,7 @@ class Bugfix2Test {
         assertFalse(ProviderExpiry.ipVanishRefused(403,
             """{"code":"rate_limited"}"""))
         assertTrue(ProviderExpiry.ipVanishRefused(401, "{}"))
-        assertTrue(ProviderExpiry.ipVanishRefused(200,
+        assertFalse(ProviderExpiry.ipVanishRefused(200,
             """{"code":"bad_login"}"""))
         assertFalse(ProviderExpiry.ipVanishRefused(200,
             """{"account_type":"pro","code":"ok"}"""))
@@ -433,7 +436,7 @@ class DeepAuditTest {
     @Test fun malformedInputsNeverCrash() {
         val inputs = listOf(
             "", " ", "://", "vless://", "vless://@", "vless://@:",
-            "vless://u@:999999999999999999999#x",
+            "vless://123e4567-e89b-12d3-a456-426614174000@:999999999999999999999#x",
             "vmess://", "vmess://!!!notbase64!!!",
             "vmess://" + Base64.getEncoder().encodeToString(
                 "{}".toByteArray()),
@@ -444,8 +447,8 @@ class DeepAuditTest {
             "trojan://%zz%2@h:443", "hysteria2://@[]:0/",
             "wireguard://@h", "wg://k@[::1",
             "http://", "https://u:p@h:65536",
-            "socks5://u:p@h:-1", "\u0000\u0001vless://u@h:443",
-            "vless://u@h:443?" + "a=b&".repeat(500),
+            "socks5://u:p@h:-1", "\u0000\u0001vless://123e4567-e89b-12d3-a456-426614174000@h:443",
+            "vless://123e4567-e89b-12d3-a456-426614174000@h:443?" + "a=b&".repeat(500),
             "x".repeat(100_000),
             "[Interface]\nPrivateKey =\n[Peer]\nEndpoint = :",
             "[Interface]\n[Peer]\nEndpoint = h:notaport",
@@ -473,7 +476,12 @@ class DeepAuditTest {
             SubscriptionInfoParser.parse(input)
             ResilientFetch.parseHttpResponse(
                 input.toByteArray())
-            ResilientFetch.dechunk(input.toByteArray())
+            try {
+                ResilientFetch.dechunk(input.toByteArray())
+            } catch (expected: IllegalStateException) {
+                // Incomplete chunked body is an explicit
+                // error now, not silent truncation.
+            }
             ProviderExpiry.parseDateMs(input)
             ProviderExpiry.parseNordServices(input)
             ProviderExpiry.parseGenericExpiry(input, listOf("plan"))
@@ -482,7 +490,7 @@ class DeepAuditTest {
     }
 
     @Test fun mutatedLinksNeverCrash() {
-        val base = "vless://uuid-1234@host.example:443" +
+        val base = "vless://123e4567-e89b-12d3-a456-426614174000@host.example:443" +
             "?security=reality&pbk=KEY&sid=ab&type=ws&path=/x#name"
         val rnd = kotlin.random.Random(42)
         repeat(500) {
@@ -496,7 +504,13 @@ class DeepAuditTest {
             if (cfg != null) {
                 assertTrue(cfg.port in 1..65535)
                 assertTrue(cfg.host.isNotBlank())
-                XrayConfigBuilder.build(cfg) // must not crash
+                // Must not crash unexpectedly; an honest
+                // Persian IllegalArgumentException (broken
+                // mutated config, same as SS cipher check)
+                // is a rejection, not a crash — every UI
+                // caller catches it.
+                try { XrayConfigBuilder.build(cfg) }
+                catch (e: IllegalArgumentException) { }
             }
             ConfigParser.parseMany(mutated)
         }

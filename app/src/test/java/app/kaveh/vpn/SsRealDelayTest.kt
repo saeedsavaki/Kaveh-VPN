@@ -213,7 +213,7 @@ class SsRealDelayTest {
     // ---- log masking ----
 
     @Test fun maskHostHidesFullAddress() {
-        assertEquals("203.•••.•••.7",
+        assertEquals("203.•••.•••.•••",
             AppLog.maskHost("203.0.113.7"))
         assertEquals("se•••.example",
             AppLog.maskHost("server1.example"))
@@ -290,7 +290,7 @@ class SsRealDelayTest {
     @Test fun sweepCappedOutIsInfraNotDead() = runBlocking {
         val many = (1..RealDelay.REAL_CAP + 2).map {
             ss().copy(id = "s$it") }
-        val results = mutableMapOf<String, HandshakeResult>()
+        val results = java.util.concurrent.ConcurrentHashMap<String, HandshakeResult>()
         RealDelay.runSweep(
             configs = many,
             filterProbe = { it.id.removePrefix("s")

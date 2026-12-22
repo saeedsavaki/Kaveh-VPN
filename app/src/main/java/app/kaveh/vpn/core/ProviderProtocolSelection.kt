@@ -22,10 +22,16 @@ enum class ProviderProtocolChoice(val label: String) {
     HTTP_PROXY("HTTP proxy");
 
     fun matches(c: ServerConfig): Boolean = when (this) {
+        // Transport spellings: udp/udp4/udp6, tcp/tcp4/
+        // tcp-client. Anything else (tls/quic/junk) is
+        // neither — it used to fall into UDP by != tcp.
+        // Missing transport keeps the legacy UDP default.
         OPENVPN_UDP -> c.protocol == Protocol.OPENVPN &&
-            (c.params["transport"] ?: "udp").lowercase() != "tcp"
+            (c.params["transport"] ?: "udp").lowercase()
+                .let { it.isBlank() || it.startsWith("udp") }
         OPENVPN_TCP -> c.protocol == Protocol.OPENVPN &&
-            (c.params["transport"] ?: "").lowercase() == "tcp"
+            (c.params["transport"] ?: "").lowercase()
+                .startsWith("tcp")
         OPENCONNECT -> c.protocol == Protocol.OPENCONNECT
         L2TP -> c.protocol == Protocol.L2TP
         SSTP -> c.protocol == Protocol.SSTP
@@ -39,12 +45,13 @@ object ProviderProtocolSelection {
     /** Protocols the import generates for each provider. */
     fun choicesFor(providerId: String): List<ProviderProtocolChoice> =
         when (providerId) {
-            // No PrivateVPN OpenConnect choice: the official
-            // server list no longer publishes OpenConnect hosts
-            // (checked 2026-12-21), so it would import zero.
+            // OpenConnect shown (Saeid: «بخش اوپن کانکت نیست»);
+            // official list publishes no ipdatafone hosts now,
+            // so count may be 0 — manual add stays available.
             "privatevpn" -> listOf(
                 ProviderProtocolChoice.OPENVPN_UDP,
                 ProviderProtocolChoice.OPENVPN_TCP,
+                ProviderProtocolChoice.OPENCONNECT,
                 ProviderProtocolChoice.L2TP,
                 ProviderProtocolChoice.SOCKS5,
                 ProviderProtocolChoice.HTTP_PROXY)
@@ -85,10 +92,30 @@ object ProviderProtocolSelection {
                selected: Set<ProviderProtocolChoice>):
             List<ServerConfig> =
         configs.filter { c -> selected.any { it.matches(c) } }
+            // Credential-blind collapse dropped a second
+            // account's copy on the same host: identity
+            // includes username/password/raw material.
             .distinctBy {
-                "${it.protocol}|${it.host.lowercase()}|${it.port}|" +
+                "${it.protocol}|${it.host.lowercase()}|" +
+                    "${it.port}|" +
                     (it.params["transport"] ?: "")
+                        .lowercase() + "|" +
+                    (it.params["username"] ?: "")
+                        .lowercase() + "|" +
+                    (it.params["password"] ?: "") + "|" +
+                    it.raw.hashCode()
             }
+
+    /** Checkbox label. PrivateVPN OpenConnect stays listed
+     *  (manual add works) but must say plainly that the
+     *  official list currently publishes no such server, so
+     *  ticking it imports zero of them — not a silent gap. */
+    fun labelFor(providerId: String,
+                 choice: ProviderProtocolChoice): String =
+        if (providerId == "privatevpn" &&
+            choice == ProviderProtocolChoice.OPENCONNECT)
+            "OpenConnect (فعلاً سروری نیست)"
+        else choice.label
 
     /** Count per choice, for the preview line in the UI. */
     fun counts(configs: List<ServerConfig>,
@@ -109,7 +136,11 @@ object ProviderProtocolSelection {
     fun decode(saved: String?, providerId: String):
             Set<ProviderProtocolChoice> {
         val choices = choicesFor(providerId)
-        if (saved.isNullOrBlank()) return choices.toSet()
+        // null = never saved -> all on. An explicitly saved
+        // empty string = user unticked everything; that must
+        // survive leaving and re-entering the screen.
+        if (saved == null) return choices.toSet()
+        if (saved.isBlank()) return emptySet()
         val parsed = saved.split(',')
             .mapNotNull { name ->
                 ProviderProtocolChoice.entries

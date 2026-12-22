@@ -102,6 +102,37 @@ object Rc4 {
     }
 }
 
+/** RC4 with persistent state across packets (MPPE
+ *  stateful mode, RFC 3078: the RC4 state is NOT reset
+ *  per packet; only a rekey/flush reinitializes it). */
+class Rc4State(key: ByteArray) {
+    private val s = IntArray(256) { it }
+    private var a = 0
+    private var b = 0
+
+    init {
+        require(key.isNotEmpty()) { "RC4 key must not be empty" }
+        var j = 0
+        for (i in 0..255) {
+            j = (j + s[i] + (key[i % key.size].toInt()
+                and 0xff)) and 0xff
+            val t = s[i]; s[i] = s[j]; s[j] = t
+        }
+    }
+
+    fun crypt(data: ByteArray): ByteArray {
+        val out = ByteArray(data.size)
+        for (n in data.indices) {
+            a = (a + 1) and 0xff
+            b = (b + s[a]) and 0xff
+            val t = s[a]; s[a] = s[b]; s[b] = t
+            out[n] = (data[n].toInt() xor
+                s[(s[a] + s[b]) and 0xff]).toByte()
+        }
+        return out
+    }
+}
+
 object MsChapV2 {
     fun ntPasswordHash(password: String): ByteArray =
         Md4.digest(password.toByteArray(Charsets.UTF_16LE))
@@ -109,12 +140,21 @@ object MsChapV2 {
     fun passwordHashHash(password: String): ByteArray =
         Md4.digest(ntPasswordHash(password))
 
-    /** RFC 2759 ChallengeHash: SHA1(peer|auth|username)[0..8] */
+    /** Username as it enters the MS-CHAPv2 hashes: RFC 2759
+     *  hashes the bare user name, WITHOUT the DOMAIN\ prefix.
+     *  The full DOMAIN\user still goes in the Response name
+     *  field; hashing it whole made every domain login fail
+     *  with a wrong NT response. */
+    internal fun hashUsername(username: String): String =
+        username.substringAfterLast('\\')
+
+    /** RFC 2759 ChallengeHash: SHA1(peer|auth|username)[0..8],
+     *  username without any DOMAIN\ prefix. */
     fun challengeHash(peerChallenge: ByteArray, authChallenge: ByteArray,
                       username: String): ByteArray {
         val md = MessageDigest.getInstance("SHA-1")
         md.update(peerChallenge); md.update(authChallenge)
-        md.update(username.toByteArray(Charsets.UTF_8))
+        md.update(hashUsername(username).toByteArray(Charsets.UTF_8))
         return md.digest().copyOf(8)
     }
 
@@ -197,12 +237,20 @@ class MppeKeys(password: String, ntResponse: ByteArray) {
         md.update(ntResponse)
         md.update("This is the MPPE Master Key".toByteArray(Charsets.US_ASCII))
         masterKey = md.digest().copyOf(16)
-        // RFC 3079 3.3 calls GetAsymmetricStartKey(master, send, 16,
-        // TRUE, TRUE) / (master, receive, 16, FALSE, TRUE); the sample
-        // derivations in 3.5 pin down which magic string each uses:
-        // send -> Magic3, receive -> Magic2 (verified in unit tests).
-        masterSendKey = asymmetricStartKey(MAGIC3, 16)
-        masterReceiveKey = asymmetricStartKey(MAGIC2, 16)
+        // We are the CLIENT. RFC 3079 GetAsymmetricStartKey:
+        // IsSend+!IsServer -> Magic2, !IsSend+!IsServer ->
+        // Magic3 (the magic strings say so themselves:
+        // Magic2 = "client side send", Magic3 = "client side
+        // receive"). The RFC 3.3/3.5 sample calls pass
+        // IsServer=TRUE, so its "SendStartKey" (8b7cdc14...)
+        // is the SERVER's send key = our RECEIVE key. This
+        // code used to copy the sample's assignment verbatim,
+        // swapping both MPPE directions and the SSTP HLAK
+        // halves: a real server decrypts our MPPE with the
+        // Magic2 key and verifies crypto binding against
+        // clientSend|clientReceive, so both failed.
+        masterSendKey = asymmetricStartKey(MAGIC2, 16)
+        masterReceiveKey = asymmetricStartKey(MAGIC3, 16)
     }
 
     private fun asymmetricStartKey(magic: ByteArray, len: Int): ByteArray {
@@ -264,6 +312,15 @@ class MppeDirection(
 ) {
     private var currentKey: ByteArray = initialKey.copyOf()
     private var packetsDone: Long = 0 // packets already processed
+    /** Stateful mode only: RC4 state persists across
+     *  packets until the next flush/rekey. Resetting it
+     *  per packet (the old code) both blackholed stateful
+     *  peers after packet 1 and reused the same keystream
+     *  under the same key for up to 256 packets. */
+    private var rc4State: Rc4State? = null
+    /** Stateful decrypt desync after packet loss: drop
+     *  until the next flushed (A-bit) packet resyncs. */
+    private var statefulDesynced = false
 
     private fun advanceOne() {
         packetsDone++
@@ -273,36 +330,102 @@ class MppeDirection(
     }
 
     /** Encrypt PPP payload (protocol field + data). Returns 2-byte MPPE
-     *  header + ciphertext. */
+     *  header + ciphertext. Synchronized: TUN pump and control
+     *  threads can both send; two racing encrypts would reuse
+     *  a coherency count (and RC4 key) for two packets. */
+    @Synchronized
     fun encrypt(payload: ByteArray): ByteArray {
         val count = (packetsDone and 0xfff).toInt()
         val flushed = stateless || packetsDone % 256L == 0L
         val header = (if (flushed) 0x8000 else 0) or 0x1000 or count
-        val cipher = Rc4.crypt(currentKey, payload)
+        val cipher = if (stateless) {
+            Rc4.crypt(currentKey, payload)
+        } else {
+            if (flushed || rc4State == null)
+                rc4State = Rc4State(currentKey)
+            rc4State!!.crypt(payload)
+        }
         advanceOne()
         return byteArrayOf((header shr 8).toByte(), header.toByte()) + cipher
     }
 
     /** Decrypt MPPE payload (after the 0x00FD protocol field). */
+    @Synchronized
     fun decrypt(frame: ByteArray): ByteArray? {
         if (frame.size < 3) return null
         val header = ((frame[0].toInt() and 0xff) shl 8) or
             (frame[1].toInt() and 0xff)
         val encrypted = header and 0x1000 != 0
         val count = header and 0x0fff
-        if (!encrypted) return frame.copyOfRange(2, frame.size)
-        // Duplicate/replayed packet: drop WITHOUT advancing the
-        // key schedule (advancing ~4095 steps desyncs the session).
-        if (packetsDone > 0 &&
-            count == ((packetsDone - 1) and 0xfff).toInt())
+        // Sequence validation FIRST, for encrypted and clear
+        // (C=0) packets alike: the coherency count advances on
+        // EVERY MPPE packet the peer sends, encrypted or not.
+        // A count behind the expected one is a duplicate/replay
+        // (however old): drop it WITHOUT advancing the key
+        // schedule — the old code only recognised the single
+        // previous count, so an older duplicate made the skip
+        // loop advance ~4090 steps and desynced the session
+        // permanently. Forward jumps are packet loss: skip the
+        // key schedule ahead to this count (bounded to half the
+        // 12-bit space; beyond that old-vs-lost is ambiguous).
+        val flushedBit = header and 0x8000 != 0
+        val expected = (packetsDone and 0xfff).toInt()
+        val forward = (count - expected) and 0xfff
+        if (forward > 0x7ff) return null
+        // Any forward jump in stateful mode desyncs the
+        // RC4 state, whatever the C bit of THIS packet:
+        // loss followed by a clear (C=0) packet used to
+        // leave statefulDesynced unset, so the next
+        // encrypted packet decrypted with a stale RC4
+        // state and garbage was delivered as plaintext.
+        // The clear packet itself is still deliverable
+        // (its payload needs no keystream); only the
+        // encrypted stream is desynced until a flush.
+        if (!stateless && forward > 0 && !flushedBit)
+            statefulDesynced = true
+        if (!stateless && encrypted && !flushedBit &&
+            (forward > 0 || statefulDesynced)) {
+            // Packet loss in stateful mode: the RC4 state
+            // can never resync mid-cycle. Drop this and
+            // every following packet until a flushed
+            // (A-bit) packet arrives; advance the key
+            // schedule past this packet so the flush
+            // boundary math stays aligned.
+            statefulDesynced = true
+            repeat(forward + 1) { advanceOne() }
             return null
-        // Skip lost packets: advance key schedule to this count.
-        var guard = 0
-        while ((packetsDone and 0xfff).toInt() != count) {
-            if (++guard > 4095) return null
-            advanceOne()
         }
-        val plain = Rc4.crypt(currentKey, frame.copyOfRange(2, frame.size))
+        repeat(forward) { advanceOne() }
+        if (!encrypted) {
+            // C=0: payload is clear, but the packet still
+            // consumed a coherency count (and a rekey step in
+            // stateless mode) on the sender. Advance ours too,
+            // or every following packet is off by one rekey.
+            // Stateful flush boundary on a clear packet: the
+            // sender reinitialized RC4 with the new key and
+            // consumed no keystream, so mirror that state.
+            if (!stateless && flushedBit) {
+                rc4State = Rc4State(currentKey)
+                statefulDesynced = false
+            }
+            advanceOne()
+            return frame.copyOfRange(2, frame.size)
+        }
+        val plain = if (stateless) {
+            Rc4.crypt(currentKey,
+                frame.copyOfRange(2, frame.size))
+        } else {
+            // A flushed packet (or the first) reinitializes
+            // RC4 with the current key and resyncs after
+            // loss; otherwise the state continues.
+            if (flushedBit || rc4State == null ||
+                statefulDesynced) {
+                rc4State = Rc4State(currentKey)
+                statefulDesynced = false
+            }
+            rc4State!!.crypt(
+                frame.copyOfRange(2, frame.size))
+        }
         advanceOne()
         return plain
     }

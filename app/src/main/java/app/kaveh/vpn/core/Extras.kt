@@ -7,32 +7,85 @@ package app.kaveh.vpn.core
 object UpdateCheck {
     // /releases (not /releases/latest): latest excludes
     // prereleases, and Kaveh ships -beta prereleases, so the
-    // check would 404 / miss every beta.
+    // check would 404 / miss every beta. Fetch several
+    // releases: the first entry is the most
+    // recently CREATED, which is not always the highest
+    // version (a hotfix re-release of an old line, or a
+    // beta published after a stable, would hide the real
+    // newest). parseLatest picks the maximum version.
     const val LATEST_URL =
-        "https://api.github.com/repos/saeedsavaki/Kaveh-VPN/releases?per_page=1"
-    const val CURRENT = "0.2-beta"
+        "https://api.github.com/repos/saeedsavaki/Kaveh-VPN/releases?per_page=30"
+    const val CURRENT = "0.3-beta"
 
     data class Release(val tag: String, val url: String)
 
     fun parseLatest(json: String): Release? {
+        val parsed = MiniJson.parse(json)
+        @Suppress("UNCHECKED_CAST")
+        val items: List<Map<String, Any?>> = when (parsed) {
+            is List<*> -> parsed.filterIsInstance<
+                Map<String, Any?>>()
+            is Map<*, *> ->
+                listOf(parsed as Map<String, Any?>)
+            else -> emptyList()
+        }
+        val releases = items.mapNotNull { item ->
+            // Drafts are not downloadable releases.
+            if (item["draft"] == true) return@mapNotNull null
+            val tag = (item["tag_name"] as? String)
+                ?.takeIf { it.isNotBlank() }
+                ?: return@mapNotNull null
+            Release(tag.removePrefix("v"),
+                item["html_url"] as? String ?: "")
+        }
+        if (releases.isNotEmpty())
+            return releases.maxWithOrNull(
+                Comparator { a: Release, b: Release ->
+                    compareVersions(a.tag, b.tag) })
+        // Fallback for a non-JSON-array body.
         val tag = ProviderExpiry.jsonField(json, "tag_name")
             ?: return null
         val url = ProviderExpiry.jsonField(json, "html_url") ?: ""
         return Release(tag.removePrefix("v"), url)
     }
 
-    /** Numeric dotted compare; "0.2-beta" < "0.2" < "0.3". */
-    fun isNewer(tag: String, current: String = CURRENT): Boolean {
-        fun parts(v: String) = v.substringBefore('-')
-            .split('.').map { it.toIntOrNull() ?: 0 }
-        val a = parts(tag); val b = parts(current)
-        for (i in 0 until maxOf(a.size, b.size)) {
-            val x = a.getOrElse(i) { 0 }; val y = b.getOrElse(i) { 0 }
-            if (x != y) return x > y
+    /** Version order: numeric dotted parts, stable beats
+     *  prerelease, then prerelease chunks (beta2 > beta,
+     *  beta.10 > beta.2). "0.2-beta" < "0.2" < "0.3". */
+    internal fun compareVersions(a: String, b: String): Int {
+        fun nums(v: String) = v.removePrefix("v")
+            .substringBefore('-').split('.')
+            .map { it.toIntOrNull() ?: 0 }
+        val x = nums(a); val y = nums(b)
+        for (i in 0 until maxOf(x.size, y.size)) {
+            val d = x.getOrElse(i) { 0 } -
+                y.getOrElse(i) { 0 }
+            if (d != 0) return d
         }
-        // Same numbers: stable beats beta.
-        return !tag.contains('-') && current.contains('-')
+        val aPre = a.removePrefix("v").substringAfter('-', "")
+        val bPre = b.removePrefix("v").substringAfter('-', "")
+        if (aPre.isEmpty() != bPre.isEmpty())
+            return if (aPre.isEmpty()) 1 else -1
+        if (aPre.isEmpty()) return 0
+        val aChunks = aPre.split('.', '-')
+        val bChunks = bPre.split('.', '-')
+        for (i in 0 until maxOf(aChunks.size, bChunks.size)) {
+            val ac = aChunks.getOrElse(i) { "" }
+            val bc = bChunks.getOrElse(i) { "" }
+            val an = ac.toIntOrNull(); val bn = bc.toIntOrNull()
+            val d = when {
+                an != null && bn != null -> an - bn
+                an != null -> 1
+                bn != null -> -1
+                else -> ac.compareTo(bc)
+            }
+            if (d != 0) return d
+        }
+        return 0
     }
+
+    fun isNewer(tag: String, current: String = CURRENT): Boolean =
+        compareVersions(tag, current) > 0
 }
 
 object LocationSpoof {
@@ -78,7 +131,26 @@ object DohPin {
     fun pinned(c: ServerConfig, ip: String): ServerConfig {
         if (isIpLiteral(c.host) || ip.isBlank()) return c
         val params = c.params.toMutableMap()
-        if (params["sni"].isNullOrBlank()) params["sni"] = c.host
+        // SNI/authority fall back to the host param in the
+        // builder; only pin them to c.host when BOTH are
+        // blank. Setting sni=c.host unconditionally (when
+        // sni was blank but a CDN host param was present)
+        // overrode that fallback and TLS verification
+        // failed against the wrong name.
+        val hostParamBlank = params["host"].isNullOrBlank()
+        if (params["sni"].isNullOrBlank() && hostParamBlank)
+            params["sni"] = c.host
+        // WS/xhttp Host header also falls back to c.host in
+        // the builder; pinning must not turn it into the IP
+        // (CDN-fronted servers 404 on an IP Host header).
+        if (params["host"].isNullOrBlank()) params["host"] = c.host
+        // gRPC authority likewise: without it the builder
+        // fell back to the pinned IP and the server rejected
+        // the :authority. SsPlugin.plan reads originalHost
+        // for its SNI/Host fallback for the same reason.
+        if (params["authority"].isNullOrBlank() &&
+            hostParamBlank)
+            params["authority"] = c.host
         params["originalHost"] = c.host
         return c.copy(host = ip, params = params)
     }

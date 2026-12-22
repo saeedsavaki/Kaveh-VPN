@@ -9,12 +9,65 @@ import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import app.kaveh.vpn.core.HandshakeTester
+import app.kaveh.vpn.core.ServerConfig
 import app.kaveh.vpn.core.RankingMerge
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.withContext
 import java.util.concurrent.TimeUnit
+
+/**
+ * One in-process lock for every config-store read-modify-write
+ * (UI save queue in MainActivity + this worker). The store's
+ * own write is synchronized, but that only serialized the
+ * writes themselves: RankingWorker re-read, merged and wrote
+ * while a UI save landed in between, and the worker's stale
+ * snapshot silently lost the user's just-added configs (and
+ * vice versa for ping results). Both writers now hold this
+ * lock across read-merge-write and merge by id. A
+ * transactional update API inside SecureConfigStore would be
+ * the cleaner home; that file is another partition's.
+ */
+object ConfigStoreLock {
+    private val lock = Any()
+    fun <T> withLock(block: () -> T): T = synchronized(lock) { block() }
+}
+
+/**
+ * Merge for a UI save against the currently stored list: the
+ * UI list is authoritative for membership (adds/deletes/
+ * edits), but a stored copy with a NEWER test timestamp
+ * (RankingWorker landed while the UI held a stale snapshot)
+ * keeps its test fields instead of being overwritten by the
+ * stale ping. Pure, tested.
+ */
+internal fun mergeStoredTestFields(
+        ui: List<ServerConfig>,
+        stored: List<ServerConfig>): List<ServerConfig> {
+    if (stored.isEmpty() || ui.isEmpty()) return ui
+    val byId = stored.associateBy { it.id }
+    return ui.map { cfg ->
+        val s = byId[cfg.id] ?: return@map cfg
+        val storedAt = s.params["last_tested_ms"]
+            ?.toLongOrNull() ?: 0L
+        val uiAt = cfg.params["last_tested_ms"]
+            ?.toLongOrNull() ?: 0L
+        if (storedAt <= uiAt) cfg
+        else cfg.copy(
+            pingMs = s.pingMs,
+            testLevel = s.testLevel,
+            params = cfg.params +
+                listOfNotNull(
+                    s.params["last_tested_ms"]
+                        ?.let { "last_tested_ms" to it },
+                    s.params["test_error"]
+                        ?.let { "test_error" to it })
+                    .toMap() -
+                if (s.params["test_error"] == null)
+                    setOf("test_error") else emptySet())
+    }
+}
 
 /**
  * Background auto-ranking: every 6 hours, Wi-Fi/unmetered only,
@@ -42,33 +95,81 @@ class RankingWorker(context: Context, params: WorkerParameters) :
             // real-delay in the UI (RealDelay set), so the
             // fallback probe here must not overwrite their
             // real number either.
+            fun isConnectedAmnezia(c:
+                    app.kaveh.vpn.core.ServerConfig) =
+                c.protocol ==
+                    app.kaveh.vpn.core.Protocol.AMNEZIAWG &&
+                    VpnState.connected &&
+                    VpnState.connectedConfigId == c.id
             val toTest = configs
                 .filter {
                     !app.kaveh.vpn.core.RealDelay
                         .isRealDelayProtocol(it.protocol) &&
                     !app.kaveh.vpn.core.TestPlan
-                        .isFullConnect(it.protocol) }
-                .sortedByDescending { it.pingMs != null }
+                        .isFullConnect(it.protocol) &&
+                    // Probing the CONNECTED AmneziaWG peer
+                    // from a second socket roams the server's
+                    // endpoint to the probe and breaks the
+                    // live tunnel.
+                    !isConnectedAmnezia(it) }
+                // Rotation: oldest-tested first (never tested
+                // = 0), so the 200/run budget walks the whole
+                // list instead of re-testing the same first
+                // 200 forever.
+                .sortedBy {
+                    it.params["last_tested_ms"]?.toLongOrNull()
+                        ?: 0L }
                 .take(200)
             val sem = kotlinx.coroutines.sync.Semaphore(8)
-            val tested = toTest.map { cfg ->
+            val results = toTest.map { cfg ->
                 async {
                     sem.acquire()
                     try {
-                    val r = HandshakeTester.test(cfg, timeoutMs = 3000)
-                    RankingMerge.merge(cfg, r)
+                        // Re-check right before probing: the
+                        // user may have connected this Amnezia
+                        // peer while the run was in flight.
+                        if (isConnectedAmnezia(cfg))
+                            cfg.id to app.kaveh.vpn.core
+                                .HandshakeResult(false, null,
+                                    "connected", infraError = true)
+                        else {
+                            // Global probe cap shared with UI.
+                            app.kaveh.vpn.core.TestPlan
+                                .globalTestSemaphore.acquire()
+                            try {
+                                cfg.id to HandshakeTester.test(
+                                    cfg, timeoutMs = 3000)
+                            } finally {
+                                app.kaveh.vpn.core.TestPlan
+                                    .globalTestSemaphore.release()
+                            }
+                        }
                     } finally { sem.release() }
                 }
-            }.awaitAll()
-            val byId = tested.associateBy { it.id }
-            // Re-read before writing so configs the user deleted or
-            // added during the run are not resurrected/lost.
-            val current = SecureConfigStore
-                .readConfigs(applicationContext)
-                .ifEmpty { configs }
-            val merged = current.map { byId[it.id] ?: it }
-            SecureConfigStore.writeConfigs(applicationContext, merged)
+            }.awaitAll().toMap()
+            // Re-read + merge + write atomically under the
+            // shared store lock: a UI save landing between
+            // the re-read and the write used to be lost
+            // wholesale (added configs vanished). Merge ONLY
+            // the test fields onto the current config — a
+            // stale snapshot copy must not overwrite
+            // credentials edited meanwhile.
+            ConfigStoreLock.withLock {
+                val current = SecureConfigStore
+                    .readConfigs(applicationContext)
+                // User deleted everything during the run:
+                // write nothing, never resurrect the snapshot.
+                if (current.isNotEmpty()) {
+                    val merged = current.map { cfg ->
+                        results[cfg.id]?.let {
+                            RankingMerge.merge(cfg, it) } ?: cfg }
+                    SecureConfigStore.writeConfigs(
+                        applicationContext, merged)
+                }
+            }
             Result.success()
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             Result.retry()
         }

@@ -25,16 +25,28 @@ object XudpKey {
             .encodeToString(bytes)
     }
 
-    /** True only for a RawURL-base64 string decoding to 32 bytes. */
+    /** True only for a RawURL-base64 string decoding to 32
+     *  bytes: exactly 43 chars, URL alphabet, NO padding —
+     *  the core's RawURLEncoding rejects '=' padding, so a
+     *  padded stored key used to pass here and then kill
+     *  every core start. */
     fun isValid(key: String?): Boolean {
-        if (key.isNullOrBlank()) return false
+        val k = key?.trim() ?: return false
+        if (k.length != 43 ||
+            k.any { it !in
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_" })
+            return false
         return try {
-            Base64.getUrlDecoder().decode(key.trim()).size == KEY_BYTES
+            Base64.getUrlDecoder().decode(k).size == KEY_BYTES
         } catch (e: Exception) { false }
     }
 
-    /** Keep a stored key if valid, otherwise generate a fresh one. */
+    /** Keep a stored key if valid (padding stripped, so the
+     *  same key survives), otherwise generate a fresh one. */
     fun ensure(stored: String?,
-               random: SecureRandom = SecureRandom()): String =
-        if (isValid(stored)) stored!!.trim() else generate(random)
+               random: SecureRandom = SecureRandom()): String {
+        val normalized = stored?.trim()?.trimEnd('=')
+        return if (isValid(normalized)) normalized!!
+            else generate(random)
+    }
 }

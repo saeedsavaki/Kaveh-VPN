@@ -27,7 +27,7 @@ class AnalyzerTest {
         assertEquals("WireGuard", Analyzer.classifyConfigText(
             "[Interface]\nPrivateKey=x\n[Peer]\nPublicKey=y").protocol)
         assertEquals("VLESS", Analyzer.classifyConfigText(
-            "vless://uuid@host:443#x").protocol)
+            "vless://123e4567-e89b-12d3-a456-426614174000@host:443#x").protocol)
         assertEquals("unknown", Analyzer.classifyConfigText("just some text").protocol)
     }
 }
@@ -52,7 +52,7 @@ class ParserTest {
     }
     @Test fun vmess() {
         val json = """{"v":"2","ps":"Tokyo","add":"jp.example.com","port":"443",
-            "id":"uuid-1","aid":"0","net":"ws","tls":"tls","sni":"jp.example.com"}"""
+            "id":"123e4567-e89b-12d3-a456-426614174000","aid":"0","net":"ws","tls":"tls","sni":"jp.example.com"}"""
         val link = "vmess://" + Base64.getEncoder()
             .encodeToString(json.toByteArray())
         val c = ConfigParser.parseLink(link)!!
@@ -78,7 +78,7 @@ class ParserTest {
     }
     @Test fun subscriptionBase64() {
         val body = Base64.getEncoder().encodeToString(
-            ("vless://u@a.example.com:443#A\n" +
+            ("vless://123e4567-e89b-12d3-a456-426614174000@a.example.com:443#A\n" +
              "trojan://p@b.example.com:443#B\n").toByteArray())
         val list = ConfigParser.parseSubscription(body, "My Subscription")
         assertEquals(2, list.size)
@@ -87,10 +87,10 @@ class ParserTest {
     @Test fun wireGuardConf() {
         val conf = """
             [Interface]
-            PrivateKey = PRIV
+            PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
             Address = 10.0.0.2/32
             [Peer]
-            PublicKey = PUB
+            PublicKey = AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=
             Endpoint = wg.example.com:51820
             AllowedIPs = 0.0.0.0/0
         """.trimIndent()
@@ -107,8 +107,8 @@ class ParserTest {
 }
 
 class AmneziaTest {
-    private val conf = "[Interface]\nPrivateKey = PRIV\nAddress = 10.0.0.2/32\n" +
-        "[Peer]\nPublicKey = PUB\nEndpoint = h:51820\n"
+    private val conf = "[Interface]\nPrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\nAddress = 10.0.0.2/32\n" +
+        "[Peer]\nPublicKey = AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=\nEndpoint = h:51820\n"
     @Test fun applyToConf() {
         val out = Amnezia.applyToWireGuardConf(conf,
             AmneziaParams(jc = 4, jmin = 40, jmax = 70, s1 = 0,
@@ -134,16 +134,27 @@ class AmneziaTest {
 
 class FeaturesTest {
     private fun cfg(id: String, ping: Long?, speed: Double?,
-                    level: TestLevel) = ServerConfig(
-        id, id, Protocol.VLESS, "h", 443,
+                    level: TestLevel,
+                    proto: Protocol = Protocol.VLESS) = ServerConfig(
+        id, id, proto, "h", 443,
         pingMs = ping, speedMbps = speed, testLevel = level)
 
     @Test fun bestPickerPrefersFullConnection() {
+        // A bare handshake estimate (L2TP IKE gate, no login)
+        // ranks below a proven full connection even at lower ms.
         val list = listOf(
-            cfg("a", 20, null, TestLevel.HANDSHAKE),
-            cfg("b", 80, 50.0, TestLevel.FULL_CONNECTION),
+            cfg("a", 20, null, TestLevel.HANDSHAKE, Protocol.L2TP),
+            cfg("b", 80, 50.0, TestLevel.FULL_CONNECTION,
+                Protocol.SSTP),
             cfg("c", null, null, TestLevel.NONE))
         assertEquals("b", BestPicker.pickBest(list)!!.id)
+        // But a real-delay HTTPS result (VLESS HANDSHAKE) and
+        // an SSTP FULL result compare by ms directly.
+        val direct = listOf(
+            cfg("a", 120, null, TestLevel.HANDSHAKE),
+            cfg("b", 4000, null, TestLevel.FULL_CONNECTION,
+                Protocol.SSTP))
+        assertEquals("a", BestPicker.pickBest(direct)!!.id)
     }
     @Test fun operatorDetect() {
         assertEquals(Operator.IRANCELL, OperatorProfiles.detect("MTN Irancell", false))
@@ -192,7 +203,7 @@ class FeaturesTest {
     }
     @Test fun xrayJsonStandard() {
         val c = ConfigParser.parseLink(
-            "vless://uuid@de.example.com:443?security=reality&pbk=K&sid=ab#F")!!
+            "vless://123e4567-e89b-12d3-a456-426614174000@de.example.com:443?security=reality&pbk=K&sid=ab#F")!!
         val json = XrayConfigBuilder.build(c)
         assertTrue(json.contains("\"protocol\": \"vless\""))
         assertTrue(json.contains("realitySettings"))
@@ -220,9 +231,9 @@ class UsageAndDeadTest {
 
 class GameSharingRankingTest {
     @org.junit.Test fun gameModeLocksLowestStable() {
-        val a = ServerConfig("a", "a", Protocol.VLESS, "h", 443,
+        val a = ServerConfig("a", "a", Protocol.L2TP, "h", 443,
             pingMs = 30, testLevel = TestLevel.HANDSHAKE)
-        val b = ServerConfig("b", "b", Protocol.VLESS, "h", 443,
+        val b = ServerConfig("b", "b", Protocol.SSTP, "h", 443,
             pingMs = 60, testLevel = TestLevel.FULL_CONNECTION)
         org.junit.Assert.assertEquals("b", GameMode.pickStable(listOf(a, b))!!.id)
     }

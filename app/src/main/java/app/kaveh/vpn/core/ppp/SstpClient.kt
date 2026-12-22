@@ -28,32 +28,96 @@ class SstpClient(
     private val port: Int = 443,
     private val username: String,
     private val password: String,
-    /** Protect the outer socket from the VPN tunnel (VpnService.protect). */
-    private val protect: (Socket) -> Unit = {},
+    /**
+     * Protect the outer socket from the VPN tunnel
+     * (VpnService.protect). The result is honoured
+     * fail-closed: a Boolean false aborts the connect.
+     *
+     * Type note: this is (Socket) -> Any? rather than
+     * (Socket) -> Boolean because existing callers pass
+     * both shapes — KavehVpnService passes
+     * { sock -> protect(sock) } (Boolean, previously
+     * discarded by the Unit type: fail-open), while the
+     * ping path in TestDesign passes a Unit lambda
+     * through HandshakeTester.protectTcp, which is
+     * ((Socket) -> Unit)?. A Boolean-typed parameter
+     * would not compile against the Unit lambda, and a
+     * secondary-constructor overload is ambiguous for
+     * the Boolean lambda. Any? accepts both and the
+     * check below aborts exactly on `false`; Unit/null
+     * (no VpnService, ping path) proceeds as before.
+     * When protectTcp becomes Boolean-typed, this can
+     * narrow to (Socket) -> Boolean.
+     */
+    private val protect: (Socket) -> Any? = { true },
     /**
      * Test hook: in-memory streams instead of a TLS socket (the
      * build VM blocks Java TCP even on loopback). Null = real TLS.
      */
     private val streamFactory:
         (() -> Pair<java.io.InputStream, java.io.OutputStream>)? = null,
+    /** Pre-resolved address (ping path resolves DNS under
+     *  its own deadline/cache); SNI and Host header still
+     *  use [host]. Null = resolve inside connect. */
+    private val connectAddress: java.net.InetAddress? = null,
+    /** Total budget for completing ONE SSTP packet once its
+     *  first byte arrived (anti-trickle). */
+    private val packetDeadlineMs: Long = 10_000,
     private val log: (String) -> Unit = {},
     private val onIpConfig: (PppIpConfig) -> Unit = {},
     private val onIpPacket: (ByteArray) -> Unit = {},
     private val onClosed: (String) -> Unit = {},
 ) {
     @Volatile var closed = false; private set
+    /** Exactly one close wins, from any thread. */
+    private val closeOnce =
+        java.util.concurrent.atomic.AtomicBoolean(false)
+    /** Absolute connect deadline (epoch ms), set at the very
+     *  start of connect(); 0 once IPCP is up. Every stage
+     *  (TLS, HTTP, Call Connect, PPP negotiation) draws from
+     *  this ONE budget instead of each getting a fresh
+     *  timeoutMs. */
+    @Volatile private var connectDeadlineMs = 0L
+
+    private fun remainingConnectMs(): Int {
+        val deadline = connectDeadlineMs
+        if (deadline == 0L) return Int.MAX_VALUE
+        val left = deadline - System.currentTimeMillis()
+        if (left <= 0) throw IllegalStateException(
+            "SSTP کامل نشد؛ سرور جواب نداد یا لاگین طول کشید")
+        return left.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+    }
     @Volatile private var closeReason: String? = null
     @Volatile private var lastReceiveMs = 0L
     /** Bytes of the current SSTP packet already read; a read
      *  timeout with a partial packet means the stream is
      *  desynced/dead, not merely idle. */
     private var partialPacketBytes = 0
-    private var socket: Socket? = null
+    /** Epoch ms by which the packet currently being read
+     *  must complete; 0 while waiting for its first byte
+     *  (idle silence is governed by echo/dead-peer logic,
+     *  not by the per-packet budget). */
+    private var packetDeadlineAtMs = 0L
+    @Volatile private var socket: Socket? = null
+    /** Guards socket/stream registration vs close(): a
+     *  cancel landing mid-TLS must not leave a live socket
+     *  registered after close() already ran. */
+    private val stateLock = Any()
+    private val notifiedOnce =
+        java.util.concurrent.atomic.AtomicBoolean(false)
+
+    private fun notifyClosedOnce(reason: String) {
+        if (notifiedOnce.compareAndSet(false, true))
+            onClosed(reason)
+    }
     private var input: InputStream? = null
     private var output: OutputStream? = null
-    private val writeLock = Any()
+    private val writeLock =
+        java.util.concurrent.locks.ReentrantLock()
+    @Volatile private var callEstablished = false
     private var nonce: ByteArray? = null
     private var certHash: ByteArray = ByteArray(32)
+    private var certEncoded: ByteArray? = null
     private var hashProtocol: Int = 0x02 // SHA-256
     lateinit var ppp: PppSession; private set
     @Volatile var bytesIn = 0L; private set
@@ -66,28 +130,84 @@ class SstpClient(
         try {
             connectInternal(timeoutMs)
         } catch (e: Exception) {
+            // Backup close: if a racing close() consumed the
+            // closeOnce before the socket was registered,
+            // closeSocketOnly() is a no-op and the socket
+            // would leak (and keep the peer session alive).
+            val sock = socket
             closeSocketOnly()
+            try { sock?.close() } catch (ignored: Exception) { }
+            try { socket?.close() } catch (ignored: Exception) { }
             throw e
         }
     }
 
-    private fun connectInternal(timeoutMs: Int) {
+    /** Ping path: TCP + TLS + HTTP + Call Connect, then
+     *  disconnect. NO PPP, NO login — like the L2TP IKE
+     *  gate, a ping must not hammer the account with
+     *  credentials. Throws on failure; always closes. */
+    fun probe(timeoutMs: Int = 4_000) {
+        try {
+            establishSstp(timeoutMs)
+            log("SSTP probe ok (Call Connect Ack, no login)")
+        } finally {
+            val sock = socket
+            closeSocketOnly()
+            try { sock?.close() } catch (ignored: Exception) { }
+        }
+    }
+
+    /** TCP/TLS + HTTP + Call Connect Request/Ack, shared by
+     *  connect() and the no-login probe(). Registers the
+     *  socket BEFORE the TLS handshake so a cancel mid-
+     *  handshake can close it and unblock the reader. */
+    private fun establishSstp(timeoutMs: Int) {
+        if (closed) throw IllegalStateException(
+            "SSTP قبل از شروع بسته شده")
+        // Deadline from the START: TLS + HTTP + Call Connect
+        // used to consume unbounded multiples of timeoutMs
+        // before the PPP pump even created its deadline.
+        connectDeadlineMs =
+            System.currentTimeMillis() + timeoutMs
         log("SSTP connecting to $host:$port")
         if (streamFactory != null) {
             val (inp, out) = streamFactory.invoke()
-            input = BufferedInputStream(inp)
-            output = out
+            synchronized(stateLock) {
+                if (closed) {
+                    try { inp.close() } catch (e: Exception) { }
+                    try { out.close() } catch (e: Exception) { }
+                    throw IllegalStateException(
+                        "SSTP وسط شروع بسته شد")
+                }
+                input = BufferedInputStream(inp)
+                output = out
+            }
         } else {
-            val sock = tlsSocket()
-            socket = sock
-            sock.soTimeout = timeoutMs
+            val sock = tlsSocket(remainingConnectMs())
+            // tlsSocket registered the socket before the
+            // handshake; if close() raced us, it already
+            // closed the socket and we must not proceed.
+            if (closed) {
+                try { sock.close() } catch (e: Exception) { }
+                throw IllegalStateException(
+                    "SSTP وسط شروع بسته شد")
+            }
+            sock.soTimeout = remainingConnectMs()
             input = BufferedInputStream(sock.getInputStream())
             output = sock.getOutputStream()
         }
 
         httpHandshake()
+        if (closed) throw IllegalStateException(
+            "SSTP وسط شروع بسته شد")
         sendCallConnectRequest()
         readCallConnectAck()
+        if (closed) throw IllegalStateException(
+            "SSTP وسط شروع بسته شد")
+    }
+
+    private fun connectInternal(timeoutMs: Int) {
+        establishSstp(timeoutMs)
 
         ppp = PppSession(
             transport = object : PppTransport {
@@ -99,25 +219,39 @@ class SstpClient(
             username = username,
             password = password,
             wantMppe = true,
+            // SSTP crypto binding needs MS-CHAPv2's HLAK:
+            // PAP/CHAP-MD5/no-auth are refused explicitly.
+            requireMsChapV2 = true,
             log = log,
             onAuthenticated = { hlak -> sendCallConnected(hlak) },
             onIpConfig = onIpConfig,
             onIpPacket = { pkt -> bytesIn += pkt.size; onIpPacket(pkt) },
             onClosed = { reason ->
-                closeReason = reason; close(); onClosed(reason)
+                val fa = sstpReasonFa(reason)
+                closeReason = fa; close(); notifyClosedOnce(fa)
             },
         )
         ppp.start()
-        // Pump until IPCP up (then caller runs runLoop), with deadline.
-        val deadline = System.currentTimeMillis() + timeoutMs
+        // Short read timeout during negotiation so PPP
+        // retransmit tick() runs: one lost LCP/IPCP packet
+        // must not hang the connect until the deadline.
+        socket?.soTimeout = 1_000
+        // Pump until IPCP up (then caller runs runLoop),
+        // inside the SAME deadline set at connect start.
         while (ppp.ipConfig == null && !closed) {
-            if (System.currentTimeMillis() > deadline)
-                throw IllegalStateException(
-                    "SSTP/PPP negotiation timed out (auth or IPCP)")
-            pumpOne()
+            remainingConnectMs() // throws past the deadline
+            try {
+                pumpOne()
+            } catch (e: java.net.SocketTimeoutException) {
+                if (partialPacketBytes > 0) throw
+                    IllegalStateException(
+                        "سرور SSTP وسط پکت قطع شد")
+                ppp.tick()
+            }
         }
         if (ppp.ipConfig == null) throw IllegalStateException(
-            closeReason ?: "SSTP closed before IPCP was up")
+            closeReason ?: "SSTP قبل از کامل شدن قطع شد")
+        connectDeadlineMs = 0L
         lastReceiveMs = System.currentTimeMillis()
         // Finite timeout so runLoop can send Echo-Requests and
         // detect a dead peer instead of blocking forever.
@@ -130,6 +264,21 @@ class SstpClient(
      *  close+onClosed when nothing valid arrives for
      *  [DEAD_AFTER_MS]. (Stream-factory test mode has no socket
      *  timeout, so reads there simply block as before.) */
+    /** PPP close reasons mapped to honest Persian (wrong
+     *  password must say so, not leak raw English). */
+    private fun sstpReasonFa(reason: String): String = when {
+        reason.contains("authentication failed", true) ->
+            "لاگین SSTP رد شد؛ نام کاربری یا رمز درست نیست"
+        reason.contains("not supported", true) ->
+            "سرور SSTP روش احراز هویتی می‌خواد که کاوه " +
+                "پشتیبانی نمی‌کنه"
+        reason.contains("authenticator", true) ->
+            "احراز هویت SSTP کامل نشد؛ پاسخ سرور درست نبود"
+        reason.contains("terminated", true) ->
+            "سرور SSTP نشست PPP را قطع کرد"
+        else -> reason
+    }
+
     fun runLoop() {
         if (lastReceiveMs == 0L)
             lastReceiveMs = System.currentTimeMillis()
@@ -142,15 +291,24 @@ class SstpClient(
                     if (closed) break
                     if (partialPacketBytes > 0) throw
                         IllegalStateException(
-                            "SSTP server stalled mid-packet")
+                            "سرور SSTP وسط پکت قطع شد")
+                    // Retransmit a still-unacked CCP request
+                    // even after IPCP is up (see PppSession
+                    // .tick); settled stages no-op.
+                    if (::ppp.isInitialized) ppp.tick()
                     val now = System.currentTimeMillis()
                     val silentMs = now - lastReceiveMs
                     if (silentMs >= DEAD_AFTER_MS) throw
                         IllegalStateException(
-                            "SSTP server not responding")
+                            "سرور SSTP جواب نمی‌ده؛ اتصال قطع شد")
                     if (silentMs >= ECHO_AFTER_IDLE_MS &&
                         now - lastEchoMs >= ECHO_AFTER_IDLE_MS) {
+                        // SSTP Echo + PPP LCP Echo: some servers
+                        // (SoftEther/VPN Gate) abort the call
+                        // after ~10s of client silence.
                         sendControlMessage(0x0008, ByteArray(0))
+                        if (::ppp.isInitialized)
+                            ppp.sendEchoRequest()
                         lastEchoMs = now
                     }
                 }
@@ -159,7 +317,8 @@ class SstpClient(
             if (!closed) {
                 log("SSTP loop ended: ${e.message}")
                 close()
-                onClosed(e.message ?: "SSTP connection lost")
+                notifyClosedOnce(
+                    e.message ?: "SSTP connection lost")
             }
         }
     }
@@ -171,44 +330,107 @@ class SstpClient(
     }
 
     fun close() {
-        if (closed) return
-        closed = true
-        try {
-            // Call Disconnect (best effort)
-            sendControlMessage(0x0006, ByteArray(0))
-        } catch (e: Exception) { }
+        // SOCKET FIRST, always. The old order sent Call
+        // Disconnect first, which needs writeLock: if another
+        // thread was blocked writing to a dead peer (holding
+        // the lock), close() deadlocked behind it and the
+        // socket — the one thing that would unblock the
+        // writer and the reader — was never closed. Closing
+        // the TLS socket is itself the disconnect signal.
+        // Best-effort Call Disconnect ONLY when the write
+        // lock is immediately free (some gateways hold the
+        // call/IP until timeout otherwise, so an instant
+        // reconnect can be rejected as already logged in);
+        // if a writer is blocked, skip it and close the
+        // socket, which is what unblocks that writer.
+        if (callEstablished && !closed &&
+            writeLock.tryLock()) {
+            try {
+                val out = output
+                if (out != null && !closed) {
+                    val msg = byteArrayOf(
+                        0x10, 0x01, 0x00, 0x08,
+                        0x00, 0x06, 0x00, 0x00)
+                    out.write(msg); out.flush()
+                }
+            } catch (e: Exception) {
+            } finally { writeLock.unlock() }
+        }
         closeSocketOnly()
     }
 
-    /** Close socket/streams without protocol chatter; used on
-     *  connect-failure paths where the peer may not even speak
-     *  SSTP yet. Idempotent. */
+    /** Close socket/streams, socket before anything else;
+     *  used on connect-failure paths too. Idempotent and
+     *  safe from any thread, including while another thread
+     *  is blocked in read or write. */
     private fun closeSocketOnly() {
-        closed = true
-        try { socket?.close() } catch (e: Exception) { }
-        try { input?.close() } catch (e: Exception) { }
-        try { output?.close() } catch (e: Exception) { }
-        socket = null; input = null; output = null
+        val sock: Socket?
+        val inp: InputStream?
+        val out: OutputStream?
+        synchronized(stateLock) {
+            if (!closeOnce.compareAndSet(false, true)) return
+            closed = true
+            sock = socket; inp = input; out = output
+            socket = null; input = null; output = null
+        }
+        try { sock?.close() } catch (e: Exception) { }
+        try { inp?.close() } catch (e: Exception) { }
+        try { out?.close() } catch (e: Exception) { }
     }
 
     // ---------- TLS ----------
-    private fun tlsSocket(): Socket {
+    private fun tlsSocket(timeoutMs: Int): Socket {
         val factory = SSLSocketFactory.getDefault()
         val sock = factory.createSocket() as SSLSocket
+        // Register BEFORE connect/handshake, atomically with
+        // the closed check: a cancel during the handshake
+        // then closes this exact socket (unblocking the
+        // handshake), and a cancel that already ran makes us
+        // abort instead of registering a live socket behind
+        // close()'s back.
+        synchronized(stateLock) {
+            if (closed) {
+                try { sock.close() } catch (e: Exception) { }
+                throw IllegalStateException(
+                    "SSTP قبل از شروع بسته شده")
+            }
+            socket = sock
+        }
         try {
-            return tlsSocketConnected(sock)
+            return tlsSocketConnected(sock, timeoutMs)
         } catch (e: Exception) {
             try { sock.close() } catch (ignored: Exception) { }
             throw e
         }
     }
 
-    private fun tlsSocketConnected(sock: SSLSocket): Socket {
+    private fun tlsSocketConnected(sock: SSLSocket,
+                                   timeoutMs: Int): Socket {
         // Protect BEFORE connecting: protecting after the TLS
         // handshake is too late, the connection already went
-        // through whatever tunnel was up.
-        protect(sock)
-        sock.connect(java.net.InetSocketAddress(host, port), 15_000)
+        // through whatever tunnel was up. Fail closed on a
+        // false result: an unprotected outer socket loops
+        // into the TUN.
+        if (protect(sock) == false) {
+            try { sock.close() } catch (e: Exception) { }
+            throw IllegalStateException(
+                "سوکت SSTP از تونل جدا نشد؛ اتصال لغو شد")
+        }
+        // Bound connect AND handshake by the caller's budget:
+        // soTimeout was only set after the handshake, so a
+        // server that accepted TCP then went silent hung the
+        // connect (and the full-connect test) forever.
+        // Exactly the remaining connect budget: coercing up
+        // to a 1s floor could overrun the caller's deadline.
+        sock.soTimeout = timeoutMs.coerceAtLeast(1)
+        // Small PPP packets over TLS/TCP: Nagle + delayed ACK
+        // added up to ~200ms of needless latency.
+        runCatching { sock.tcpNoDelay = true }
+        sock.connect(
+            if (connectAddress != null)
+                java.net.InetSocketAddress(connectAddress, port)
+            else java.net.InetSocketAddress(host, port),
+            timeoutMs.coerceAtLeast(1))
         // Hostname verification is mandatory: without
         // endpointIdentificationAlgorithm the handshake only
         // checks the chain, so any valid cert for any name
@@ -226,10 +448,18 @@ class SstpClient(
             }
         }
         sock.sslParameters = params
+        // Re-arm with what's actually left: TCP connect may
+        // have consumed most of the budget, and the old
+        // soTimeout would give the handshake a second full
+        // budget on top.
+        sock.soTimeout = remainingConnectMs()
         sock.startHandshake()
-        // Certificate hash for crypto binding: SHA-256 of server cert.
+        // Certificate hash for crypto binding. Stored as
+        // SHA-256; the SHA-1 variant is derived in
+        // sendCallConnected from the raw cert kept here.
         val cert = sock.session.peerCertificates.firstOrNull()
         if (cert != null) {
+            certEncoded = cert.encoded
             certHash = MessageDigest.getInstance("SHA-256")
                 .digest(cert.encoded)
         }
@@ -244,7 +474,13 @@ class SstpClient(
         val request = buildString {
             append("SSTP_DUPLEX_POST ")
             append("/sra_{BA195980-CD49-458b-9E23-C84EE0ADCD75}/ HTTP/1.1\r\n")
-            append("Host: $host\r\n")
+            // Host WITH port: virtual-hosted / non-443 SSTP
+            // gateways route on it; omitting the port sent
+            // them to the wrong vhost.
+            val hostHeader = host.filter { it > ' ' }
+                .let { if (':' in it && !it.startsWith("["))
+                    "[$it]" else it }
+            append("Host: $hostHeader:$port\r\n")
             append("Content-Length: 18446744073709551615\r\n")
             append("SSTPCORRELATIONID: $uuid\r\n")
             append("\r\n")
@@ -256,7 +492,7 @@ class SstpClient(
         log("SSTP HTTP response: $statusLine")
         if (httpStatusCode(statusLine) != 200) {
             throw IllegalStateException(
-                "SSTP HTTPS handshake rejected: $statusLine")
+                "سرور SSTP شروع اتصال را رد کرد ($statusLine)")
         }
     }
 
@@ -264,13 +500,29 @@ class SstpClient(
         val buf = StringBuilder()
         var last4 = ""
         val inp = input!!
-        while (buf.length < 16384) {
+        while (true) {
+            // One deadline for the whole header: a peer
+            // trickling one byte per read must not stretch
+            // the connect past its budget.
+            // NB: not `socket?.soTimeout = remaining...()` —
+            // a safe-call assignment does not evaluate the
+            // RHS when socket is null, which would skip the
+            // deadline check entirely.
+            val leftMs = remainingConnectMs()
+            socket?.soTimeout = leftMs
             val b = inp.read()
             if (b < 0) throw IllegalStateException(
-                "SSTP server closed during HTTPS handshake")
+                "سرور SSTP وسط شروع اتصال قطع کرد")
             buf.append(b.toChar())
             last4 = (last4 + b.toChar()).takeLast(4)
             if (last4 == "\r\n\r\n") break
+            // Oversized header is an ERROR, not a truncated
+            // success: the old loop silently returned at
+            // 16KB and the remaining header bytes were then
+            // parsed as SSTP packets (stream desync).
+            if (buf.length > MAX_HTTP_HEADER_BYTES)
+                throw IllegalStateException(
+                    "جواب شروع SSTP زیادی بزرگه؛ سرور درست جواب نداد")
         }
         return buf.toString()
     }
@@ -286,24 +538,30 @@ class SstpClient(
         val (type, attrs) = readControlMessage()
         when (type) {
             0x0002 -> { // Call Connect Ack
-                for ((attrId, value) in attrs) {
-                    if (attrId == 0x04 && value.size >= 36) {
-                        // Crypto Binding Request: hash bitmask(3) +
-                        // reserved(1) + nonce(32)
-                        val bitmask = value[2].toInt() and 0xff
-                        hashProtocol = when {
-                            bitmask and 0x02 != 0 -> 0x02
-                            bitmask and 0x01 != 0 -> 0x01
-                            else -> 0x02
-                        }
-                        nonce = value.copyOfRange(4, 36)
-                    }
+                // Crypto Binding Request attribute (0x04):
+                // reserved(3) + hash-protocol bitmask(1) +
+                // nonce(32). The bitmask is value[3], NOT
+                // value[2] — reading [2] (a reserved zero)
+                // silently defaulted every server to SHA-256
+                // and broke SHA-1-only gateways.
+                val bindings = attrs.filter { it.first == 0x04 }
+                val binding = bindings.singleOrNull()?.second
+                // Exactly one binding attribute, exactly
+                // 36 bytes (reserved3 + bitmask + nonce32):
+                // a longer value means the nonce slice is
+                // not where the server put it.
+                if (binding == null || binding.size != 36) {
+                    throw IllegalStateException(
+                        "سرور SSTP اطلاعات crypto binding " +
+                            "نفرستاد؛ اتصال قطع شد")
                 }
+                hashProtocol = hashProtocolFromBitmask(binding)
+                nonce = binding.copyOfRange(4, 36)
                 log("SSTP Call Connect Ack (hash protocol $hashProtocol)")
             }
             0x0003 -> throw IllegalStateException(
-                "SSTP Call Connect Nak (server refused)")
-            0x0005 -> throw IllegalStateException("SSTP Call Abort")
+                "سرور SSTP اتصال را قبول نکرد")
+            0x0005 -> throw IllegalStateException("سرور SSTP اتصال را قبول نکرد")
             else -> throw IllegalStateException(
                 "Unexpected SSTP message type $type")
         }
@@ -327,7 +585,15 @@ class SstpClient(
         // bytes 12..14 reserved, 15 = hash protocol chosen
         msg[15] = hashProtocol.toByte()
         (nonce ?: ByteArray(32)).copyInto(msg, 16)
-        certHash.copyInto(msg, 48)
+        // Cert hash must match the negotiated hash protocol:
+        // SHA-1 binding carries the 20-byte SHA-1 cert hash
+        // (rest padding), not the SHA-256 one.
+        val bindingCertHash = if (hashProtocol == 0x02)
+            certHash
+        else certEncoded?.let {
+            MessageDigest.getInstance("SHA-1").digest(it)
+        } ?: certHash.copyOf(20)
+        bindingCertHash.copyInto(msg, 48)
         // Compound MAC over the 112 bytes with MAC+padding zeroed.
         val mac = if (hashProtocol == 0x02) {
             SstpCryptoBinding.compoundMac(hlak, msg)
@@ -337,6 +603,7 @@ class SstpClient(
         }
         mac.copyInto(msg, 80)
         writeRaw(msg)
+        callEstablished = true
         log("SSTP Call Connected sent (crypto binding)")
     }
 
@@ -372,6 +639,15 @@ class SstpClient(
     }
 
     private fun sendDataPacket(pppFrame: ByteArray) {
+        // SSTP length is 12 bits: a frame past 4091 bytes
+        // wrapped the length field and desynced the
+        // stream. PPP frames are <= MRU + overhead; drop
+        // anything larger instead of corrupting the call.
+        if (pppFrame.size > 4091) {
+            log("SSTP: oversized PPP frame dropped " +
+                "(${pppFrame.size})")
+            return
+        }
         val total = 4 + pppFrame.size
         val msg = ByteArray(total)
         msg[0] = 0x10
@@ -384,35 +660,55 @@ class SstpClient(
     /** Read one SSTP packet; dispatch data to PPP, handle control. */
     private fun pumpOne() {
         partialPacketBytes = 0
-        val header = readFully(4)
+        packetDeadlineAtMs = 0L
+        // During negotiation cap each read at 1s so the PPP
+        // retransmit tick() in the caller keeps running;
+        // the connect deadline still bounds the total.
+        val header = readFully(4, capMs = 1_000)
         val isControl = header[1].toInt() and 0x01 != 0
         val length = ((header[2].toInt() and 0x0f) shl 8) or
             (header[3].toInt() and 0xff)
-        if (length < 4) throw IllegalStateException("Bad SSTP length $length")
-        val body = readFully(length - 4)
+        if (length < 4 ||
+            header[0].toInt() and 0xff != 0x10) {
+            // Malformed/desynced stream: SSTP has no resync
+            // markers, so dropping 4 bytes and parsing the
+            // payload as the next header blackholes until
+            // the 90s dead-peer timer. Fail fast instead;
+            // the outer layer reconnects.
+            throw IllegalStateException(
+                "سرور SSTP داده خراب فرستاد؛ اتصال قطع شد")
+        }
+        val body = readFully(length - 4, capMs = 1_000)
         partialPacketBytes = 0
-        lastReceiveMs = System.currentTimeMillis()
+        packetDeadlineAtMs = 0L
+        // Only a well-formed packet proves the peer alive:
+        // malformed/empty packets used to refresh
+        // lastReceiveMs, so a garbage-spewing dead peer
+        // never tripped dead-peer detection.
         if (!isControl) {
+            if (body.size < 2) return
+            lastReceiveMs = System.currentTimeMillis()
             ppp.onFrame(body)
             return
         }
         if (body.size < 4) return
+        lastReceiveMs = System.currentTimeMillis()
         val type = ((body[0].toInt() and 0xff) shl 8) or
             (body[1].toInt() and 0xff)
         when (type) {
             0x0005 -> { // Call Abort
-                closeReason = "SSTP Call Abort from server"
-                close(); onClosed(closeReason!!)
+                closeReason = "سرور SSTP اتصال را قطع کرد"
+                close(); notifyClosedOnce(closeReason!!)
             }
             0x0006 -> { // Call Disconnect
                 try { sendControlMessage(0x0007, ByteArray(0)) }
                 catch (e: Exception) { }
-                closeReason = "SSTP disconnected by server"
-                close(); onClosed(closeReason!!)
+                closeReason = "سرور SSTP اتصال را بست"
+                close(); notifyClosedOnce(closeReason!!)
             }
             0x0007 -> {
                 closeReason = "SSTP disconnect ack"
-                close(); onClosed(closeReason!!)
+                close(); notifyClosedOnce(closeReason!!)
             }
             0x0008 -> { // Echo Request -> Echo Response, else the
                 // server may drop an apparently-dead client.
@@ -426,37 +722,92 @@ class SstpClient(
     }
 
     private fun readControlMessage(): Pair<Int, List<Pair<Int, ByteArray>>> {
-        val header = readFully(4)
-        val length = ((header[2].toInt() and 0x0f) shl 8) or
-            (header[3].toInt() and 0xff)
-        val body = readFully(length - 4)
-        if (body.size < 4) throw IllegalStateException("Short SSTP control")
-        val type = ((body[0].toInt() and 0xff) shl 8) or
-            (body[1].toInt() and 0xff)
-        val attrCount = ((body[2].toInt() and 0xff) shl 8) or
-            (body[3].toInt() and 0xff)
-        val attrs = mutableListOf<Pair<Int, ByteArray>>()
-        var off = 4
-        repeat(attrCount) {
-            if (off + 4 > body.size) return@repeat
-            val attrId = ((body[off].toInt() and 0xff) shl 8) or
-                (body[off + 1].toInt() and 0xff)
-            val attrLen = ((body[off + 2].toInt() and 0xff) shl 8) or
-                (body[off + 3].toInt() and 0xff)
-            if (attrLen < 4 || off + attrLen > body.size) return@repeat
-            attrs += attrId to body.copyOfRange(off + 4, off + attrLen)
-            off += attrLen
+        // Drop malformed (length < 4) packets and read the
+        // next one instead of crashing on a negative body
+        // size. Bounded so a garbage stream cannot loop
+        // forever inside the connect deadline.
+        var dropped = 0
+        while (true) {
+            partialPacketBytes = 0
+            packetDeadlineAtMs = 0L
+            val header = readFully(4)
+            val length = ((header[2].toInt() and 0x0f) shl 8) or
+                (header[3].toInt() and 0xff)
+            if (length < 4 ||
+                header[0].toInt() and 0xff != 0x10) {
+                log("SSTP control packet with length " +
+                    "$length dropped")
+                if (++dropped > 8) throw IllegalStateException(
+                    "سرور SSTP جواب درستی نداد؛ اتصال قطع شد")
+                continue
+            }
+            // A DATA packet here (before Call Connect Ack)
+            // is not a control message: its PPP payload used
+            // to be parsed as type/attributes. Drop it like
+            // the other malformed shapes, bounded.
+            if (header[1].toInt() and 0x01 == 0) {
+                readFully(length - 4)
+                partialPacketBytes = 0
+                packetDeadlineAtMs = 0L
+                log("SSTP data packet before Call Connect " +
+                    "Ack dropped")
+                if (++dropped > 8) throw IllegalStateException(
+                    "سرور SSTP جواب درستی نداد؛ اتصال قطع شد")
+                continue
+            }
+            val body = readFully(length - 4)
+            partialPacketBytes = 0
+            packetDeadlineAtMs = 0L
+            return parseControlBody(body)
         }
-        return type to attrs
     }
 
-    private fun readFully(n: Int): ByteArray {
+    private fun readFully(n: Int, capMs: Int? = null): ByteArray {
         val buf = ByteArray(n)
         var read = 0
         val inp = input!!
         while (read < n) {
-            val r = inp.read(buf, read, n - read)
+            // Per-packet TOTAL deadline once the packet has
+            // started (first byte read): a peer trickling
+            // one byte per read-timeout must not stretch a
+            // single packet forever after connect, when the
+            // connect deadline no longer applies. Idle time
+            // before the first byte is not charged here.
+            var budgetMs = capMs ?: READ_TIMEOUT_MS
+            if (connectDeadlineMs != 0L) {
+                budgetMs = minOf(budgetMs, remainingConnectMs())
+            }
+            if (partialPacketBytes > 0 &&
+                packetDeadlineAtMs != 0L) {
+                val left = packetDeadlineAtMs -
+                    System.currentTimeMillis()
+                if (left <= 0) throw IllegalStateException(
+                    "سرور SSTP پکت رو کامل نفرستاد؛ اتصال قطع شد")
+                budgetMs = minOf(budgetMs.toLong(), left)
+                    .toInt().coerceAtLeast(1)
+            }
+            socket?.soTimeout = budgetMs.coerceAtLeast(1)
+            val r = try {
+                inp.read(buf, read, n - read)
+            } catch (e: java.net.SocketTimeoutException) {
+                // A timeout BEFORE the first byte of a packet
+                // is idle: propagate so the caller can tick /
+                // echo / dead-peer-check. A timeout MID-packet
+                // (partialPacketBytes > 0) is just a slow TLS
+                // record split: the partial bytes live in this
+                // frame's buffer, so throwing here discarded
+                // them and killed a healthy connection whose
+                // packet merely arrived in two chunks >1s
+                // apart. Retry until the per-packet deadline
+                // (checked at the top of the loop) expires.
+                if (partialPacketBytes == 0) throw e
+                continue
+            }
             if (r < 0) throw IllegalStateException("SSTP connection closed")
+            if (partialPacketBytes == 0) {
+                packetDeadlineAtMs =
+                    System.currentTimeMillis() + packetDeadlineMs
+            }
             read += r
             partialPacketBytes += r
         }
@@ -464,17 +815,78 @@ class SstpClient(
     }
 
     private fun writeRaw(data: ByteArray) {
-        synchronized(writeLock) {
+        if (closed) return // racing close(): drop, never block
+        writeLock.lock()
+        try {
+            if (closed) return
             val out = output ?: throw IllegalStateException("not connected")
             out.write(data)
             out.flush()
-        }
+        } finally { writeLock.unlock() }
     }
 
     companion object {
-        private const val READ_TIMEOUT_MS = 15_000
-        private const val ECHO_AFTER_IDLE_MS = 30_000L
+        private const val READ_TIMEOUT_MS = 5_000
+        internal const val MAX_HTTP_HEADER_BYTES = 16_384
+        private const val ECHO_AFTER_IDLE_MS = 5_000L
         private const val DEAD_AFTER_MS = 90_000L
+
+        /** Hash protocol from a Crypto Binding Request
+         *  attribute value: reserved(3) + bitmask(1) +
+         *  nonce(32); bit 0x01 = SHA-1, 0x02 = SHA-256,
+         *  SHA-256 preferred. No valid bit is an explicit
+         *  error, never a silent default. */
+        internal fun hashProtocolFromBitmask(
+            value: ByteArray): Int {
+            if (value.size < 4) throw IllegalStateException(
+                "سرور SSTP بیت هش معتبر نفرستاد؛ اتصال قطع شد")
+            val bitmask = value[3].toInt() and 0xff
+            return when {
+                bitmask and 0x02 != 0 -> 0x02
+                bitmask and 0x01 != 0 -> 0x01
+                else -> throw IllegalStateException(
+                    "سرور SSTP بیت هش معتبر نفرستاد " +
+                        "(bitmask=$bitmask)؛ اتصال قطع شد")
+            }
+        }
+
+        /** Parse a control-message body strictly: exactly
+         *  [attrCount] well-formed attributes consuming the
+         *  whole body. The old parser silently skipped a
+         *  malformed attribute (return@repeat at the same
+         *  offset) and accepted the partial list, so a
+         *  truncated Crypto Binding Request could be read
+         *  as a valid one with a shifted nonce. */
+        internal fun parseControlBody(
+            body: ByteArray): Pair<Int, List<Pair<Int, ByteArray>>> {
+            if (body.size < 4)
+                throw IllegalStateException("Short SSTP control")
+            val type = ((body[0].toInt() and 0xff) shl 8) or
+                (body[1].toInt() and 0xff)
+            val attrCount = ((body[2].toInt() and 0xff) shl 8) or
+                (body[3].toInt() and 0xff)
+            val attrs = mutableListOf<Pair<Int, ByteArray>>()
+            var off = 4
+            repeat(attrCount) {
+                if (off + 4 > body.size)
+                    throw IllegalStateException(
+                        "SSTP control attribute truncated")
+                val attrId = ((body[off].toInt() and 0xff) shl 8) or
+                    (body[off + 1].toInt() and 0xff)
+                val attrLen = ((body[off + 2].toInt() and 0xff) shl 8) or
+                    (body[off + 3].toInt() and 0xff)
+                if (attrLen < 4 || off + attrLen > body.size)
+                    throw IllegalStateException(
+                        "SSTP control attribute length invalid")
+                attrs += attrId to
+                    body.copyOfRange(off + 4, off + attrLen)
+                off += attrLen
+            }
+            if (off != body.size)
+                throw IllegalStateException(
+                    "SSTP control message has trailing bytes")
+            return type to attrs
+        }
 
         /** Status code from an HTTP status line, or null.
          *  Parses the code token; a body/header merely

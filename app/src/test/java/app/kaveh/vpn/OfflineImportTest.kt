@@ -239,8 +239,8 @@ class VpnGateOfflineTest {
         val tcp = VpnGate.configsFor(rows, "OpenVPN TCP")
         assertEquals(50, sstp.size)
         assertEquals(50, l2tp.size)
-        assertEquals(18, udp.size)
-        assertEquals(50, tcp.size)
+        assertEquals(9, udp.size)  // Japan only (Saeid)
+        assertEquals(42, tcp.size)  // Japan only (Saeid)
         assertTrue(sstp.all { it.protocol == Protocol.SSTP &&
             it.port == 443 &&
             it.host.endsWith(".opengw.net") &&
@@ -261,8 +261,8 @@ class VpnGateOfflineTest {
         assertEquals(100, rows.size)
         assertTrue(rows.all {
             it.snapshotDate == VpnGate.SNAPSHOT_DATE })
-        assertEquals(18, VpnGate.configsFor(rows, "OpenVPN UDP")
-            .size)
+        assertEquals(9, VpnGate.configsFor(rows, "OpenVPN UDP")
+            .size)  // Japan only (Saeid)
     }
 
     @Test fun parseRealShapeCsvWithQuotedCommas() {

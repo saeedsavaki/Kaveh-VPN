@@ -81,7 +81,17 @@ object X25519 {
         }
         val result = x2.multiply(z2.modPow(P.subtract(BigInteger.TWO), P))
             .mod(P)
-        return encodeLE(result)
+        val out = encodeLE(result)
+        // Contributory check (RFC 7748 section 6.1): a
+        // small-order peer public key forces an all-zero
+        // shared secret that anyone can predict. Reject it
+        // here, at the primitive, so no caller can forget;
+        // WgNoise.dh() maps this to its null-reject path.
+        // (publicFromPrivate uses the base point, whose
+        // output is never zero for a clamped scalar.)
+        require(out.any { it != 0.toByte() }) {
+            "X25519 all-zero shared secret (small-order peer key)" }
+        return out
     }
 
     fun generateKeyPair(random: SecureRandom = SecureRandom()):

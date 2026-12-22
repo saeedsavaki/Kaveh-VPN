@@ -191,9 +191,9 @@ class BugfixTest {
             .map { HandshakeTester.testLabelFa(it) }
         // Xray family shares one label; others must be distinct.
         assertTrue(labels.contains("پینگ WireGuard"))
-        assertTrue(labels.contains("اتصال کامل L2TP"))
+        assertTrue(labels.contains("پینگ L2TP"))
         assertTrue(labels.contains("پینگ OpenVPN"))
-        assertTrue(labels.contains("اتصال کامل SSTP"))
+        assertTrue(labels.contains("پینگ SSTP"))
         assertTrue(labels.contains("اتصال کامل OpenConnect"))
         assertTrue(labels.contains("پینگ SOCKS5"))
     }
@@ -322,9 +322,9 @@ class ProviderProtocolSelectionTest {
     }
 
     @Test fun choicesMatchProviderCatalog() {
-        // Official PrivateVPN list has no OpenConnect hosts
-        // anymore (2026-12-21): choice would import zero.
-        assertFalse(ProviderProtocolChoice.OPENCONNECT in
+        // OpenConnect choice shown for PrivateVPN (Saeid);
+        // count may be 0 until hosts are published again.
+        assertTrue(ProviderProtocolChoice.OPENCONNECT in
             ProviderProtocolSelection.choicesFor("privatevpn"))
         assertFalse(ProviderProtocolChoice.OPENVPN_TCP in
             ProviderProtocolSelection.choicesFor("ipvanish"))

@@ -45,9 +45,12 @@ class DeepAuditFixTest {
         assertFalse(w.isReplay(100)); w.mark(100)
         assertFalse(w.isReplay(99)); w.mark(99)
         assertTrue(w.isReplay(99))
-        // Older than the 64-wide window: dropped even if unseen.
-        assertTrue(w.isReplay(36)) // 100-36 = 64
-        assertFalse(w.isReplay(37)) // 100-37 = 63, unseen
+        // 512-wide window: 36 is still inside and unseen.
+        assertFalse(w.isReplay(36)); w.mark(36)
+        assertTrue(w.isReplay(36))
+        assertFalse(w.isReplay(600)); w.mark(600)
+        assertTrue(w.isReplay(88)) // 600-88 = 512: too old
+        assertFalse(w.isReplay(89)) // inside, unseen
     }
 
     @Test fun espPacketSizeMinimumPerCipher() {
@@ -131,10 +134,22 @@ class DeepAuditFixTest {
     }
 
     private fun ipcpAssignAndAck(f: FakePpp) {
-        // Nak assigning IP/DNS, then Ack our request.
-        f.session.onFrame(frame(0x8021, 3, 1,
+        // Nak assigning IP/DNS, then Ack our request, then
+        // the peer's own IPCP request. IDs must match our
+        // latest IPCP request (Ack-ID check), and IPCP is
+        // only up once the peer's side is acked too.
+        fun lastIpcpRequestId(): Int = f.sent.lastOrNull {
+            it.size >= 4 &&
+                ((it[0].toInt() and 0xff) shl 8 or
+                    (it[1].toInt() and 0xff)) == 0x8021 &&
+                (it[2].toInt() and 0xff) == 1
+        }?.get(3)?.toInt()?.and(0xff) ?: 1
+        f.session.onFrame(frame(0x8021, 3, lastIpcpRequestId(),
             ipOption(3, "10.8.0.2") + ipOption(129, "8.8.8.8")))
-        f.session.onFrame(frame(0x8021, 2, 2, ByteArray(0)))
+        f.session.onFrame(frame(0x8021, 2,
+            lastIpcpRequestId(), ByteArray(0)))
+        f.session.onFrame(frame(0x8021, 1, 77,
+            ipOption(3, "10.8.0.1")))
     }
 
     @Test fun pppIpcpBeforeAuthDoesNotBuildTun() {
@@ -168,7 +183,7 @@ class DeepAuditFixTest {
         // auth explicitly not required by the peer.
         f.session.onFrame(frame(0xc021, 1, 9,
             option(1, byteArrayOf(0x05, 0xdc.toByte()))))
-        f.session.onFrame(frame(0xc021, 2, 1, ByteArray(0)))
+        f.session.onFrame(frame(0xc021, 2, 2, ByteArray(0)))
         ipcpAssignAndAck(f)
         assertEquals("10.8.0.2", f.ipConfig?.localIp)
         assertEquals("8.8.8.8", f.ipConfig?.dns1)
@@ -183,12 +198,12 @@ class DeepAuditFixTest {
         // Peer requires PAP; LCP completes, we send credentials.
         f.session.onFrame(frame(0xc021, 1, 9,
             option(3, byteArrayOf(0xc0.toByte(), 0x23))))
-        f.session.onFrame(frame(0xc021, 2, 1, ByteArray(0)))
+        f.session.onFrame(frame(0xc021, 2, 2, ByteArray(0)))
         // IPCP before the PAP Ack: still gated.
         ipcpAssignAndAck(f)
         assertNull(f.ipConfig)
         // PAP Ack after our request: auth succeeds, IPCP works.
-        f.session.onFrame(frame(0xc023, 2, 1, ByteArray(0)))
+        f.session.onFrame(frame(0xc023, 2, 3, ByteArray(0)))
         ipcpAssignAndAck(f)
         assertEquals("10.8.0.2", f.ipConfig?.localIp)
     }
@@ -285,7 +300,7 @@ class DeepAuditFixTest {
         val ours = ByteArray(8) { (it + 1).toByte() }
         fun reply(session: ByteArray, ackCount: Int,
                   ackId: Int = 0): ByteArray {
-            val size = 10 + ackCount * 4 + 8
+            val size = 10 + ackCount * 4 + 8 + 4 // + packet id
             val p = ByteArray(size)
             p[0] = (8 shl 3).toByte()
             session.copyInto(p, 1)
@@ -393,7 +408,7 @@ class DeepAuditFixTest {
             fail("connect must throw when closed before IPCP")
         } catch (e: IllegalStateException) {
             assertTrue(e.message?.contains("Abort") == true ||
-                e.message?.contains("before IPCP") == true)
+                e.message?.contains("قطع") == true)
         }
         assertTrue(client.closed)
     }

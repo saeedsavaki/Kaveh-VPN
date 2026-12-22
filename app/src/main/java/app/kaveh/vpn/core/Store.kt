@@ -39,22 +39,35 @@ object ConfigStore {
         val params = dec(f[9]).split('&').filter { it.contains('=') }
             .associate {
                 dec(it.substringBefore('=')) to dec(it.substringAfter('='))
-            }
+            }.filterKeys { it.isNotBlank() }
+        // Corrupt-line validation: a blank id/host or an
+        // out-of-range port is not a usable config; dropping
+        // the line beats resurrecting a broken card (and a
+        // NaN/negative stat must never reach the UI/sort).
+        val id = dec(f[0]); val host = dec(f[3])
+        val port = f[4].toIntOrNull()
+        if (id.isBlank() || host.isBlank() ||
+            port == null || port !in 1..65535) return null
+        fun cleanDouble(raw: String): Double? =
+            raw.toDoubleOrNull()?.takeIf { it.isFinite() && it >= 0 }
+        val cc = dec(f[7]).uppercase()
         return ServerConfig(
-            id = dec(f[0]), name = dec(f[1]),
+            id = id, name = dec(f[1]),
             protocol = try { Protocol.valueOf(f[2]) }
                 catch (e: Exception) { Protocol.UNKNOWN },
-            host = dec(f[3]), port = f[4].toIntOrNull() ?: 443,
-            group = dec(f[5]), city = dec(f[6]), countryCode = dec(f[7]),
+            host = host, port = port,
+            group = dec(f[5]), city = dec(f[6]),
+            countryCode = if (cc.length == 2 &&
+                cc.all { it in 'A'..'Z' }) cc else "",
             raw = dec(f[8]), params = params,
-            pingMs = f[10].toLongOrNull(),
-            speedMbps = f[11].toDoubleOrNull(),
+            pingMs = f[10].toLongOrNull()?.takeIf { it >= 0 },
+            speedMbps = cleanDouble(f[11]),
             testLevel = try { TestLevel.valueOf(f[12]) }
                 catch (e: Exception) { TestLevel.NONE },
             isWarpGenerated = f[13] == "1",
-            usedBytes = f[14].toLongOrNull() ?: 0,
-            avgSpeedMbps = f[15].toDoubleOrNull(),
-            sessions = f[16].toIntOrNull() ?: 0
+            usedBytes = (f[14].toLongOrNull() ?: 0).coerceAtLeast(0),
+            avgSpeedMbps = cleanDouble(f[15]),
+            sessions = (f[16].toIntOrNull() ?: 0).coerceAtLeast(0)
         )
     }
 
@@ -81,28 +94,65 @@ object ConfigStore {
             .encodeToString(out.toByteArray())
     }
 
-    fun unpackFromStorage(text: String): List<ServerConfig> {
+    /** Decompressed storage cap: a corrupt/tampered gzip
+     *  payload must not expand unbounded in memory. */
+    const val MAX_STORAGE_PLAIN_BYTES = 64 * 1024 * 1024
+
+    fun unpackFromStorage(
+            text: String,
+            maxPlainBytes: Int = MAX_STORAGE_PLAIN_BYTES):
+            List<ServerConfig> {
         if (!text.startsWith(GZ_PREFIX))
             return deserializeAll(text)
         val gz = Base64.getDecoder()
             .decode(text.removePrefix(GZ_PREFIX).trim())
-        val plain = java.util.zip.GZIPInputStream(
-            gz.inputStream()).readBytes()
-            .toString(Charsets.UTF_8)
-        return deserializeAll(plain)
+        val out = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(64 * 1024)
+        java.util.zip.GZIPInputStream(gz.inputStream())
+            .use { input ->
+                while (true) {
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    if (out.size() + n > maxPlainBytes)
+                        throw IllegalArgumentException(
+                            "config storage too large")
+                    out.write(buf, 0, n)
+                }
+            }
+        return deserializeAll(
+            out.toString(Charsets.UTF_8.name()))
     }
 
     fun deserializeAll(text: String): List<ServerConfig> =
-        text.lineSequence().filter { it.isNotBlank() }
-            .mapNotNull { deserialize(it) }
-            .distinctBy { it.id }.toList()
+        deserializeAllWithReport(text).configs
+
+    data class ParseReport(val configs: List<ServerConfig>,
+                           val badLines: Int)
+
+    /** Same as [deserializeAll] but counts corrupt lines, so a
+     *  backup restore can say how many lines were dropped
+     *  instead of silently importing a subset. */
+    fun deserializeAllWithReport(text: String): ParseReport {
+        var bad = 0
+        val configs = text.lineSequence()
+            .filter { it.isNotBlank() }
+            .mapNotNull { line ->
+                deserialize(line).also { if (it == null) bad++ } }
+            .distinctBy { it.id to it.group }.toList()
+        return ParseReport(configs, bad)
+    }
 }
 
 /** Emoji flag from ISO country code (complete flags, never placeholders).
  *  Iran is special-cased in UI with the Lion & Sun asset. */
 object Flags {
     fun emoji(countryCode: String): String {
-        val cc = countryCode.uppercase()
+        // UK is not an ISO code (PIA/TorGuard publish it);
+        // the flag is GB. Same for the other common aliases.
+        val cc = when (countryCode.uppercase()) {
+            "UK" -> "GB"; "EL" -> "GR"; "TP" -> "TL"
+            else -> countryCode.uppercase()
+        }
         if (cc.length != 2 || !cc.all { it in 'A'..'Z' }) return ""
         return cc.map { Character.toChars(0x1F1E6 + (it - 'A')) }
             .joinToString("") { String(it) }
@@ -120,29 +170,90 @@ object ConfigMerge {
 
     fun merge(existing: List<ServerConfig>,
               incoming: List<ServerConfig>): Result {
-        val byId = existing.associateBy { it.id }.toMutableMap()
+        // Identity includes group: a subscription copy must
+        // not steal/delete the user's manual copy of the
+        // same link (same id, different group).
+        val byId = existing.associateBy { it.id to it.group }
+            .toMutableMap()
         var added = 0; var updated = 0
-        for (cfg in incoming.distinctBy { it.id }) {
-            val old = byId[cfg.id]
-            if (old == null) { byId[cfg.id] = cfg; added++ }
+        for (cfg in incoming.distinctBy { it.id to it.group }) {
+            val old = byId[cfg.id to cfg.group]
+            if (old == null) {
+                byId[cfg.id to cfg.group] = cfg; added++
+            }
             else {
-                byId[cfg.id] = cfg.copy(
-                    pingMs = cfg.pingMs ?: old.pingMs,
-                    speedMbps = cfg.speedMbps ?: old.speedMbps,
+                // A verdict measured with the OLD credentials
+                // must not ride onto new ones (provider account
+                // switch / subscription credential rotation):
+                // the card showed the old account's ping and
+                // best-picker connected with the dead new one.
+                // Identity = everything that decides the dial;
+                // name/group/city changes keep the verdict.
+                fun identity(c: ServerConfig) = listOf(
+                    c.protocol.name, c.host.lowercase(),
+                    c.port.toString(),
+                    // Fragment is only the display name; a
+                    // provider renaming nodes must not wipe
+                    // every ping.
+                    // Multiline profile: '#' starts comment
+                    // lines, not a fragment; a credential
+                    // change after the first '#' must count.
+                    if ('\n' in c.raw) c.raw
+                    else c.raw.substringBefore('#'),
+                    c.params.filterKeys {
+                        it != "test_error" &&
+                            it != "last_tested_ms" }
+                        .entries.sortedBy { it.key }
+                        .joinToString("\n") {
+                            "${it.key}=${it.value}" })
+                val dialChanged = identity(old) != identity(cfg)
+                if (dialChanged || old.name != cfg.name ||
+                    old.group != cfg.group ||
+                    old.city != cfg.city ||
+                    old.countryCode != cfg.countryCode)
+                    updated++
+                // Keep the old test verdict WITH its timestamp:
+                // preserving pingMs but dropping last_tested_ms
+                // made a fresh ping look stale forever. A kept
+                // test_error wins over a kept ping (coherent
+                // card: error shown, not a stale number).
+                val keepVerdict = cfg.pingMs == null &&
+                    !dialChanged
+                val oldError = old.params["test_error"]
+                var mergedParams = cfg.params
+                if (keepVerdict && oldError != null)
+                    mergedParams = mergedParams +
+                        ("test_error" to oldError)
+                if (keepVerdict &&
+                    mergedParams["last_tested_ms"] == null)
+                    old.params["last_tested_ms"]?.let {
+                        mergedParams = mergedParams +
+                            ("last_tested_ms" to it) }
+                byId[cfg.id to cfg.group] = cfg.copy(
+                    params = mergedParams,
+                    pingMs = cfg.pingMs ?: if (
+                        dialChanged ||
+                        mergedParams["test_error"] != null)
+                        null else old.pingMs,
+                    speedMbps = cfg.speedMbps ?:
+                        if (dialChanged) null else old.speedMbps,
                     testLevel = if (cfg.testLevel != TestLevel.NONE)
-                        cfg.testLevel else old.testLevel,
+                        cfg.testLevel
+                        else if (dialChanged) TestLevel.NONE
+                        else old.testLevel,
                     usedBytes = old.usedBytes,
-                    avgSpeedMbps = old.avgSpeedMbps,
+                    avgSpeedMbps = if (dialChanged) null
+                        else old.avgSpeedMbps,
                     sessions = old.sessions)
-                updated++
             }
         }
         // Keep existing order, append genuinely new at the end.
-        val existingIds = existing.map { it.id }.toSet()
-        val merged = existing.map { byId[it.id] ?: it } +
-            incoming.distinctBy { it.id }
-                .filter { it.id !in existingIds }
-                .map { byId[it.id] ?: it }
-        return Result(merged.distinctBy { it.id }, added, updated)
+        val existingKeys = existing.map { it.id to it.group }.toSet()
+        val merged = existing.map { byId[it.id to it.group] ?: it } +
+            incoming.distinctBy { it.id to it.group }
+                .filter { (it.id to it.group) !in existingKeys }
+                .map { byId[it.id to it.group] ?: it }
+        return Result(merged.distinctBy { it.id to it.group },
+            added, updated)
     }
 }

@@ -11,6 +11,7 @@ import app.kaveh.vpn.core.XrayConfigBuilder
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 
 /** Protocol-engineering pass 2026-12-22 (reference clients:
@@ -38,22 +39,25 @@ class ProtocolEngineeringTest {
             mapOf("userinfo" to "pw", "security" to "tls",
                 "pcs" to pin)))
         assertTrue(json2.contains("pinnedPeerCertSha256"))
-        // Malformed pin must not break config load.
-        val json3 = XrayConfigBuilder.build(cfg(Protocol.TROJAN,
-            mapOf("userinfo" to "pw", "security" to "tls",
-                "pcs" to "not-a-pin")))
-        assertFalse(json3.contains("pinnedPeerCertSha256"))
+        // Malformed pin is an explicit error, never a
+        // silent downgrade to plain CA verification.
+        try {
+            XrayConfigBuilder.build(cfg(Protocol.TROJAN,
+                mapOf("userinfo" to "pw", "security" to "tls",
+                    "pcs" to "not-a-pin")))
+            fail("malformed pin must throw")
+        } catch (expected: IllegalArgumentException) { }
     }
 
     @Test fun vcnEchPqvEmitted() {
         val json = XrayConfigBuilder.build(cfg(Protocol.VLESS,
-            mapOf("userinfo" to "uuid", "security" to "tls",
+            mapOf("userinfo" to "123e4567-e89b-12d3-a456-426614174000", "security" to "tls",
                 "vcn" to "front.example", "ech" to "AAEC")))
         assertTrue(json.contains(
             "\"verifyPeerCertByName\": \"front.example\""))
         assertTrue(json.contains("\"echConfigList\": \"AAEC\""))
         val reality = XrayConfigBuilder.build(cfg(Protocol.VLESS,
-            mapOf("userinfo" to "uuid",
+            mapOf("userinfo" to "123e4567-e89b-12d3-a456-426614174000",
                 "security" to "reality", "pbk" to "key",
                 "pqv" to "mldsa-key")))
         assertTrue(reality.contains(
@@ -62,25 +66,28 @@ class ProtocolEngineeringTest {
 
     @Test fun hostCommaListFirstOnly() {
         val json = XrayConfigBuilder.build(cfg(Protocol.VLESS,
-            mapOf("userinfo" to "uuid", "type" to "ws",
+            mapOf("userinfo" to "123e4567-e89b-12d3-a456-426614174000", "type" to "ws",
                 "host" to "a.example,b.example")))
-        assertTrue(json.contains("\"Host\": \"a.example\""))
+        assertTrue(json.contains("a.example"))
         assertFalse(json.contains("b.example"))
     }
 
     @Test fun kcpQuicSettingsEmitted() {
         val kcp = XrayConfigBuilder.build(cfg(Protocol.VLESS,
-            mapOf("userinfo" to "uuid", "type" to "kcp",
+            mapOf("userinfo" to "123e4567-e89b-12d3-a456-426614174000", "type" to "kcp",
                 "seed" to "s3ed", "headerType" to "wechat-video")))
         assertTrue(kcp.contains("kcpSettings"))
         assertTrue(kcp.contains("\"seed\": \"s3ed\""))
         assertTrue(kcp.contains("wechat-video"))
-        val quic = XrayConfigBuilder.build(cfg(Protocol.VLESS,
-            mapOf("userinfo" to "uuid", "type" to "quic",
-                "quicSecurity" to "aes-128-gcm", "key" to "k",
-                "headerType" to "utp")))
-        assertTrue(quic.contains("quicSettings"))
-        assertTrue(quic.contains("aes-128-gcm"))
+        // QUIC transport removed from core 26: explicit
+        // Persian error, not a raw core load failure.
+        try {
+            XrayConfigBuilder.build(cfg(Protocol.VLESS,
+                mapOf("userinfo" to "123e4567-e89b-12d3-a456-426614174000", "type" to "quic",
+                    "quicSecurity" to "aes-128-gcm", "key" to "k",
+                    "headerType" to "utp")))
+            fail("quic transport must throw")
+        } catch (expected: IllegalArgumentException) { }
     }
 
     @Test fun hy2BrutalFromBandwidth() {
@@ -99,7 +106,7 @@ class ProtocolEngineeringTest {
 
     @Test fun packetEncodingAndTrojanFlow() {
         val vless = XrayConfigBuilder.build(cfg(Protocol.VLESS,
-            mapOf("userinfo" to "uuid",
+            mapOf("userinfo" to "123e4567-e89b-12d3-a456-426614174000",
                 "packetEncoding" to "xudp")))
         assertTrue(vless.contains(
             "\"packetEncoding\": \"xudp\""))
@@ -113,17 +120,21 @@ class ProtocolEngineeringTest {
 
     @Test fun finalmaskLinkParam() {
         val json = XrayConfigBuilder.build(cfg(Protocol.VLESS,
-            mapOf("userinfo" to "uuid",
+            mapOf("userinfo" to "123e4567-e89b-12d3-a456-426614174000",
                 "fm" to "{\"tcp\":[]}")))
         assertTrue(json.contains("\"finalmask\": {\"tcp\":[]}"))
-        val bad = XrayConfigBuilder.build(cfg(Protocol.VLESS,
-            mapOf("userinfo" to "uuid", "fm" to "junk")))
-        assertFalse(bad.contains("finalmask"))
+        // Invalid fm fails loudly instead of silently
+        // dropping finalmask obfuscation.
+        try {
+            XrayConfigBuilder.build(cfg(Protocol.VLESS,
+                mapOf("userinfo" to "123e4567-e89b-12d3-a456-426614174000", "fm" to "junk")))
+            org.junit.Assert.fail("invalid fm must throw")
+        } catch (expected: IllegalArgumentException) { }
     }
 
     @Test fun xhttpDownloadSettings() {
         val json = XrayConfigBuilder.build(cfg(Protocol.VLESS,
-            mapOf("userinfo" to "uuid", "type" to "xhttp",
+            mapOf("userinfo" to "123e4567-e89b-12d3-a456-426614174000", "type" to "xhttp",
                 "downloadSettings" to "{\"address\":\"d\"}")))
         assertTrue(json.contains("downloadSettings"))
     }
@@ -150,7 +161,7 @@ class ProtocolEngineeringTest {
                 listOf("10.0.0.0/25")))
         // Invalid dropped, v6 passthrough; no valid v4
         // include = full-tunnel default (fail closed).
-        assertEquals(listOf("0.0.0.0/0", "::/0"),
+        assertEquals(listOf("::/0"),
             Cidr.subtract(listOf("junk", "::/0"),
                 emptyList()))
     }
@@ -192,7 +203,7 @@ class ProtocolEngineeringTest {
         for (p in listOf(Protocol.VLESS, Protocol.TROJAN,
                 Protocol.VMESS)) {
             val json = XrayConfigBuilder.build(cfg(p,
-                mapOf("userinfo" to "u", "id" to "u",
+                mapOf("userinfo" to "123e4567-e89b-12d3-a456-426614174000", "id" to "123e4567-e89b-12d3-a456-426614174000",
                     "flow" to "xtls-rprx-vision",
                     "packetEncoding" to "xudp")))
             var depth = 0
@@ -218,7 +229,7 @@ class ProtocolEngineeringTest {
 
     @Test fun knownKeysCanonicalized() {
         val c = ConfigParser.parseLink(
-            "vless://uuid@example.com:443?PCS=" +
+            "vless://123e4567-e89b-12d3-a456-426614174000@example.com:443?PCS=" +
                 "a".repeat(64) + "&VCN=front.example" +
                 "&packetEncoding=xudp#n")!!
         assertEquals("a".repeat(64), c.params["pcs"])

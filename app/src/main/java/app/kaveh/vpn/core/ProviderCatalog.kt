@@ -75,17 +75,26 @@ object ProviderCatalog {
     )
 
     fun extraConfigs(providerId: String, base: List<ServerConfig>,
-                     username: String,
-                     password: String): List<ServerConfig> =
-        when (providerId) {
+                     usernameRaw: String,
+                     password: String): List<ServerConfig> {
+        val username = usernameRaw.trim()
+        return when (providerId) {
             "torguard" -> torGuardExtra(base, username, password)
             "nordvpn" -> NORD_SOCKS_HOSTS.map { host ->
                 ServerConfig(
-                    id = "nordvpn-socks-$host",
+                    id = "nordvpn-socks-tcp-$host-1080",
                     name = "NordVPN SOCKS5 · $host",
                     protocol = Protocol.SOCKS, host = host, port = 1080,
                     group = "NordVPN",
-                    params = mapOf("username" to username,
+                    countryCode = when {
+                        host.contains(".nl.") ||
+                            host.startsWith("nl.") -> "NL"
+                        host.contains(".se.") ||
+                            host.startsWith("se.") -> "SE"
+                        else -> "US"
+                    },
+                    params = mapOf("provider_id" to "nordvpn",
+                        "username" to username,
                         "password" to password))
             }
             "privatevpn" -> privateVpnExtra(base, username, password)
@@ -93,6 +102,7 @@ object ProviderCatalog {
             "ipvanish" -> ipVanishExtra(base, username, password)
             else -> emptyList()
         }
+    }
 
     private fun torGuardExtra(base: List<ServerConfig>,
                               username: String,
@@ -103,30 +113,39 @@ object ProviderCatalog {
         val hosts = base.map { it.host.lowercase() }
             .filter { it.endsWith(".torguard.org") ||
                 it.endsWith(".torguard.com") }.distinct()
+        val byHost = base.associateBy { it.host.lowercase() }
         return hosts.flatMap { host ->
             val label = host.removeSuffix(".torguard.org")
                 .removeSuffix(".torguard.com")
+            val cc = byHost[host]?.countryCode ?: ""
+            val city = byHost[host]?.city ?: label
             listOf(
                 ServerConfig(
-                    id = "torguard-oc-$host",
+                    id = "torguard-openconnect-tcp-$host-443",
                     name = "TorGuard OpenConnect · $label",
                     protocol = Protocol.OPENCONNECT, host = host,
                     port = 443, group = "TorGuard",
-                    params = mapOf("username" to username,
+                    city = city, countryCode = cc,
+                    params = mapOf("provider_id" to "torguard",
+                        "username" to username,
                         "password" to password)),
                 ServerConfig(
-                    id = "torguard-l2tp-$host",
+                    id = "torguard-l2tp-udp-$host-1701",
                     name = "TorGuard L2TP · $label",
                     protocol = Protocol.L2TP, host = host,
                     port = 1701, group = "TorGuard",
-                    params = mapOf("username" to username,
+                    city = city, countryCode = cc,
+                    params = mapOf("provider_id" to "torguard",
+                        "username" to username,
                         "password" to password, "psk" to "torguard")),
                 ServerConfig(
-                    id = "torguard-sstp-$host",
+                    id = "torguard-sstp-tcp-$host-443",
                     name = "TorGuard SSTP · $label",
                     protocol = Protocol.SSTP, host = host,
                     port = 443, group = "TorGuard",
-                    params = mapOf("username" to username,
+                    city = city, countryCode = cc,
+                    params = mapOf("provider_id" to "torguard",
+                        "username" to username,
                         "password" to password)),
             )
         }
@@ -142,29 +161,38 @@ object ProviderCatalog {
                                 password: String): List<ServerConfig> {
         val hosts = base.map { it.host }
             .filter { it.endsWith(".pvdata.host") }.distinct()
+        val byHost = base.associateBy { it.host }
         return hosts.flatMap { host ->
             val label = host.removeSuffix(".pvdata.host")
+            val cc = byHost[host]?.countryCode ?: ""
+            val city = byHost[host]?.city ?: label
             listOf(
                 ServerConfig(
-                    id = "privatevpn-l2tp-$host",
+                    id = "privatevpn-l2tp-udp-$host-1701",
                     name = "PrivateVPN L2TP · $label",
                     protocol = Protocol.L2TP, host = host,
                     port = 1701, group = "PrivateVPN",
-                    params = mapOf("username" to username,
+                    city = city, countryCode = cc,
+                    params = mapOf("provider_id" to "privatevpn",
+                        "username" to username,
                         "password" to password, "psk" to "privatvpn")),
                 ServerConfig(
-                    id = "privatevpn-socks-$host",
+                    id = "privatevpn-socks-tcp-$host-1080",
                     name = "PrivateVPN SOCKS5 · $label",
                     protocol = Protocol.SOCKS, host = host,
                     port = 1080, group = "PrivateVPN",
-                    params = mapOf("username" to username,
+                    city = city, countryCode = cc,
+                    params = mapOf("provider_id" to "privatevpn",
+                        "username" to username,
                         "password" to password)),
                 ServerConfig(
-                    id = "privatevpn-http-$host",
+                    id = "privatevpn-http-tcp-$host-8080",
                     name = "PrivateVPN HTTP proxy · $label",
                     protocol = Protocol.HTTP, host = host,
                     port = 8080, group = "PrivateVPN",
-                    params = mapOf("username" to username,
+                    city = city, countryCode = cc,
+                    params = mapOf("provider_id" to "privatevpn",
+                        "username" to username,
                         "password" to password)),
             )
         }
@@ -200,13 +228,37 @@ object ProviderCatalog {
      * import works with no UI change at all.
      */
     fun initFromAsset(gzipBytes: ByteArray) {
-        if (gzipBytes.isNotEmpty()) {
-            assetGzip = gzipBytes
-            parsed = null
+        if (gzipBytes.isEmpty()) return
+        // Valid gzip wrapping garbage must not replace a
+        // working catalog: validate structure (templates
+        // with a remote line + rows per provider) before
+        // swapping; capped gunzip against a gzip bomb.
+        val candidate = try {
+            val text = ResilientFetch.readCapped(
+                GZIPInputStream(gzipBytes.inputStream()),
+                5 * 1024 * 1024).toString(Charsets.UTF_8)
+            parseCatalogText(text)
+        } catch (e: Exception) { null }
+        if (candidate != null && isStructurallyValid(candidate)) {
+            synchronized(this) {
+                assetGzip = gzipBytes
+                parsed = candidate
+            }
         }
     }
 
-    private class Parsed(
+    internal fun isStructurallyValid(p: Parsed): Boolean {
+        val providers = listOf("pia", "torguard",
+            "ipvanish", "nordvpn")
+        if (!providers.all {
+                val t = p.templates[it] ?: ""
+                t.isNotBlank() && t.contains("remote") })
+            return false
+        return (providers + "privatevpn").all {
+            (p.rows[it]?.size ?: 0) >= 10 }
+    }
+
+    internal class Parsed(
         val templates: Map<String, String>,
         val rows: Map<String, List<String>>,
     )
@@ -219,8 +271,20 @@ object ProviderCatalog {
             // embedded base64 copy cost ~93KB of dex for nothing.
             val gz = assetGzip ?: ByteArray(0)
             if (gz.isEmpty()) return Parsed(emptyMap(), emptyMap())
-            val text = GZIPInputStream(gz.inputStream())
-                .readBytes().toString(Charsets.UTF_8)
+            val text = try {
+                ResilientFetch.readCapped(
+                    GZIPInputStream(gz.inputStream()),
+                    5 * 1024 * 1024).toString(Charsets.UTF_8)
+            } catch (e: Exception) {
+                return Parsed(emptyMap(), emptyMap())
+            }
+            val p = parseCatalogText(text)
+            parsed = p
+            return p
+        }
+    }
+
+    internal fun parseCatalogText(text: String): Parsed {
             val templates = mutableMapOf<String, String>()
             val rows = mutableMapOf<String, MutableList<String>>()
             var section: String? = null
@@ -255,10 +319,7 @@ object ProviderCatalog {
                             .add(line.trim())
                 }
             }
-            val p = Parsed(templates, rows)
-            parsed = p
-            return p
-        }
+            return Parsed(templates, rows)
     }
 
     /** Server rows per provider in the bundled snapshot. */
@@ -298,11 +359,20 @@ object ProviderCatalog {
                            transport: String? = null):
             List<Pair<String, String>> {
         val rows = catalog().rows[providerId] ?: return emptyList()
+        // Empty/missing template = no entries, so callers
+        // get null/empty and fall back online instead of a
+        // zip of empty .ovpn files reported as success.
+        val tmpl = catalog().templates[providerId] ?: ""
+        if (tmpl.isBlank() || !tmpl.contains("remote"))
+            return emptyList()
         return when (providerId) {
             "pia" -> {
                 val tcp = transport == "tcp"
-                rows.map { row ->
-                    val (base, host) = row.split('|', limit = 2)
+                rows.mapNotNull { row ->
+                    val parts = row.split('|', limit = 2)
+                    if (parts.size < 2 || parts[1].isBlank())
+                        return@mapNotNull null
+                    val (base, host) = parts
                     "$base.ovpn" to template("pia", mapOf(
                         "host" to host,
                         "proto" to if (tcp) "tcp" else "udp",
@@ -321,8 +391,10 @@ object ProviderCatalog {
                 val tcp = transport == "tcp"
                 val dir = if (tcp) "OpenVPN-TCP-Linux"
                     else "OpenVPN-UDP-Linux"
-                rows.map { row ->
+                rows.mapNotNull { row ->
                     val p = row.split('|')
+                    if (p.size < 3 || p[1].isBlank())
+                        return@mapNotNull null
                     "$dir/${p[0]}.ovpn" to template("torguard",
                         mapOf("host" to p[1], "ip2" to p[2],
                             "proto" to if (tcp) "tcp" else "udp"))
@@ -335,8 +407,11 @@ object ProviderCatalog {
                     else -> listOf("udp", "tcp")
                 }
                 transports.flatMap { tr ->
-                    rows.map { row ->
-                        val (label, ip) = row.split('|', limit = 2)
+                    rows.mapNotNull { row ->
+                        val parts = row.split('|', limit = 2)
+                        if (parts.size < 2 || parts[1].isBlank())
+                            return@mapNotNull null
+                        val (label, ip) = parts
                         "ovpn_$tr/$label.nordvpn.com.$tr.ovpn" to
                             template("nordvpn", mapOf(
                                 "label" to label, "ip" to ip,
@@ -356,7 +431,10 @@ object ProviderCatalog {
      *  as success. */
     fun bundledZipBytes(providerId: String,
                         transport: String? = null): ByteArray? {
+        // ZipOutputStream throws on duplicate entry names:
+        // a duplicated catalog row must not crash import.
         val entries = bundledOvpnEntries(providerId, transport)
+            .distinctBy { it.first }
         if (entries.isEmpty()) return null
         val out = ByteArrayOutputStream()
         ZipOutputStream(out).use { zip ->

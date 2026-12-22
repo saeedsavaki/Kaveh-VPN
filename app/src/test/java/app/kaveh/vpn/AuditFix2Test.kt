@@ -9,6 +9,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 import java.util.Base64
 
@@ -49,7 +50,7 @@ class AuditFix2Test {
 
     @Test fun queryKeysCaseInsensitive() {
         val c = ConfigParser.parseLink(
-            "vless://uuid@h.example:443?SECURITY=reality&Type=tcp" +
+            "vless://123e4567-e89b-12d3-a456-426614174000@h.example:443?SECURITY=reality&Type=tcp" +
                 "&PBK=KEYVALUE&SID=ab&SNI=S.Example&FP=firefox" +
                 "&SPX=%2Fspider&Flow=xtls-rprx-vision#x")!!
         assertEquals("reality", c.params["security"])
@@ -67,7 +68,7 @@ class AuditFix2Test {
 
     @Test fun realityLongKeyAliases() {
         val json = XrayConfigBuilder.build(cfg(Protocol.VLESS,
-            mapOf("userinfo" to "u", "security" to "reality",
+            mapOf("userinfo" to "123e4567-e89b-12d3-a456-426614174000", "security" to "reality",
                 "publicKey" to "PK", "shortId" to "01")))
         assertTrue(json.contains("\"publicKey\": \"PK\""))
         assertTrue(json.contains("\"shortId\": \"01\""))
@@ -88,7 +89,7 @@ class AuditFix2Test {
 
     @Test fun wgAllowedIpsAndAddressPrefix() {
         val json = XrayConfigBuilder.build(cfg(Protocol.WIREGUARD,
-            mapOf("privateKey" to "k", "publicKey" to "p",
+            mapOf("privateKey" to "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", "publicKey" to "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
                 "address" to "10.0.0.2, fd00::2",
                 "allowedIPs" to "10.0.0.0/8,192.168.0.0/16")))
         assertTrue(json.contains(
@@ -96,29 +97,37 @@ class AuditFix2Test {
         assertTrue(json.contains("\"10.0.0.2/32\""))
         assertTrue(json.contains("\"fd00::2/128\""))
         val conf = XrayConfigBuilder.build(cfg(Protocol.WIREGUARD,
-            mapOf("privateKey" to "k", "publicKey" to "p",
+            mapOf("privateKey" to "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", "publicKey" to "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+                "address" to "10.0.0.2/32",
                 "allowedIps" to "0.0.0.0/0")))
         assertTrue(conf.contains("\"allowedIPs\": [\"0.0.0.0/0\"]"))
         val fallback = XrayConfigBuilder.build(
             cfg(Protocol.WIREGUARD,
-                mapOf("privateKey" to "k", "publicKey" to "p")))
+                mapOf("privateKey" to "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", "publicKey" to "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+                    "address" to "10.0.0.2/32")))
         assertTrue(fallback.contains(
             "\"allowedIPs\": [\"0.0.0.0/0\",\"::/0\"]"))
-        // No AmneziaWG jc/jmin emission from the Xray branch.
-        val awg = XrayConfigBuilder.build(cfg(Protocol.AMNEZIAWG,
-            mapOf("privateKey" to "k", "publicKey" to "p")))
+        // AmneziaWG must never silently become plain WG in
+        // the Xray builder; it has its own engine.
+        try {
+            XrayConfigBuilder.build(cfg(Protocol.AMNEZIAWG,
+                mapOf("privateKey" to "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", "publicKey" to "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=")))
+            fail("AmneziaWG in Xray builder must throw")
+        } catch (expected: IllegalArgumentException) { }
+        val awg = json
         assertFalse(awg.contains("\"jc\""))
     }
 
     @Test fun dnsNoLocalhostAndSniffing() {
         val json = XrayConfigBuilder.build(cfg(Protocol.VLESS,
-            mapOf("userinfo" to "u")))
+            mapOf("userinfo" to "123e4567-e89b-12d3-a456-426614174000")))
         assertFalse(json.contains("localhost"))
         // DNS architecture 2026-12-22: core answers DNS
         // (dns-out), upstream DoH through the proxy with
         // plain-IP fallback. No raw UDP relay.
-        assertTrue(json.contains(
-            "\"servers\": [\"https://1.1.1.1/dns-query\",\"1.1.1.1\"]"))
+        assertTrue(json.contains("geosite:category-ir"))
+        assertTrue(json.contains("\"tag\": \"dns-ir\""))
+        assertTrue(json.contains("\"https://1.1.1.1/dns-query\""))
         assertTrue(json.contains("\"protocol\": \"dns\""))
         assertEquals(2, json.split("\"sniffing\"").size - 1)
         assertTrue(json.contains(
@@ -126,7 +135,7 @@ class AuditFix2Test {
     }
 
     @Test fun sharingRequiresAuth() {
-        val c = cfg(Protocol.VLESS, mapOf("userinfo" to "u"))
+        val c = cfg(Protocol.VLESS, mapOf("userinfo" to "123e4567-e89b-12d3-a456-426614174000"))
         val noCreds = XrayConfigBuilder.build(c, sharing = true)
         assertTrue(noCreds.contains("\"listen\": \"127.0.0.1\""))
         assertFalse(noCreds.contains("\"accounts\""))
@@ -144,16 +153,17 @@ class AuditFix2Test {
 
     @Test fun transports() {
         val ws = XrayConfigBuilder.build(cfg(Protocol.VLESS,
-            mapOf("userinfo" to "u", "type" to "websocket",
+            mapOf("userinfo" to "123e4567-e89b-12d3-a456-426614174000", "type" to "websocket",
                 "security" to "tls", "fp" to "safari",
                 "alpn" to "h2,http/1.1", "path" to "/ws")))
         assertTrue(ws.contains("\"network\": \"ws\""))
         assertTrue(ws.contains("wsSettings"))
         assertTrue(ws.contains("\"fingerprint\": \"safari\""))
-        assertTrue(ws.contains("\"alpn\": [\"h2\",\"http/1.1\"]"))
+        // ws ALPN filtered per transport: h2 would kill the upgrade.
+        assertTrue(ws.contains("\"alpn\": [\"http/1.1\"]"))
 
         val tcpHttp = XrayConfigBuilder.build(cfg(Protocol.VLESS,
-            mapOf("userinfo" to "u", "type" to "tcp",
+            mapOf("userinfo" to "123e4567-e89b-12d3-a456-426614174000", "type" to "tcp",
                 "headerType" to "http", "host" to "cdn.example",
                 "path" to "/cam")))
         assertTrue(tcpHttp.contains("tcpSettings"))
@@ -161,7 +171,7 @@ class AuditFix2Test {
         assertTrue(tcpHttp.contains("cdn.example"))
 
         val grpc = XrayConfigBuilder.build(cfg(Protocol.VLESS,
-            mapOf("userinfo" to "u", "type" to "grpc",
+            mapOf("userinfo" to "123e4567-e89b-12d3-a456-426614174000", "type" to "grpc",
                 "security" to "tls", "serviceName" to "svc",
                 "authority" to "auth.example", "mode" to "multi")))
         assertTrue(grpc.contains("\"serviceName\": \"svc\""))
@@ -169,20 +179,23 @@ class AuditFix2Test {
         assertTrue(grpc.contains("\"multiMode\": true"))
 
         val xhttp = XrayConfigBuilder.build(cfg(Protocol.VLESS,
-            mapOf("userinfo" to "u", "type" to "xhttp",
+            mapOf("userinfo" to "123e4567-e89b-12d3-a456-426614174000", "type" to "xhttp",
                 "extra" to "{\"xPaddingBytes\":\"100-1000\"}")))
-        assertTrue(xhttp.contains(
-            "\"extra\": {\"xPaddingBytes\":\"100-1000\"}"))
-        val badExtra = XrayConfigBuilder.build(cfg(Protocol.VLESS,
-            mapOf("userinfo" to "u", "type" to "xhttp",
-                "extra" to "not-json{{{")))
-        assertFalse(badExtra.contains("not-json"))
+        assertTrue(xhttp.contains("xPaddingBytes"))
+        // Invalid extra now fails loudly (Persian) instead
+        // of silently dropping obfuscation settings.
+        try {
+            XrayConfigBuilder.build(cfg(Protocol.VLESS,
+                mapOf("userinfo" to "123e4567-e89b-12d3-a456-426614174000", "type" to "xhttp",
+                    "extra" to "not-json{{{")))
+            fail("invalid xhttp extra must throw")
+        } catch (expected: IllegalArgumentException) { }
     }
 
     @Test fun vmessFieldsAndGrpcServiceName() {
         val body = Base64.getEncoder().encodeToString(
             ("{\"v\":\"2\",\"ps\":\"vm\",\"add\":\"h.example\"," +
-                "\"port\":\"443\",\"id\":\"uuid-1\",\"aid\":\"0\"," +
+                "\"port\":\"443\",\"id\":\"123e4567-e89b-12d3-a456-426614174000\",\"aid\":\"0\"," +
                 "\"net\":\"grpc\",\"type\":\"none\",\"host\":\"\"," +
                 "\"path\":\"svcname\",\"tls\":\"tls\"," +
                 "\"sni\":\"s.example\",\"alpn\":\"h2\"," +
@@ -202,12 +215,12 @@ class AuditFix2Test {
 
     @Test fun vmessAeadLink() {
         val c = ConfigParser.parseLink(
-            "vmess://uuid-9@h.example:443?security=tls&type=ws" +
+            "vmess://123e4567-e89b-12d3-a456-426614174000@h.example:443?security=tls&type=ws" +
                 "&path=%2Fws#ae")!!
         assertEquals(Protocol.VMESS, c.protocol)
-        assertEquals("uuid-9", c.params["id"])
+        assertEquals("123e4567-e89b-12d3-a456-426614174000", c.params["id"])
         val json = XrayConfigBuilder.build(c)
-        assertTrue(json.contains("\"id\": \"uuid-9\""))
+        assertTrue(json.contains("\"id\": \"123e4567-e89b-12d3-a456-426614174000\""))
         assertTrue(json.contains("wsSettings"))
     }
 
@@ -257,8 +270,8 @@ class AuditFix2Test {
         assertTrue(XrayConfigBuilder.build(t)
             .contains("\"password\": \"qp\""))
         val v = ConfigParser.parseLink(
-            "vless://h.example:443?id=uuid-q#x")!!
+            "vless://h.example:443?id=123e4567-e89b-12d3-a456-426614174000#x")!!
         assertTrue(XrayConfigBuilder.build(v)
-            .contains("\"id\": \"uuid-q\""))
+            .contains("\"id\": \"123e4567-e89b-12d3-a456-426614174000\""))
     }
 }

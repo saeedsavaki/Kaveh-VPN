@@ -32,8 +32,8 @@ class KavehControlsService : ControlsProviderService() {
             PendingIntent.FLAG_IMMUTABLE)
         val builder = Control.StatefulBuilder(CONTROL_ID, intent)
             .setTitle("Kaveh")
-            .setSubtitle(if (VpnState.connected) "Connected"
-                else "Disconnected")
+            .setSubtitle(VpnUiPush.widgetStatus(VpnState.phase,
+                VpnState.killSwitchHeld))
             .setDeviceType(DeviceTypes.TYPE_GENERIC_ON_OFF)
             .setStatus(Control.STATUS_OK)
             .setControlTemplate(StatelessTemplate(CONTROL_ID))

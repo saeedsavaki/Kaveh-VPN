@@ -173,9 +173,9 @@ class L2tpQuickModeTest {
             ByteArray(10), 0x11223344, ckyI))
     }
 
-    @Test fun msg1OffersLegacyTransformsAndFourNatTVids() {
+    @Test fun msg1OffersLegacyTransformsNatTAndDpdVids() {
         val (pkt, _) = L2tpClient.buildMainModeMsg1(ByteArray(8) { 1 })
-        // Walk top-level payloads: SA then 4 vendor IDs.
+        // Walk top-level payloads: SA then 5 vendor IDs (4 NAT-T flavours + DPD).
         val types = mutableListOf<Int>()
         var type = pkt[16].toInt() and 0xff
         var off = 28
@@ -186,7 +186,7 @@ class L2tpQuickModeTest {
             type = pkt[off].toInt() and 0xff
             off += len
         }
-        assertEquals(listOf(1, 13, 13, 13, 13), types)
+        assertEquals(listOf(1, 13, 13, 13, 13, 13), types)
         assertEquals(pkt.size, off)
         // 8 transforms in the proposal (byte: num,proto,spiSize,n)
         val saLen = ((pkt[30].toInt() and 0xff) shl 8) or
@@ -219,17 +219,17 @@ class L2tpQuickModeTest {
     }
 
     @Test fun fullConnectTestPolicy() {
-        assertTrue(TestPlan.isFullConnect(Protocol.L2TP))
-        assertTrue(TestPlan.isFullConnect(Protocol.SSTP))
+        assertFalse(TestPlan.isFullConnect(Protocol.L2TP)) // ping = IKE gate, no login (Saeid)
+        assertFalse(TestPlan.isFullConnect(Protocol.SSTP)) // ping = TLS gate, no login
         assertFalse(TestPlan.isFullConnect(Protocol.WIREGUARD))
         assertEquals(4, TestPlan.FULL_CONNECT_PARALLELISM)
         assertEquals(12_000, HandshakeTester
             .fullConnectTimeoutMs(1_500))
         assertEquals(20_000, HandshakeTester
             .fullConnectTimeoutMs(60_000))
-        assertEquals("اتصال کامل L2TP",
+        assertEquals("پینگ L2TP",
             HandshakeTester.testLabelFa(Protocol.L2TP))
-        assertEquals("اتصال کامل SSTP",
+        assertEquals("پینگ SSTP",
             HandshakeTester.testLabelFa(Protocol.SSTP))
     }
 

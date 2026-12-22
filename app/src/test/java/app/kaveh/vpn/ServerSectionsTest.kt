@@ -3,6 +3,7 @@ package app.kaveh.vpn
 import app.kaveh.vpn.core.Protocol
 import app.kaveh.vpn.core.ServerConfig
 import app.kaveh.vpn.core.ServerFilter
+import app.kaveh.vpn.core.ServerFilters
 import app.kaveh.vpn.core.ServerSections
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -23,13 +24,24 @@ class ServerSectionsTest {
         host = "example.com", port = 8388, group = "Manual")
     private val saeidList = (1..83).map { l2tp(it) } + ss
 
-    @Test fun allFilterSectionsBySourceNoAllHeader() {
+    @Test fun noAllChipAndDefaultIsLargestProtocol() {
+        // Saeid 2026-12-22: «بخش all کانفیگ پاک کن کلا».
+        val opts = ServerFilters.options(saeidList)
+        assertTrue(opts.none { it.label == "All" })
+        // Legacy saved ALL arrives as null -> largest protocol.
+        val resolved = ServerFilters.resolve(saeidList, null)
+        assertEquals(ServerFilter.ByProtocol(Protocol.L2TP), resolved)
         val sections = ServerSections.sections(
-            saeidList, ServerFilter.All, "")
-        assertEquals(listOf("PrivateVPN", "Manual"),
-            sections.map { it.name })
-        assertEquals(listOf(83, 1), sections.map { it.count })
-        assertTrue(sections.none { it.name == "All" })
+            saeidList, resolved, "")
+        assertEquals(listOf("PrivateVPN"), sections.map { it.name })
+        assertEquals(listOf(83), sections.map { it.count })
+        // A saved protocol that vanished falls back the same way;
+        // no configs resolves to null and shows no section.
+        assertEquals(resolved, ServerFilters.resolve(saeidList,
+            ServerFilter.ByProtocol(Protocol.VLESS)))
+        assertEquals(null, ServerFilters.resolve(emptyList(), null))
+        assertTrue(ServerSections.sections(
+            emptyList(), null, "").isEmpty())
     }
 
     @Test fun l2tpFilterOnlyPrivateVpnSection() {
@@ -50,8 +62,8 @@ class ServerSectionsTest {
     }
 
     @Test fun searchShrinksSectionCountAndCards() {
-        val sections = ServerSections.sections(
-            saeidList, ServerFilter.All, "srv-7")
+        val sections = ServerSections.sections(saeidList,
+            ServerFilter.ByProtocol(Protocol.L2TP), "srv-7")
         // srv-7 and srv-70..79 match the substring search.
         assertEquals(1, sections.size)
         assertEquals("PrivateVPN", sections[0].name)
@@ -65,8 +77,8 @@ class ServerSectionsTest {
             ServerConfig(id = "g$i", name = "gate$i",
                 protocol = Protocol.SSTP, host = "h$i.opengw.net",
                 port = 443, group = g) }
-        val sections = ServerSections.sections(
-            gate, ServerFilter.All, "")
+        val sections = ServerSections.sections(gate,
+            ServerFilter.ByProtocol(Protocol.SSTP), "")
         assertEquals(listOf("VPN Gate"), sections.map { it.name })
         assertEquals(3, sections[0].count)
     }
@@ -74,8 +86,9 @@ class ServerSectionsTest {
     @Test fun blankGroupIsManualAndSortByPingKeepsSection() {
         val a = ss.copy(id = "a", group = "", pingMs = 300)
         val b = ss.copy(id = "b", group = " ", pingMs = 100)
-        val sections = ServerSections.sections(
-            listOf(a, b), ServerFilter.All, "", sortByPing = true)
+        val sections = ServerSections.sections(listOf(a, b),
+            ServerFilter.ByProtocol(Protocol.SHADOWSOCKS), "",
+            sortByPing = true)
         assertEquals(listOf("Manual"), sections.map { it.name })
         assertEquals(listOf("b", "a"),
             sections[0].configs.map { it.id })

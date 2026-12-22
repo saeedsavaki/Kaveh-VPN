@@ -18,7 +18,7 @@ class AuditFixTest {
         val csv = "#HostName,IP,Score,Ping,Speed,CountryLong," +
             "CountryShort,OpenVPN_ConfigData_Base64\n" +
             "public-vpn-1,1.2.3.4,100,20,50000000,Japan,JP,$cfg\n" +
-            "public-vpn-2,5.6.7.8,90,10,80000000,Korea,KR,$cfg\n"
+            "public-vpn-2,5.6.7.8,90,10,80000000,Japan,JP,$cfg\n"
         val rows = VpnGate.parseCsv(csv)
         assertEquals(2, rows.size)
         for (tab in VpnGate.ORDER) {
@@ -114,10 +114,10 @@ class AuditFixTest {
             zip, maxEntryBytes = 100_000, maxTotalBytes = 30)
         assertEquals(listOf("small.ovpn"),
             totalCapped.map { it.first })
-        // Defaults are the audited 32 MB / 128 MB.
-        assertEquals(32 * 1024 * 1024,
+        // Defaults are the audited 4 MB / 64 MB.
+        assertEquals(4 * 1024 * 1024,
             ProviderImport.MAX_ZIP_ENTRY_BYTES)
-        assertEquals(128 * 1024 * 1024,
+        assertEquals(64 * 1024 * 1024,
             ProviderImport.MAX_ZIP_TOTAL_BYTES)
     }
 

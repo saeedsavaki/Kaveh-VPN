@@ -30,12 +30,30 @@ class TestPlanTest {
     }
 
     @Test fun earlyStopOnlyForConnectBest() {
-        assertTrue(TestPlan.shouldEarlyStop(15, 200, true))
+        assertTrue(TestPlan.shouldEarlyStop(10, 200, true))
         assertTrue(TestPlan.shouldEarlyStop(40, 350, true))
-        assertFalse(TestPlan.shouldEarlyStop(14, 200, true))
+        assertFalse(TestPlan.shouldEarlyStop(9, 200, true))
         assertFalse(TestPlan.shouldEarlyStop(40, 351, true))
         assertFalse(TestPlan.shouldEarlyStop(40, null, true))
         // Plain test-all never stops early (dead-cleanup).
         assertFalse(TestPlan.shouldEarlyStop(40, 100, false))
+    }
+
+    @Test fun connectBudgetStopsWithFreshAnswer() {
+        assertTrue(TestPlan.connectBudgetHit(6_000, 1, true))
+        assertFalse(TestPlan.connectBudgetHit(5_999, 1, true))
+        assertTrue(TestPlan.connectBudgetHit(60_000, 0, true)) // hard deadline even with no fresh answer
+        assertFalse(TestPlan.connectBudgetHit(60_000, 5, false))
+    }
+
+    @Test fun freshBestIgnoresStalePing() {
+        // Stale config has the lower (old) ping but did not
+        // answer in this sweep; the fresh answer must win.
+        val stale = cfg("stale", 50)
+        val fresh = cfg("fresh", 200)
+        assertEquals("fresh", TestPlan.pickFreshBest(
+            listOf(stale, fresh), setOf("fresh"))?.id)
+        assertEquals(null, TestPlan.pickFreshBest(
+            listOf(stale), emptySet()))
     }
 }

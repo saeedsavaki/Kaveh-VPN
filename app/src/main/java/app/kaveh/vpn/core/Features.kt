@@ -12,18 +12,111 @@ package app.kaveh.vpn.core
 // background ranking, shake-to-switch.
 
 object BestPicker {
-    /** Fastest healthy config: full-connection results outrank handshake
-     *  estimates; among same level, higher speed then lower ping wins. */
-    fun pickBest(configs: List<ServerConfig>): ServerConfig? =
-        configs.filter { (it.pingMs ?: -1) >= 0 }
-            .sortedWith(
-                compareByDescending<ServerConfig> { it.testLevel.ordinal }
-                    .thenByDescending {
-                        it.speedMbps?.takeIf { v -> v.isFinite() }
-                            ?: 0.0 }
-                    .thenBy { it.pingMs ?: Long.MAX_VALUE }
-            ).firstOrNull()
+    /**
+     * A result that proves real traffic crossed the server:
+     * a FULL_CONNECTION login (SSTP/OpenConnect) or a
+     * real-delay HTTPS measurement through the Xray core
+     * (recorded as HANDSHAKE, but it IS a full request).
+     * The old ranking sorted by testLevel first, so an SSTP
+     * full-login time of 4000ms always beat a VLESS
+     * real-delay of 120ms — the "best" server was simply
+     * whichever protocol had the grander label. Proven
+     * results now compare by ms directly; a bare handshake
+     * estimate (L2TP IKE gate, OpenVPN/WG probe — no login,
+     * no traffic) still ranks below every proven result,
+     * because its small ms proves much less.
+     */
+    fun isProven(c: ServerConfig): Boolean =
+        c.testLevel == TestLevel.FULL_CONNECTION ||
+            (c.testLevel == TestLevel.HANDSHAKE &&
+                RealDelay.isRealDelayProtocol(c.protocol))
 
+    /** Shared best-first ordering (BestPicker + GameMode). */
+    val bestFirst: Comparator<ServerConfig> =
+        compareByDescending<ServerConfig> { isProven(it) }
+            .thenBy { it.pingMs ?: Long.MAX_VALUE }
+
+    /** Fastest healthy config by the ordering above. */
+    fun pickBest(configs: List<ServerConfig>): ServerConfig? =
+        configs.filter { (it.pingMs ?: -1) >= 0 &&
+                it.params["test_error"] == null }
+            .sortedWith(bestFirst).firstOrNull()
+
+    /** Sticky tolerance (engineering reference: LxBox
+     *  urltest "fastest" tolerance, default 50ms;
+     *  reimplemented here, LxBox is GPL-3.0). */
+    const val STICKY_TOLERANCE_MS = 50L
+
+    /**
+     * Fastest, but sticky: the currently selected config
+     * keeps the win when it answered healthy, is in the
+     * same proof tier as the fastest, and is no more than
+     * [STICKY_TOLERANCE_MS] slower. Without this, every
+     * connect-best sweep could hop to a server 5ms faster
+     * on paper and a different exit IP in practice, which
+     * breaks sessions for no real gain. A dead, unproven-
+     * vs-proven, or clearly slower current config never
+     * sticks. This is selection at tap time only — no
+     * auto-switch while connected (Saeid removed that).
+     */
+    fun pickBestSticky(configs: List<ServerConfig>,
+                       currentId: String?): ServerConfig? {
+        val best = pickBest(configs) ?: return null
+        if (currentId == null || currentId == best.id)
+            return best
+        val current = configs.firstOrNull {
+            it.id == currentId &&
+                (it.pingMs ?: -1) >= 0 &&
+                it.params["test_error"] == null
+        } ?: return best
+        return if (isProven(current) == isProven(best) &&
+            (current.pingMs ?: Long.MAX_VALUE) <=
+                (best.pingMs ?: 0L) + STICKY_TOLERANCE_MS)
+            current else best
+    }
+}
+
+/**
+ * DNS resolver group (engineering reference: LxBox DNS
+ * groups / Shield DNS, reimplemented for the Xray DNS
+ * module; LxBox is GPL-3.0). The user may list up to four
+ * resolver IPs; Xray tries them in order, so one dead or
+ * filtered resolver no longer kills name resolution for
+ * the whole tunnel. Only resolvers the user typed are
+ * used — no silent extra provider is added, because that
+ * would send queries somewhere the user never chose.
+ */
+object DnsGroup {
+    const val MAX_SERVERS = 4
+
+    /** Valid resolver IPs from a free-form pref value
+     *  ("1.1.1.1, 1.0.0.1"), de-duplicated, capped.
+     *  Empty/garbage falls back to 1.1.1.1 so a bad pref
+     *  can never leave the tunnel without DNS. */
+    fun parse(raw: String?): List<String> {
+        val ips = raw.orEmpty()
+            .split(',', ';', ' ', '\t', '\n')
+            .map { it.trim() }
+            .filter { IpValidation.isValidIp(it) }
+            .distinct()
+            .take(MAX_SERVERS)
+        return ips.ifEmpty { listOf("1.1.1.1") }
+    }
+
+    /** Settings-field validation: every typed entry must be
+     *  a complete IP (a half-typed list is never saved),
+     *  at most [MAX_SERVERS] of them. */
+    fun isValid(raw: String): Boolean {
+        val parts = raw.split(',', ';', ' ', '\t', '\n')
+            .map { it.trim() }.filter { it.isNotEmpty() }
+        return parts.isNotEmpty() &&
+            parts.size <= MAX_SERVERS &&
+            parts.all { IpValidation.isValidIp(it) }
+    }
+
+    /** Canonical stored form. */
+    fun normalize(raw: String): String =
+        parse(raw).joinToString(", ")
 }
 
 // 2) Per-operator anti-filter profiles -----------------------------------
@@ -93,19 +186,32 @@ data class SubscriptionInfo(
 }
 
 object SubscriptionInfoParser {
-    /** Parse `subscription-userinfo: upload=..; download=..; total=..; expire=..` */
+    /** Parse `subscription-userinfo: upload=..; download=..; total=..; expire=..`
+     *  Panels vary: keys arrive capitalised, values as floats
+     *  ("1073741824.0"), and expire sometimes in milliseconds
+     *  (13 digits) instead of seconds — that read as expiry
+     *  in year 58000, so the low-traffic/expiry warning
+     *  never fired. All-unparseable = null, not a zero info
+     *  that looks like an empty subscription. */
     fun parse(header: String?): SubscriptionInfo? {
         if (header.isNullOrBlank()) return null
         val map = header.split(';').mapNotNull {
             val kv = it.trim().split('=', limit = 2)
-            if (kv.size == 2) kv[0].trim() to kv[1].trim().toLongOrNull() else null
+            if (kv.size != 2) return@mapNotNull null
+            val value = kv[1].trim().toDoubleOrNull()
+                ?.takeIf { v -> v.isFinite() } ?: return@mapNotNull null
+            kv[0].trim().lowercase() to value.toLong()
         }.toMap()
-        if (map.isEmpty()) return null
+        if (map.keys.none {
+                it in setOf("upload", "download", "total",
+                    "expire") }) return null
+        val expireRaw = (map["expire"] ?: 0).coerceAtLeast(0)
         return SubscriptionInfo(
             uploadBytes = (map["upload"] ?: 0).coerceAtLeast(0),
             downloadBytes = (map["download"] ?: 0).coerceAtLeast(0),
             totalBytes = (map["total"] ?: 0).coerceAtLeast(0),
-            expireEpochSec = (map["expire"] ?: 0).coerceAtLeast(0)
+            expireEpochSec = if (expireRaw > 100_000_000_000L)
+                expireRaw / 1000 else expireRaw
         )
     }
 }
@@ -233,14 +339,11 @@ object DeadCleanup {
 // (UI polls handshake/measureDelay in phase 2).
 
 object GameMode {
-    /** Lowest ping with stability preference: full-connection tested
-     *  first, then lowest ping. */
+    /** Lowest ping with stability preference: proven results
+     *  (real-delay HTTPS / full login, compared by ms
+     *  directly) before bare handshake estimates. */
     fun pickStable(configs: List<ServerConfig>): ServerConfig? =
-        configs.filter { it.pingMs != null }
-            .sortedWith(
-                compareByDescending<ServerConfig> { it.testLevel.ordinal }
-                    .thenBy { it.pingMs ?: Long.MAX_VALUE })
-            .firstOrNull()
+        BestPicker.pickBest(configs)
 }
 
 // 10) Connection sharing ---------------------------------------------------
@@ -312,11 +415,11 @@ object PowerEfficiency {
 
 object ShakeSwitch {
     const val DEFAULT_ENABLED = false
-    const val STRONG_SHAKE_G = 2.7f          // acceleration magnitude in g
-    const val SHAKE_WINDOW_MS = 1500L        // two shakes within this
+    const val STRONG_SHAKE_G = 1.8f          // gentle shake, two in a row (Saeid)
+    const val SHAKE_WINDOW_MS = 2000L        // two gentle shakes within this
 
     /** Pure detector: feed (timestampMs, gForce, screenOn) samples. */
-    class Detector {
+    class Detector(private val thresholdG: Float = STRONG_SHAKE_G) {
         private var firstShakeAt: Long? = null
         private var dipped = false
         /** Returns true exactly when second strong shake lands.
@@ -324,7 +427,7 @@ object ShakeSwitch {
          *  long shake (many strong samples) cannot count as two. */
         fun onSample(nowMs: Long, gForce: Float, screenOn: Boolean): Boolean {
             if (!screenOn) return false
-            if (gForce < STRONG_SHAKE_G) {
+            if (gForce < thresholdG) {
                 if (firstShakeAt != null) dipped = true
                 return false
             }
@@ -373,6 +476,14 @@ object IpValidation {
             (if (halves.size == 2) groups(halves[1]) else emptyList())
         if (halves.size == 1 && all.size != 8 &&
             !(all.size == 7 && isValidIpv4(all.last()))) return false
+        // With "::" the explicit groups must leave room for
+        // at least one compressed zero group (an IPv4 tail
+        // counts as two): "1:2::3:4:5:6:7:8" is 9 groups and
+        // was accepted, then handed to the core as a DNS
+        // upstream it refuses.
+        val effective = all.size +
+            if (all.lastOrNull()?.contains('.') == true) 1 else 0
+        if (halves.size == 2 && effective > 7) return false
         if (all.size > 8) return false
         return all.withIndex().all { (i, g) ->
             if (i == all.lastIndex && '.' in g) isValidIpv4(g)
@@ -394,14 +505,81 @@ object RankingMerge {
 
     fun isXrayFamily(p: Protocol): Boolean = p in XRAY_FAMILY
 
-    fun merge(cfg: ServerConfig, r: HandshakeResult): ServerConfig =
-        when {
+    fun merge(cfg: ServerConfig, r: HandshakeResult,
+              nowMs: Long = System.currentTimeMillis()):
+            ServerConfig = when {
             cfg.protocol in XRAY_FAMILY -> cfg
             r.infraError -> cfg
             r.ok -> cfg.copy(pingMs = r.ms,
+                params = cfg.params - "test_error" +
+                    ("last_tested_ms" to nowMs.toString()),
                 testLevel = TestLevel.HANDSHAKE)
-            cfg.testLevel == TestLevel.FULL_CONNECTION -> cfg
+            // A failed probe must not erase a full-connection
+            // result, but the card error still updates.
+            cfg.testLevel == TestLevel.FULL_CONNECTION -> cfg.copy(
+                params = cfg.params +
+                    ("test_error" to
+                        TestResultMerge.shortError(r.detail)) +
+                    ("last_tested_ms" to nowMs.toString()))
             else -> cfg.copy(pingMs = null,
+                params = cfg.params +
+                    ("test_error" to
+                        TestResultMerge.shortError(r.detail)) +
+                    ("last_tested_ms" to nowMs.toString()),
                 testLevel = TestLevel.NONE)
         }
+}
+
+/**
+ * Merge ONE test result onto the CURRENT config: only the
+ * test fields (ping / level / test_error / last_tested_ms)
+ * change, every other field (credentials, name, group, raw,
+ * usage) stays exactly as it is now. A config deleted while
+ * its test was running is never resurrected because callers
+ * map over the current list. An infra failure (our core, not
+ * the server) changes nothing and never marks the config
+ * dead. Full-connect protocols (SSTP/OpenConnect login)
+ * record FULL_CONNECTION, everything else HANDSHAKE.
+ */
+object TestResultMerge {
+    fun shortError(detail: String): String = when {
+        detail.contains("timed out", true) ||
+            detail.contains("timeout", true) ||
+            detail.contains("جواب نداد") ||
+            detail.contains("رد نشد") ||
+            detail.contains("not responding", true) -> "Timeout"
+        detail.contains("reject", true) ||
+            detail.contains("auth", true) ||
+            detail.contains("refused", true) ||
+            detail.contains("قبول نکرد") -> "Rejected"
+        else -> "Failed"
+    }
+
+    fun apply(current: ServerConfig, r: HandshakeResult,
+              nowMs: Long = System.currentTimeMillis()):
+            ServerConfig = when {
+        r.infraError -> current
+        r.ok -> current.copy(pingMs = r.ms,
+            params = current.params - "test_error" +
+                ("last_tested_ms" to nowMs.toString()),
+            testLevel = if (TestPlan.isFullConnect(
+                    current.protocol))
+                TestLevel.FULL_CONNECTION
+            else TestLevel.HANDSHAKE)
+        else -> current.copy(pingMs = null,
+            params = current.params +
+                ("test_error" to shortError(r.detail)) +
+                ("last_tested_ms" to nowMs.toString()),
+            testLevel = TestLevel.NONE)
+    }
+
+    /** Fresh = tested successfully within [maxAgeMs]. */
+    fun isFresh(c: ServerConfig, nowMs: Long,
+                maxAgeMs: Long = 30 * 60_000L): Boolean {
+        if (c.pingMs == null || c.params["test_error"] != null)
+            return false
+        val at = c.params["last_tested_ms"]?.toLongOrNull()
+            ?: return false
+        return nowMs - at in 0..maxAgeMs
+    }
 }

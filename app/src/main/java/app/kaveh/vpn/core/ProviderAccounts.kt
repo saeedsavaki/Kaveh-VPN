@@ -39,7 +39,14 @@ data class ProviderAccount(
 ) {
     fun remainingDays(nowMs: Long): Long? =
         if (expiryMs <= 0) null
-        else Math.floorDiv(expiryMs - nowMs, 86_400_000L)
+        else {
+            // Ceil: 12h left = 1 day, expiry day itself
+            // (timestamp at midnight, now afternoon) = 0,
+            // not -1 "finished" on the final day.
+            val diff = expiryMs - nowMs
+            if (diff >= 0) (diff + 86_399_999L) / 86_400_000L
+            else -((-diff) / 86_400_000L)
+        }
     fun isExpired(nowMs: Long): Boolean =
         health == "refused" || (expiryMs > 0 && expiryMs <= nowMs)
 }
@@ -52,6 +59,10 @@ object ProviderAccounts {
     private fun dec(s: String): String = try {
         String(Base64.getUrlDecoder().decode(s), Charsets.UTF_8)
     } catch (e: Exception) { "" }
+
+    private fun decOrNull(s: String): String? = try {
+        String(Base64.getUrlDecoder().decode(s), Charsets.UTF_8)
+    } catch (e: Exception) { null }
 
     fun serialize(a: ProviderAccount): String = listOf(
         enc(a.id), enc(a.providerId), enc(a.label), enc(a.username),
@@ -72,7 +83,19 @@ object ProviderAccounts {
             expirySource = dec(f.getOrNull(9) ?: ""),
             expiryCheckedMs = f.getOrNull(10)?.toLongOrNull() ?: 0,
             accessToken = dec(f.getOrNull(11) ?: ""))
-        return if (a.id.isBlank() || a.providerId.isBlank()) null else a
+        // A corrupt password field decoding to empty must
+        // not become a valid account with a blank password.
+        if (f[4].isNotBlank() && decOrNull(f[4]).isNullOrEmpty())
+            return null
+        if (a.id.isBlank() || a.providerId.isBlank() ||
+            a.username.isBlank() || a.password.isBlank())
+            return null
+        return a.copy(
+            health = if (a.health in setOf("ok", "refused"))
+                a.health else "",
+            expiryMs = a.expiryMs.coerceAtLeast(0),
+            addedAtMs = a.addedAtMs.coerceAtLeast(0),
+            expiryCheckedMs = a.expiryCheckedMs.coerceAtLeast(0))
     }
 
     fun serializeAll(list: List<ProviderAccount>): String =
@@ -80,7 +103,14 @@ object ProviderAccounts {
 
     fun deserializeAll(text: String): List<ProviderAccount> =
         text.lineSequence().filter { it.isNotBlank() }
-            .mapNotNull { deserialize(it) }.toList()
+            .mapNotNull { deserialize(it) }
+            // A duplicated storage line must not become two
+            // roster rows sharing one id (remove/upsert then
+            // hit both). First occurrence wins.
+            .distinctBy { it.id }
+            .distinctBy { it.providerId to
+                it.username.trim().lowercase() }
+            .toList()
 
     /** Active account id per provider, persisted separately. */
     fun encodeActive(active: Map<String, String>): String =
@@ -90,7 +120,7 @@ object ProviderAccounts {
         text.orEmpty().lineSequence().filter { it.contains('\t') }
             .associate {
                 dec(it.substringBefore('\t')) to dec(it.substringAfter('\t'))
-            }.filterKeys { it.isNotBlank() }
+            }.filter { it.key.isNotBlank() && it.value.isNotBlank() }
 
     /**
      * Add or refresh an account. Same provider+username = same
@@ -103,11 +133,20 @@ object ProviderAccounts {
         active: Map<String, String>,
         providerId: String, label: String,
         username: String, password: String, nowMs: Long,
-        accessToken: String = ""
+        accessToken: String = "",
+        /** Importing with this account makes it the active
+         *  one, so imported configs and the active account
+         *  never disagree. Plain save-for-later keeps the
+         *  current active account. */
+        activate: Boolean = false
     ): Pair<List<ProviderAccount>, Map<String, String>> {
         val user = username.trim()
+        // Username identity is case-insensitive (emails):
+        // "Alice@x" and "alice@x" are one account, not two
+        // roster rows fighting over the active slot.
         val existing = accounts.firstOrNull {
-            it.providerId == providerId && it.username == user
+            it.providerId == providerId &&
+                it.username.trim().equals(user, ignoreCase = true)
         }
         val account = if (existing != null) existing.copy(
             label = label.ifBlank { existing.label },
@@ -123,17 +162,26 @@ object ProviderAccounts {
                 else existing.expirySource,
             expiryCheckedMs = if (existing.expiryMs in 1..nowMs) 0
                 else existing.expiryCheckedMs,
-            accessToken = accessToken.ifBlank { existing.accessToken })
+            // The token field is authoritative: clearing it
+            // in the form really clears the stored token
+            // (it used to be impossible to remove).
+            accessToken = accessToken.trim())
         else ProviderAccount(
-            id = "$providerId-${nowMs}-${user.hashCode().toUInt()}",
+            // Random suffix: same-ms upserts of different
+            // users collided on provider+ms+hash alone.
+            id = "$providerId-${nowMs}-" +
+                "${user.hashCode().toUInt()}-" +
+                java.util.UUID.randomUUID().toString()
+                    .take(8),
             providerId = providerId,
-            label = label.ifBlank { user },
+            label = label.trim().ifBlank { user },
             username = user, password = password, addedAtMs = nowMs,
-            accessToken = accessToken)
+            accessToken = accessToken.trim())
         val next = if (existing != null)
             accounts.map { if (it.id == existing.id) account else it }
         else accounts + account
-        val nextActive = if (active[providerId] == null ||
+        val nextActive = if (activate ||
+            active[providerId] == null ||
             next.none { it.id == active[providerId] })
             active + (providerId to account.id) else active
         return next to nextActive
@@ -213,9 +261,12 @@ object ProviderAccounts {
 
     /**
      * Switch: rewrite credentials on this provider's imported
-     * configs (group == provider display name) that carry a
-     * username/password. Returns updated list + changed count.
-     * Configs of other providers/groups are untouched.
+     * configs that carry a username/password. Matching is by
+     * the provider id stamped in params at import time, NOT
+     * the group name (a renamed/shared group must not rewrite
+     * another provider's configs); legacy configs without the
+     * stamp fall back to the group name. Returns updated list
+     * + changed count.
      */
     fun applyToConfigs(
         configs: List<ServerConfig>, providerGroup: String,
@@ -223,15 +274,73 @@ object ProviderAccounts {
     ): Pair<List<ServerConfig>, Int> {
         var changed = 0
         val next = configs.map { c ->
-            if (c.group == providerGroup &&
+            val stamped = c.params["provider_id"]
+            val mine = if (!stamped.isNullOrBlank())
+                stamped == account.providerId
+            else c.group == providerGroup
+            // Credentials may live only in the raw link /
+            // profile (userinfo, auth-user-pass) with no
+            // username/password params: those configs were
+            // skipped and kept dialing the old account.
+            val rawCreds = c.raw.contains("://") &&
+                Regex("://[^/@\\s]+@").containsMatchIn(c.raw) ||
+                c.raw.lineSequence().any {
+                    it.trim().startsWith("auth-user-pass") }
+            if (mine &&
                 (c.params.containsKey("username") ||
-                    c.params.containsKey("password"))) {
-                changed++
-                c.copy(params = c.params + mapOf(
-                    "username" to account.username,
-                    "password" to account.password))
+                    c.params.containsKey("password") ||
+                    rawCreds)) {
+                fun pct(v: String) = java.net.URLEncoder
+                    .encode(v, "UTF-8").replace("+", "%20")
+                val rawSame = !rawCreds || c.raw.contains(
+                    "://" + pct(account.username) + ":" +
+                        pct(account.password) + "@")
+                val sameCreds =
+                    c.params["username"] == account.username &&
+                    c.params["password"] == account.password &&
+                    rawSame
+                if (!sameCreds) changed++
+                // New credentials = old ping/verdict is void.
+                val cleaned = if (sameCreds) c.params
+                    else c.params - "test_error" -
+                        "last_tested_ms"
+                val newRaw = if (sameCreds) c.raw else
+                    Regex("(://)[^/@\\s]+@").replace(c.raw) {
+                        it.groupValues[1] +
+                            pct(account.username) + ":" +
+                            pct(account.password) + "@" }
+                c.copy(
+                    raw = newRaw,
+                    pingMs = if (sameCreds) c.pingMs else null,
+                    speedMbps = if (sameCreds) c.speedMbps
+                        else null,
+                    params = cleaned + mapOf(
+                        "username" to account.username,
+                        "password" to account.password,
+                        "provider_id" to account.providerId))
             } else c
         }
         return next to changed
+    }
+
+    /**
+     * If the active account of [providerId] is expired/refused
+     * and a healthy spare exists, switch to it. Returns the
+     * new active map + the spare switched to (null = no
+     * switch). Used by the automatic expiry check; there is
+     * no manual "finished" button anymore.
+     */
+    fun autoSwitchIfActiveDead(
+        accounts: List<ProviderAccount>,
+        active: Map<String, String>, providerId: String,
+        nowMs: Long = System.currentTimeMillis()
+    ): Pair<Map<String, String>, ProviderAccount?> {
+        val current = accounts.firstOrNull {
+            it.id == active[providerId] &&
+                it.providerId == providerId } ?: return active to null
+        if (!current.isExpired(nowMs)) return active to null
+        val spare = spares(accounts, active, providerId, nowMs)
+            .firstOrNull() ?: return active to null
+        return (active + (providerId to spare.id)) to spare
     }
 }

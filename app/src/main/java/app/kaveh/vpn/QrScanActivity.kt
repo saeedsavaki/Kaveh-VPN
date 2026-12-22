@@ -37,7 +37,20 @@ class QrScanActivity : Activity() {
     private var thread: HandlerThread? = null
     private var handler: Handler? = null
     @Volatile private var done = false
+    @Volatile private var paused = false
     private var lastDecodeMs = 0L
+    /** Guards camera/session/reader/thread/surface state:
+     *  open/configure/disconnect callbacks arrive on the
+     *  camera handler thread while onPause/onResume run on
+     *  the main thread, and the check-then-act guards raced
+     *  (pause during open leaked the device; a stale
+     *  onConfigured installed a session after close). */
+    private val cameraLock = Any()
+    /** Bumped on every close; callbacks captured with an old
+     *  generation must release what they were handed and
+     *  touch nothing. */
+    @Volatile private var cameraGen = 0
+    private var previewSurface: Surface? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -70,7 +83,16 @@ class QrScanActivity : Activity() {
                 override fun onSurfaceTextureSizeChanged(
                     st: android.graphics.SurfaceTexture, w: Int, h: Int) {}
                 override fun onSurfaceTextureDestroyed(
-                    st: android.graphics.SurfaceTexture) = true
+                    st: android.graphics.SurfaceTexture): Boolean {
+                    // We own the texture: close the camera
+                    // against it, release it ourselves and
+                    // return false. Returning true left the
+                    // SurfaceTexture (and the preview Surface
+                    // wrapping it) unreleased.
+                    closeCamera()
+                    try { st.release() } catch (e: Exception) { }
+                    return false
+                }
                 override fun onSurfaceTextureUpdated(
                     st: android.graphics.SurfaceTexture) {}
             }
@@ -88,20 +110,46 @@ class QrScanActivity : Activity() {
     }
 
     private fun startCamera(preview: TextureView) {
-        // Guard thread too: permission grant + surface-available
-        // both call this and leaked a thread/reader pair.
-        if (camera != null || thread != null ||
-            !preview.isAvailable) return
-        thread = HandlerThread("qr").also { it.start() }
-        handler = Handler(thread!!.looper)
+        val gen: Int
+        synchronized(cameraLock) {
+            // Guard thread too: permission grant +
+            // surface-available both call this and leaked a
+            // thread/reader pair. Under the lock so a
+            // concurrent closeCamera cannot interleave.
+            if (camera != null || thread != null ||
+                paused || done || !preview.isAvailable) return
+            gen = cameraGen
+            thread = HandlerThread("qr").also { it.start() }
+            handler = Handler(thread!!.looper)
+        }
         val manager = getSystemService(CameraManager::class.java)
-        val camId = manager.cameraIdList.firstOrNull { id ->
-            manager.getCameraCharacteristics(id)
-                .get(CameraCharacteristics.LENS_FACING) ==
-                CameraCharacteristics.LENS_FACING_BACK
-        } ?: manager.cameraIdList.firstOrNull() ?: return
-        reader = ImageReader.newInstance(1280, 720, ImageFormat.YUV_420_888, 2)
-        reader!!.setOnImageAvailableListener({ r ->
+        val camId = try {
+            manager?.cameraIdList?.firstOrNull { id ->
+                manager.getCameraCharacteristics(id)
+                    .get(CameraCharacteristics.LENS_FACING) ==
+                    CameraCharacteristics.LENS_FACING_BACK
+            } ?: manager?.cameraIdList?.firstOrNull()
+        } catch (e: Exception) { null }
+        if (manager == null || camId == null) {
+            // Clean up the thread just started: leaving it
+            // non-null blocked every retry (guard above) and
+            // leaked it until onPause.
+            closeCamera()
+            if (!paused && !done) {
+                setResult(RESULT_CANCELED); finish()
+            }
+            return
+        }
+        val newReader = ImageReader.newInstance(
+            1280, 720, ImageFormat.YUV_420_888, 2)
+        synchronized(cameraLock) {
+            if (gen != cameraGen || paused || done) {
+                try { newReader.close() } catch (e: Exception) { }
+                return
+            }
+            reader = newReader
+        }
+        newReader.setOnImageAvailableListener({ r ->
             val image = r.acquireLatestImage() ?: return@setOnImageAvailableListener
             try {
                 val now = System.currentTimeMillis()
@@ -121,62 +169,172 @@ class QrScanActivity : Activity() {
         try {
             manager.openCamera(camId, object : CameraDevice.StateCallback() {
                 override fun onOpened(device: CameraDevice) {
-                    if (done || isFinishing) {
-                        device.close(); return
+                    // Pause/close during open: this callback
+                    // is stale — release the device it was
+                    // handed, install nothing.
+                    synchronized(cameraLock) {
+                        if (done || isFinishing || paused ||
+                                gen != cameraGen) {
+                            try { device.close() }
+                            catch (e: Exception) { }
+                            return
+                        }
+                        camera = device
                     }
-                    camera = device
-                    val st = preview.surfaceTexture ?: return
+                    val st = preview.surfaceTexture
+                    val readerSurface = synchronized(cameraLock) {
+                        reader?.surface }
+                    if (st == null || readerSurface == null) {
+                        // No surface: release everything so a
+                        // later surface/resume can retry,
+                        // instead of a black preview with the
+                        // camera held open.
+                        closeCamera(); return
+                    }
                     st.setDefaultBufferSize(1280, 720)
-                    val surfaces = listOf(Surface(st), reader!!.surface)
+                    val previewSurf = Surface(st)
+                    synchronized(cameraLock) {
+                        if (gen != cameraGen || paused) {
+                            try { previewSurf.release() }
+                            catch (e: Exception) { }
+                            return
+                        }
+                        // Owned by us; released in
+                        // closeCamera (it used to leak).
+                        previewSurface = previewSurf
+                    }
+                    val surfaces = listOf(previewSurf, readerSurface)
                     device.createCaptureSession(surfaces,
                         object : CameraCaptureSession.StateCallback() {
                             override fun onConfigured(s: CameraCaptureSession) {
-                                session = s
-                                val req = device.createCaptureRequest(
-                                    CameraDevice.TEMPLATE_PREVIEW).apply {
-                                    surfaces.forEach { addTarget(it) }
-                                    set(CaptureRequest.CONTROL_AF_MODE,
-                                        CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                                synchronized(cameraLock) {
+                                    if (gen != cameraGen ||
+                                            paused || done) {
+                                        try { s.close() }
+                                        catch (e: Exception) { }
+                                        return
+                                    }
+                                    session = s
                                 }
-                                s.setRepeatingRequest(req.build(), null, handler)
+                                try {
+                                    val req = device
+                                        .createCaptureRequest(
+                                            CameraDevice
+                                                .TEMPLATE_PREVIEW)
+                                        .apply {
+                                            surfaces.forEach {
+                                                addTarget(it) }
+                                            set(CaptureRequest
+                                                    .CONTROL_AF_MODE,
+                                                CaptureRequest
+                                                    .CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                                        }
+                                    s.setRepeatingRequest(
+                                        req.build(), null, handler)
+                                } catch (e: Exception) {
+                                    // Session/device closed
+                                    // under us (pause race).
+                                    if (gen == cameraGen &&
+                                            !paused && !done)
+                                        closeCamera()
+                                }
                             }
                             override fun onConfigureFailed(
-                                s: CameraCaptureSession) {}
+                                s: CameraCaptureSession) {
+                                // Black preview forever was the
+                                // old outcome; fail honestly.
+                                closeCamera()
+                                if (!paused && !done)
+                                    runOnUiThread {
+                                        setResult(RESULT_CANCELED)
+                                        finish()
+                                    }
+                            }
                         }, handler)
                 }
                 override fun onDisconnected(device: CameraDevice) {
-                    device.close(); camera = null
+                    device.close()
+                    // Full cleanup: leaving session/reader/
+                    // thread alive blocked startCamera's
+                    // guard on resume (permanent black).
+                    // Paused = our own onPause close, not a
+                    // reason to finish the activity.
+                    val wasPaused = paused
+                    closeCamera()
+                    if (!wasPaused && !done)
+                        runOnUiThread {
+                            setResult(RESULT_CANCELED); finish()
+                        }
                 }
                 override fun onError(device: CameraDevice, error: Int) {
-                    device.close(); camera = null
+                    device.close()
+                    val wasPaused = paused
+                    closeCamera()
+                    if (!wasPaused && !done)
+                        runOnUiThread {
+                            setResult(RESULT_CANCELED); finish()
+                        }
                 }
             }, handler)
-        } catch (e: SecurityException) {
-            setResult(RESULT_CANCELED); finish()
+        } catch (e: Exception) {
+            // SecurityException / CameraAccessException /
+            // IllegalArgumentException: fail honestly with
+            // cleanup instead of crashing or black preview.
+            closeCamera()
+            if (!paused && !done) {
+                setResult(RESULT_CANCELED); finish()
+            }
         }
     }
 
     private fun decode(image: android.media.Image): String? {
-        if (image.planes.isEmpty()) return null
-        val plane = image.planes[0]
-        if (plane.rowStride < image.width) return null
-        val buffer = plane.buffer
-        val data = ByteArray(buffer.remaining())
-        buffer.get(data)
-        val source = PlanarYUVLuminanceSource(
-            data, plane.rowStride, image.height, 0, 0,
-            image.width, image.height, false)
-        val bitmap = BinaryBitmap(HybridBinarizer(source))
-        val hints = EnumMap<DecodeHintType, Any>(DecodeHintType::class.java)
-        hints[DecodeHintType.POSSIBLE_FORMATS] = listOf(BarcodeFormat.QR_CODE)
-        hints[DecodeHintType.TRY_HARDER] = true
+        // Whole decode guarded: PlanarYUVLuminanceSource
+        // throws when rowStride padding makes
+        // dataWidth*dataHeight exceed the buffer, and an
+        // exception on the camera handler thread crashed
+        // the app instead of skipping one frame.
         return try {
+            if (image.planes.isEmpty()) return null
+            val plane = image.planes[0]
+            if (plane.rowStride < image.width) return null
+            val buffer = plane.buffer
+            val data = ByteArray(buffer.remaining())
+            buffer.get(data)
+            if (plane.rowStride.toLong() * image.height >
+                    data.size) return null
+            val source = PlanarYUVLuminanceSource(
+                data, plane.rowStride, image.height, 0, 0,
+                image.width, image.height, false)
+            val bitmap = BinaryBitmap(HybridBinarizer(source))
+            val hints = EnumMap<DecodeHintType, Any>(
+                DecodeHintType::class.java)
+            hints[DecodeHintType.POSSIBLE_FORMATS] =
+                listOf(BarcodeFormat.QR_CODE)
+            hints[DecodeHintType.TRY_HARDER] = true
             MultiFormatReader().decode(bitmap, hints).text
         } catch (e: Exception) { null }
     }
 
+    private fun closeCamera() {
+        synchronized(cameraLock) {
+            // Invalidate every in-flight open/configure
+            // callback first; they release what they hold.
+            cameraGen++
+            try { session?.close() } catch (e: Exception) { }
+            try { camera?.close() } catch (e: Exception) { }
+            try { reader?.close() } catch (e: Exception) { }
+            try { previewSurface?.release() }
+            catch (e: Exception) { }
+            camera = null; session = null; reader = null
+            previewSurface = null
+            handler = null
+            thread?.quitSafely(); thread = null
+        }
+    }
+
     override fun onResume() {
         super.onResume()
+        paused = false
         // Camera was released in onPause; restart on return
         // instead of a permanent black preview.
         if (!done && checkSelfPermission(
@@ -187,11 +345,8 @@ class QrScanActivity : Activity() {
 
     override fun onPause() {
         super.onPause()
-        try { session?.close() } catch (e: Exception) { }
-        try { camera?.close() } catch (e: Exception) { }
-        try { reader?.close() } catch (e: Exception) { }
-        camera = null; session = null; reader = null; handler = null
-        thread?.quitSafely(); thread = null
+        paused = true
+        closeCamera()
     }
 
     companion object { const val EXTRA_QR_TEXT = "qr_text" }

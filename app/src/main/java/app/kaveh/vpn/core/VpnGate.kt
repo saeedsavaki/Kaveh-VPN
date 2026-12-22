@@ -46,16 +46,40 @@ object VpnGate {
     /** Online endpoints in try order: url to budgetMs. HTTPS
      *  mirrors first, then official HTTPS, official HTTP last
      *  (before the offline snapshot in [fetchCsv]). */
+    // Shorter total budget (was 46s of serial waiting before
+    // the snapshot): a dead mirror must not hold the screen.
     val ENDPOINTS: List<Pair<String, Long>> = listOf(
         "https://cdn.jsdelivr.net/gh/GeorgeXie2333/" +
-            "vpngate-list-mirror@latest/data/vpngate.csv" to 10000L,
+            "vpngate-list-mirror@latest/data/vpngate.csv" to 6000L,
         "https://fastly.jsdelivr.net/gh/GeorgeXie2333/" +
-            "vpngate-list-mirror@latest/data/vpngate.csv" to 8000L,
+            "vpngate-list-mirror@latest/data/vpngate.csv" to 5000L,
         "https://gcore.jsdelivr.net/gh/GeorgeXie2333/" +
-            "vpngate-list-mirror@latest/data/vpngate.csv" to 8000L,
-        HTTPS_URL to 8000L,
-        HTTP_URL to 12000L,
+            "vpngate-list-mirror@latest/data/vpngate.csv" to 5000L,
+        HTTPS_URL to 5000L,
+        HTTP_URL to 8000L,
     )
+
+    /** Japan-only list: an online answer is accepted by its
+     *  JP row count, not its total. A mirror full of other
+     *  countries used to pass the old >=10 total check and
+     *  then show an empty Japan list. */
+    const val MIN_JP_ROWS = 10
+    fun jpCount(rows: List<Row>): Int =
+        rows.count { it.countryCode == "JP" }
+    /** Accept a remote list only if it is really VPN Gate
+     *  data: enough JP rows AND most of them carry a real
+     *  OpenVPN profile (remote line). A stale/hijacked mirror
+     *  serving hostnames without profiles is rejected and
+     *  the next endpoint / snapshot wins. (Mirror freshness
+     *  itself cannot be proven from the CSV — it carries no
+     *  date — so shape validation is the honest check.) */
+    fun isAcceptable(rows: List<Row>): Boolean {
+        val jp = rows.filter { it.countryCode == "JP" }
+        if (jp.size < MIN_JP_ROWS) return false
+        val withProfile = jp.count {
+            it.openVpnConfig.contains("remote ") }
+        return withProfile * 2 >= jp.size
+    }
 
     fun isListUrl(url: String): Boolean =
         url == HTTPS_URL || url == HTTP_URL
@@ -65,30 +89,92 @@ object VpnGate {
         val speedBps: Long, val countryCode: String,
         val openVpnConfig: String,
         val snapshotDate: String = "",
+        // VPN Gate's own reported numbers (Tunnelix-style
+        // sorting); never shown as this phone's ping.
+        val score: Long = 0, val sessions: Long = 0,
+        val users: Long = 0,
     )
+
+    enum class Sort(val label: String) {
+        SPEED("Speed"), PING("Ping"), SCORE("Score"),
+        USERS("Users"), SESSIONS("Sessions")
+    }
 
     /**
      * CSV text + source label ("online:<host>" or
      * "snapshot-2026-12-21"). Never empty: the snapshot is the
      * last resort. Blocking, IO.
      */
+    // Shared in-flight fetch: concurrent callers (double
+    // tap / re-entry racing the first load) JOIN the same
+    // sweep and get its real result, instead of the second
+    // caller being handed the stale snapshot while the
+    // fresh list was already on its way.
+    private val fetchLock = Any()
+    @Volatile private var inFlight:
+        java.util.concurrent.CompletableFuture<
+            Pair<String, String>>? = null
+
     fun fetchCsv(): Pair<String, String> {
-        for ((url, budget) in ENDPOINTS) {
-            val r = ResilientFetch.fetchOnline(
-                url, timeoutMs = 9000,
-                allowCleartextIpFallback = url == HTTP_URL,
-                budgetMs = budget)
-            val csv = if (r.ok) r.text() else null
-            // Validate before accepting: a block page or broken
-            // mirror must not replace the snapshot with garbage.
-            if (csv != null && parseCsv(csv).size >= 10) {
-                val host = try {
-                    java.net.URL(url).host
-                } catch (e: Exception) { url }
-                return csv to "online:$host"
+        val (future, owner) = synchronized(fetchLock) {
+            val existing = inFlight
+            if (existing != null && !existing.isDone)
+                existing to false
+            else {
+                val f = java.util.concurrent
+                    .CompletableFuture<Pair<String, String>>()
+                inFlight = f
+                f to true
             }
         }
-        return snapshotCsv() to "snapshot-$SNAPSHOT_DATE"
+        if (!owner) {
+            return try {
+                future.get(60,
+                    java.util.concurrent.TimeUnit.SECONDS)
+            } catch (e: Exception) {
+                snapshotCsv() to "snapshot-$SNAPSHOT_DATE"
+            }
+        }
+        try {
+            val result = fetchCsvOnline()
+            future.complete(result)
+            return result
+        } catch (e: Exception) {
+            val fallback = snapshotCsv() to
+                "snapshot-$SNAPSHOT_DATE"
+            future.complete(fallback)
+            return fallback
+        } finally {
+            synchronized(fetchLock) {
+                if (inFlight === future) inFlight = null
+            }
+        }
+    }
+
+    private fun fetchCsvOnline(): Pair<String, String> {
+        run {
+            for ((url, budget) in ENDPOINTS) {
+                val csv = try {
+                    val r = ResilientFetch.fetchOnline(
+                        url, timeoutMs = minOf(6000L, budget).toInt(),
+                        allowCleartextIpFallback = url == HTTP_URL,
+                        budgetMs = budget,
+                        maxBytes = 5 * 1024 * 1024)
+                    if (r.ok) r.text() else null
+                } catch (e: Exception) { null }
+                // Validate before accepting: a block page or
+                // broken mirror must not replace the snapshot
+                // with garbage, and acceptance is by JP count
+                // (the list is Japan-only).
+                if (csv != null && isAcceptable(parseCsv(csv))) {
+                    val host = try {
+                        java.net.URL(url).host
+                    } catch (e: Exception) { url }
+                    return csv to "online:$host"
+                }
+            }
+            return snapshotCsv() to "snapshot-$SNAPSHOT_DATE"
+        }
     }
 
     fun parseCsv(csv: String): List<Row> {
@@ -110,8 +196,13 @@ object VpnGate {
         val iScore = idx("Score")
         val iPing = idx("Ping"); val iSpeed = idx("Speed")
         val iCc = idx("CountryShort"); val iCfg = idx("OpenVPN_ConfigData_Base64")
+        val iSessions = idx("NumVpnSessions")
+        val iUsers = idx("TotalUsers")
         if (iHost < 0 || iIp < 0 || iCfg < 0) return emptyList()
-        return lines.drop(1).mapNotNull { line ->
+        // Scan wide, cap after filtering: take(1000) before
+        // the JP filter lost every JP row when the first
+        // 1000 rows were other countries.
+        val parsed = lines.drop(1).take(5000).mapNotNull { line ->
             val f = splitCsv(line)
             if (f.size <= maxOf(iHost, iIp, iCfg)) return@mapNotNull null
             // Strict row validation: a mirror/block page must not
@@ -127,12 +218,21 @@ object VpnGate {
             // unknown ping: that is "unknown", not a reason to
             // drop the server, so out-of-range values become
             // null/0 (sorted last) instead of being trusted.
-            val pingRaw = f.getOrNull(iPing)?.trim()?.toLongOrNull()
-            if (iPing >= 0 && (pingRaw == null || pingRaw < 0))
+            // Blank ping/speed = unknown, not a corrupt row:
+            // snapshotCsv writes "" for unknown ping, and the
+            // old check dropped those snapshot servers on the
+            // round-trip. Non-blank garbage still drops.
+            val pingText = f.getOrNull(iPing)?.trim().orEmpty()
+            val pingRaw = pingText.toLongOrNull()
+            if (iPing >= 0 && pingText.isNotEmpty() &&
+                (pingRaw == null || pingRaw < 0))
                 return@mapNotNull null
-            val ping = pingRaw?.takeIf { it in 0..10_000L }
-            val speedRaw = f.getOrNull(iSpeed)?.trim()?.toLongOrNull()
-            if (iSpeed >= 0 && (speedRaw == null || speedRaw < 0))
+            // Ping 0 is unknown, not instant.
+            val ping = pingRaw?.takeIf { it in 1..10_000L }
+            val speedText = f.getOrNull(iSpeed)?.trim().orEmpty()
+            val speedRaw = speedText.toLongOrNull()
+            if (iSpeed >= 0 && speedText.isNotEmpty() &&
+                (speedRaw == null || speedRaw < 0))
                 return@mapNotNull null
             val speed = speedRaw?.takeIf {
                 it in 0..10_000_000_000L }
@@ -140,37 +240,72 @@ object VpnGate {
             if (iScore >= 0 &&
                 (score == null || score !in 0..100_000_000L))
                 return@mapNotNull null
+            if (f[iCfg].length > 200_000)
+                return@mapNotNull null
             val cfg = try {
                 String(Base64.getDecoder().decode(f[iCfg].trim()),
                     Charsets.UTF_8)
             } catch (e: Exception) { "" }
+            // Decoded profile byte cap (b64 cap alone
+            // allowed ~150KB profiles per row).
+            if (cfg.length > 65_536) return@mapNotNull null
             Row(
                 hostName = f[iHost].trim(), ip = f[iIp].trim(),
                 pingMs = ping,
                 speedBps = speed ?: 0,
                 countryCode = cc,
                 openVpnConfig = cfg,
-                snapshotDate = snapshotDate
+                snapshotDate = snapshotDate,
+                score = score ?: 0,
+                // Sane caps like score: a hijacked mirror
+                // could otherwise pin a fake server first in
+                // Users/Sessions sort with Long.MAX_VALUE.
+                sessions = f.getOrNull(iSessions)?.trim()
+                    ?.toLongOrNull()
+                    ?.coerceIn(0L, 100_000_000L) ?: 0,
+                users = f.getOrNull(iUsers)?.trim()
+                    ?.toLongOrNull()
+                    ?.coerceIn(0L, 100_000_000L) ?: 0
             )
         }.filter {
-            // Hostname comes from a remote CSV and is interpolated
-            // into a DDNS host: accept only a plain label.
+            // Hostname comes from a remote CSV and is
+            // interpolated into a DDNS host: plain label
+            // only. IP must be PUBLIC: a mirror/MITM row
+            // pointing OpenVPN at 127.0.0.1 / LAN is dropped.
             Regex("^[A-Za-z0-9][A-Za-z0-9-]{0,62}$")
                 .matches(it.hostName) &&
-                IpValidation.isValidIpv4(it.ip)
+                ResilientFetch.isPublicIpv4(it.ip)
         }.distinctBy { it.hostName.lowercase() }
+        // Cap after filtering, JP rows first-class: keep
+        // up to 1000 JP + 1000 others, original order.
+        var jpKept = 0; var otherKept = 0
+        return parsed.filter {
+            if (it.countryCode == "JP") ++jpKept <= 1000
+            else ++otherKept <= 1000
+        }
     }
 
-    /** Minimal CSV split honoring double quotes. */
+    /** Minimal CSV split honoring double quotes, including
+     *  the "" escape inside a quoted field (the old toggle
+     *  silently ate the quote characters). */
     internal fun splitCsv(line: String): List<String> {
         val out = mutableListOf<String>(); val sb = StringBuilder()
         var inQ = false
-        for (ch in line) {
+        var i = 0
+        while (i < line.length) {
+            val ch = line[i]
             when {
+                ch == '"' && inQ && i + 1 < line.length &&
+                    line[i + 1] == '"' -> {
+                    sb.append('"'); i++
+                }
                 ch == '"' -> inQ = !inQ
-                ch == ',' && !inQ -> { out += sb.toString(); sb.clear() }
+                ch == ',' && !inQ -> {
+                    out += sb.toString(); sb.clear()
+                }
                 else -> sb.append(ch)
             }
+            i++
         }
         out += sb.toString()
         return out
@@ -186,15 +321,48 @@ object VpnGate {
      * from CSV, split by its proto line into UDP/TCP tabs.
      */
     fun configsFor(rows: List<Row>, tab: String,
-                   limit: Int = 50): List<ServerConfig> {
-        val sorted = rows.sortedBy { it.pingMs ?: Long.MAX_VALUE }
-        fun snap(r: Row): Map<String, String> =
-            if (r.snapshotDate.isBlank()) emptyMap()
-            else mapOf("snapshot" to r.snapshotDate)
+                   limit: Int = 50,
+                   sort: Sort = Sort.PING): List<ServerConfig> {
+        // Japan only (Saeid 2026-12-22: other countries
+        // are not good).
+        val jpRows = rows.filter { it.countryCode == "JP" &&
+            ResilientFetch.isPublicIpv4(it.ip) }
+        // Secondary key is always ping: snapshot rows carry
+        // score/users/sessions = 0 (not in the bundled asset),
+        // so sorting by those used to be a no-op in arbitrary
+        // asset order. All-zero now falls back to ping order,
+        // and real values still win first.
+        val byPing = compareBy<Row> { it.pingMs ?: Long.MAX_VALUE }
+        val sorted = when (sort) {
+            Sort.SPEED -> jpRows.sortedWith(
+                compareByDescending<Row> { it.speedBps }.then(byPing))
+            Sort.PING -> jpRows.sortedWith(byPing)
+            Sort.SCORE -> jpRows.sortedWith(
+                compareByDescending<Row> { it.score }.then(byPing))
+            Sort.USERS -> jpRows.sortedWith(
+                compareByDescending<Row> { it.users }.then(byPing))
+            Sort.SESSIONS -> jpRows.sortedWith(
+                compareByDescending<Row> { it.sessions }.then(byPing))
+        }
+        // Zero/unknown gate numbers are omitted, never shown
+        // as a real "0" (snapshot score/users/sessions).
+        fun snap(r: Row): Map<String, String> {
+            val m = mutableMapOf<String, String>()
+            if (r.snapshotDate.isNotBlank())
+                m["snapshot"] = r.snapshotDate
+            val mbps = r.speedBps / 1_000_000
+            if (mbps > 0) m["gate_speed"] = mbps.toString()
+            r.pingMs?.let { m["gate_ping"] = it.toString() }
+            if (r.score > 0) m["gate_score"] = r.score.toString()
+            if (r.users > 0) m["gate_users"] = r.users.toString()
+            if (r.sessions > 0)
+                m["gate_sessions"] = r.sessions.toString()
+            return m
+        }
         return when (tab) {
             "SSTP" -> sorted.take(limit).map { r ->
                 ServerConfig(
-                    id = "vpngate-sstp-${r.hostName}",
+                    id = "vpngate-sstp-tcp-${r.hostName}.opengw.net-443",
                     name = r.hostName, protocol = Protocol.SSTP,
                     host = "${r.hostName}.opengw.net", port = 443,
                     group = "VPN Gate", city = r.hostName,
@@ -206,7 +374,7 @@ object VpnGate {
             }
             "L2TP" -> sorted.take(limit).map { r ->
                 ServerConfig(
-                    id = "vpngate-l2tp-${r.hostName}",
+                    id = "vpngate-l2tp-udp-${r.hostName}.opengw.net-1701",
                     name = r.hostName, protocol = Protocol.L2TP,
                     host = "${r.hostName}.opengw.net", port = 1701,
                     group = "VPN Gate", city = r.hostName,
@@ -222,10 +390,21 @@ object VpnGate {
                     val parsed = ConfigParser.parseOvpn(
                         r.openVpnConfig, "VPN Gate", r.hostName)
                         ?: return@mapNotNull null
+                    // Bind remote to the row: a compromised
+                    // mirror / cleartext MITM could point a
+                    // "JP" profile at an arbitrary attacker
+                    // IP while the card shows the JP host.
+                    val remoteOk = parsed.host == r.ip ||
+                        parsed.host.equals(
+                            "${r.hostName}.opengw.net", true) ||
+                        parsed.host.equals(r.hostName, true)
+                    if (!remoteOk) return@mapNotNull null
                     val isTcp = parsed.params["transport"] == "tcp"
                     if (isTcp != wantTcp) return@mapNotNull null
                     parsed.copy(
-                        id = "vpngate-ovpn-${r.hostName}-${parsed.port}",
+                        id = "vpngate-openvpn-" +
+                            "${if (isTcp) "tcp" else "udp"}-" +
+                            "${parsed.host}-${parsed.port}",
                         city = r.hostName, countryCode = r.countryCode,
                         params = parsed.params + mapOf(
                             "username" to "vpn",
@@ -250,9 +429,21 @@ object VpnGate {
     @Volatile private var snapshotCache: List<Row>? = null
 
     fun initFromAsset(gzipBytes: ByteArray) {
-        if (gzipBytes.isNotEmpty()) {
-            assetGzip = gzipBytes
-            snapshotCache = null
+        if (gzipBytes.isEmpty()) return
+        // Valid gzip wrapping garbage must not replace a
+        // working snapshot: validate structure (enough
+        // public JP rows) before swapping, capped gunzip.
+        val rows = try {
+            val text = ResilientFetch.readCapped(
+                GZIPInputStream(gzipBytes.inputStream()),
+                5 * 1024 * 1024).toString(Charsets.UTF_8)
+            parseSnapshotText(text)
+        } catch (e: Exception) { emptyList() }
+        if (jpCount(rows) >= MIN_JP_ROWS) {
+            synchronized(this) {
+                assetGzip = gzipBytes
+                snapshotCache = rows
+            }
         }
     }
 
@@ -264,8 +455,18 @@ object VpnGate {
             // embedded base64 copy cost ~93KB of dex for nothing.
             val gz = assetGzip ?: ByteArray(0)
             if (gz.isEmpty()) return emptyList()
-            val text = GZIPInputStream(gz.inputStream())
-                .readBytes().toString(Charsets.UTF_8)
+            val text = try {
+                ResilientFetch.readCapped(
+                    GZIPInputStream(gz.inputStream()),
+                    5 * 1024 * 1024).toString(Charsets.UTF_8)
+            } catch (e: Exception) { return emptyList() }
+            val rows = parseSnapshotText(text)
+            snapshotCache = rows
+            return rows
+        }
+    }
+
+    internal fun parseSnapshotText(text: String): List<Row> {
             var cert = ""; var key = ""
             var section: String? = null
             val body = StringBuilder()
@@ -291,11 +492,28 @@ object VpnGate {
                         body.appendLine(line)
                     section == "servers" -> {
                         val p = line.split('|')
-                        if (p.size >= 8) {
+                        // Validate snapshot rows like remote
+                        // ones: a corrupt asset line must not
+                        // become a config with a junk host.
+                        if (p.size >= 8 &&
+                            Regex("^[A-Za-z0-9][A-Za-z0-9-]{0,62}$")
+                                .matches(p[0]) &&
+                            ResilientFetch.isPublicIpv4(p[1]) &&
+                            p[4].length == 2 &&
+                            p[4].all { it in 'A'..'Z' } &&
+                            // proto is interpolated into the
+                            // .ovpn text: whitelist it.
+                            p[5] in setOf("udp", "tcp",
+                                "udp4", "tcp4", "udp6", "tcp6") &&
+                            (p[6].toIntOrNull() ?: 0) in 1..65535) {
                             rows += Row(
                                 hostName = p[0], ip = p[1],
-                                pingMs = p[2].toLongOrNull(),
-                                speedBps = p[3].toLongOrNull() ?: 0,
+                                pingMs = p[2].toLongOrNull()
+                                    ?.takeIf { it in 1..10_000L },
+                                speedBps = p[3].toLongOrNull()
+                                    ?.takeIf {
+                                        it in 0..10_000_000_000L }
+                                    ?: 0,
                                 countryCode = p[4],
                                 openVpnConfig = snapshotOvpn(
                                     proto = p[5], ip = p[1],
@@ -306,9 +524,7 @@ object VpnGate {
                     }
                 }
             }
-            snapshotCache = rows
             return rows
-        }
     }
 
     /** Rebuild the SoftEther .ovpn profile (same directives,

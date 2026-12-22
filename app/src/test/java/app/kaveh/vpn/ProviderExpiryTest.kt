@@ -115,7 +115,7 @@ class ProviderExpiryTest {
     @Test fun proxyChainBuilder() {
         val main = ServerConfig(id = "1", name = "A",
             protocol = Protocol.VLESS, host = "a.example.com",
-            port = 443, params = mapOf("userinfo" to "uuid",
+            port = 443, params = mapOf("userinfo" to "123e4567-e89b-12d3-a456-426614174000",
                 "security" to "tls", "sni" to "a.example.com"))
         val chain = ServerConfig(id = "2", name = "B",
             protocol = Protocol.SOCKS, host = "b.example.com",

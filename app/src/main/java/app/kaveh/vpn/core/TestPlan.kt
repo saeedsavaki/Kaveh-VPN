@@ -22,11 +22,11 @@ object TestPlan {
      *  account, which is exactly the lockout pattern to avoid.
      *  Their budget is a real connect budget, not a ping one. */
     const val FULL_CONNECT_PARALLELISM = 4
-    const val FULL_CONNECT_TIMEOUT_MS = 12_000
+    const val FULL_CONNECT_TIMEOUT_MS = 9_000
 
+    // L2TP ping = cheap IKE gate, no login (Saeid).
     fun isFullConnect(p: Protocol): Boolean =
-        p == Protocol.L2TP || p == Protocol.SSTP ||
-            p == Protocol.OPENCONNECT
+        p == Protocol.OPENCONNECT
 
     /** Phase timeouts from the user's ping-timeout setting:
      *  short first pass, longer second pass for failures only.
@@ -46,7 +46,12 @@ object TestPlan {
      *  extra packets. Stable for equal keys. */
     fun orderForTest(configs: List<ServerConfig>): List<ServerConfig> =
         configs.sortedWith(
-            compareBy<ServerConfig> { it.pingMs == null }
+            compareBy<ServerConfig> {
+                when {
+                    it.pingMs != null -> 0
+                    it.params["test_error"] == null -> 1
+                    else -> 2 // known dead last
+                } }
                 .thenBy { it.pingMs ?: Long.MAX_VALUE })
 
     /** Connect-best early stop: once enough configs are tested
@@ -57,6 +62,50 @@ object TestPlan {
      *  completes so dead-cleanup sees every config. */
     fun shouldEarlyStop(testedCount: Int, bestPingMs: Long?,
                         thenConnectBest: Boolean): Boolean =
-        thenConnectBest && testedCount >= 15 &&
+        thenConnectBest && testedCount >= 10 &&
             bestPingMs != null && bestPingMs <= 350
+
+    /** Connect-best winner must come from THIS sweep's fresh
+     *  answers only. Infra-failed configs keep their old ping
+     *  in the list (never marked dead), but an old number must
+     *  not win the connect over a server that just answered. */
+    /** Connect time budget: with any fresh answer in hand,
+     *  waiting past this for a maybe-better server is the
+     *  slowness Saeid called out. Plain section tests are
+     *  unaffected (they always complete). */
+    const val CONNECT_BUDGET_MS = 6_000L
+    fun connectBudgetHit(elapsedMs: Long, freshOk: Int,
+                         thenConnectBest: Boolean): Boolean =
+        thenConnectBest &&
+            elapsedMs >= CONNECT_BUDGET_MS
+
+    fun pickFreshBest(tested: List<ServerConfig>,
+                      freshOkIds: Set<String>,
+                      currentId: String? = null):
+            ServerConfig? =
+        // Sticky within tolerance: the selected server
+        // keeps the win over a barely-faster fresh answer
+        // (LxBox urltest tolerance, see BestPicker).
+        BestPicker.pickBestSticky(
+            tested.filter { it.id in freshOkIds }, currentId)
+
+    /** Global cap across every concurrent sweep/picker/single
+     *  test: section test (12) + Xray real stage (8) + picker
+     *  (8) used to stack to ~50 simultaneous probes. */
+    val globalTestSemaphore =
+        kotlinx.coroutines.sync.Semaphore(16)
+
+    /** Full-connect logins (SSTP/OpenConnect) across ALL
+     *  sweeps/pickers at once, not per screen. */
+    val loginSemaphore =
+        kotlinx.coroutines.sync.Semaphore(FULL_CONNECT_PARALLELISM)
+
+    /** Connect-best Xray real-stage shortlist: history-first,
+     *  capped so the 6s budget is spent on likely winners
+     *  instead of queueing hundreds of real-delay probes.
+     *  Plain section tests still test everything. */
+    const val CONNECT_XRAY_CAP = 120
+    fun connectShortlist(configs: List<ServerConfig>):
+            List<ServerConfig> =
+        orderForTest(configs).take(CONNECT_XRAY_CAP)
 }

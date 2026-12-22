@@ -77,19 +77,30 @@ object ResilientFetch {
         "https://dns.adguard-dns.com/resolve",
     )
 
-    /** Hard cap on any response body (Nord's ovpn.zip is the
-     *  biggest legitimate one, tens of MB). Unbounded readBytes
-     *  let a hostile/broken server OOM the app. */
-    const val MAX_BYTES = 128 * 1024 * 1024
+    /** Hard cap on any response body (Nord's ovpn.zip, the
+     *  biggest legitimate one, is ~69 MB; geo files ~17 MB).
+     *  Unbounded readBytes let a hostile/broken server OOM
+     *  the app; 128 MB in RAM (plus copies) was too much. */
+    const val MAX_BYTES = 80 * 1024 * 1024
 
     class TooLargeException : Exception("response too large")
+    class DeadlineException : Exception("deadline")
 
-    /** Read at most [max] bytes; throw TooLargeException past it. */
-    fun readCapped(input: java.io.InputStream, max: Int): ByteArray {
+    /**
+     * Read at most [max] bytes; throw TooLargeException past
+     * it. The deadline is checked INSIDE the read loop: a
+     * slow-drip body (one byte just inside every readTimeout)
+     * used to outlive the overall budget indefinitely.
+     */
+    fun readCapped(input: java.io.InputStream, max: Int,
+                   deadlineMs: Long = 0): ByteArray {
         val out = ByteArrayOutputStream()
         val buf = ByteArray(64 * 1024)
         var total = 0
         while (true) {
+            if (deadlineMs > 0 &&
+                System.currentTimeMillis() > deadlineMs)
+                throw DeadlineException()
             val n = input.read(buf)
             if (n < 0) break
             total += n
@@ -137,17 +148,176 @@ object ResilientFetch {
             a == 198 && (b == 51 || b in 18..19) -> false // TEST-NET-2/benchmark
             a == 203 && b == 0 -> false                 // TEST-NET-3
             a == 100 && b in 64..127 -> false           // CGNAT shared space
+            a == 192 && b == 88 -> false                // 6to4 relay (deprecated)
+            a == 198 && b == 97 -> false                // 198.97.38/24 special
             a >= 224 -> false                           // multicast/reserved
             else -> true
         }
     }
 
-    /** Parse DoH JSON answer A records (public IPs only). Pure. */
-    fun parseDohAnswers(json: String): List<String> =
-        Regex(""""data"\s*:\s*"(\d{1,3}(?:\.\d{1,3}){3})"""")
-            .findAll(json).map { it.groupValues[1] }
-            .filter { isPublicIpv4(it) }
-            .distinct().toList()
+    /** Public IPv6 literal only: global unicast 2000::/3
+     *  minus documentation/benchmark/discard; IPv4-mapped
+     *  and 6to4 embed a public IPv4 or are rejected. */
+    fun isPublicIpv6(ip: String): Boolean {
+        val addr = try {
+            InetAddress.getByName(ip.trim('[', ']'))
+        } catch (e: Exception) { return false }
+        return isPublicAddress(addr)
+    }
+
+    fun isPublicAddress(addr: InetAddress): Boolean {
+        val b = addr.address
+        if (b.size == 4)
+            return isPublicIpv4(b.joinToString(".") {
+                (it.toInt() and 0xFF).toString() })
+        if (b.size != 16) return false
+        fun u(i: Int) = b[i].toInt() and 0xFF
+        // IPv4-mapped ::ffff:a.b.c.d
+        if ((0..9).all { u(it) == 0 } && u(10) == 0xFF &&
+                u(11) == 0xFF)
+            return isPublicIpv4(
+                "${u(12)}.${u(13)}.${u(14)}.${u(15)}")
+        if (addr.isLoopbackAddress || addr.isLinkLocalAddress ||
+            addr.isSiteLocalAddress || addr.isAnyLocalAddress ||
+            addr.isMulticastAddress) return false
+        if (u(0) and 0xFE == 0xFC) return false   // ULA fc00::/7
+        if (u(0) == 0x01 && u(1) == 0) return false // 100::/64 discard
+        if (u(0) and 0xE0 != 0x20) return false   // not 2000::/3
+        if (u(0) == 0x20 && u(1) == 0x01 && u(2) == 0x0D &&
+            u(3) == 0xB8) return false            // documentation
+        if (u(0) == 0x20 && u(1) == 0x01 && u(2) == 0x00 &&
+            u(3) == 0x02) return false            // benchmarking
+        if (u(0) == 0x20 && u(1) == 0x02)         // 6to4 embeds v4
+            return isPublicIpv4("${u(2)}.${u(3)}.${u(4)}.${u(5)}")
+        return true
+    }
+
+    /** inet_aton-style numeric IPv4 forms (2130706433,
+     *  0x7f000001, 0177.0.0.1, 127.1) as dotted quad, or
+     *  null when [host] is not a numeric literal. These
+     *  bypassed the literal-IP SSRF check as "hostnames". */
+    fun parseNumericIpv4(host: String): String? {
+        val parts = host.trim().trim('[', ']').split('.')
+        if (parts.isEmpty() || parts.size > 4) return null
+        val nums = parts.map { part ->
+            if (part.isEmpty()) return null
+            val v = when {
+                part.startsWith("0x", true) ->
+                    part.drop(2).toLongOrNull(16)
+                part.length > 1 && part[0] == '0' &&
+                    part.all { it.isDigit() } ->
+                    part.toLongOrNull(8)
+                part.all { it.isDigit() } -> part.toLongOrNull()
+                else -> null
+            } ?: return null
+            if (v < 0 || v > 0xFFFF_FFFFL) return null
+            v
+        }
+        // inet_aton: last part fills remaining bytes.
+        val bytes = LongArray(4)
+        for (i in 0 until nums.size - 1) {
+            if (nums[i] > 255) return null
+            bytes[i] = nums[i]
+        }
+        val last = nums.last()
+        val remaining = 4 - (nums.size - 1)
+        if (last >= (1L shl (8 * remaining))) return null
+        for (i in 0 until remaining)
+            bytes[nums.size - 1 + i] =
+                (last shr (8 * (remaining - 1 - i))) and 0xFF
+        return bytes.joinToString(".")
+    }
+
+    /** Percent-decode (userinfo): '+' is literal here,
+     *  unlike form encoding where URLDecoder made it a
+     *  space and broke passwords containing '+'. Pure. */
+    fun percentDecode(s: String): String {
+        val out = java.io.ByteArrayOutputStream()
+        var i = 0
+        while (i < s.length) {
+            if (s[i] == '%' && i + 2 < s.length) {
+                val v = s.substring(i + 1, i + 3)
+                    .toIntOrNull(16)
+                if (v != null) {
+                    out.write(v); i += 3; continue
+                }
+            }
+            out.write(s[i].toString()
+                .toByteArray(Charsets.UTF_8))
+            i++
+        }
+        return out.toString(Charsets.UTF_8.name())
+    }
+
+    /**
+     * Parse DoH JSON Answer A records (public IPs only).
+     * Only the Answer array is read (a "data" IP in
+     * Question/Authority/additional is not an answer);
+     * with [expectedName], records must be type 1 and
+     * named for the host or its CNAME chain. Pure.
+     */
+    fun parseDohAnswers(json: String,
+                        expectedName: String? = null):
+            List<String> {
+        val answerAt = Regex(""""Answer"\s*:\s*\[""")
+            .find(json)?.range?.last ?: return emptyList()
+        // Balanced objects inside the Answer array.
+        val objects = mutableListOf<String>()
+        var depth = 0; var start = -1
+        var inStr = false; var esc = false
+        var i = answerAt + 1
+        while (i < json.length) {
+            val ch = json[i]
+            if (inStr) {
+                if (esc) esc = false
+                else if (ch == '\\') esc = true
+                else if (ch == '"') inStr = false
+            } else when (ch) {
+                '"' -> inStr = true
+                '{' -> { if (depth == 0) start = i; depth++ }
+                '}' -> {
+                    depth--
+                    if (depth == 0 && start >= 0) {
+                        objects += json.substring(start, i + 1)
+                        start = -1
+                    }
+                }
+                ']' -> if (depth == 0) break
+            }
+            i++
+        }
+        fun field(obj: String, k: String): String? =
+            Regex(""""$k"\s*:\s*"([^"]*)"""")
+                .find(obj)?.groupValues?.get(1)
+        fun typeOf(obj: String): Int? =
+            Regex(""""type"\s*:\s*(\d+)""")
+                .find(obj)?.groupValues?.get(1)?.toIntOrNull()
+        fun normName(n: String?) =
+            n?.trim()?.trimEnd('.')?.lowercase()
+        val allowedNames = mutableSetOf<String>()
+        if (expectedName != null) {
+            var cur = normName(expectedName)
+            val cnames = objects.filter { typeOf(it) == 5 }
+                .mapNotNull {
+                    val n = normName(field(it, "name"))
+                    val t = normName(field(it, "data"))
+                    if (n != null && t != null) n to t
+                    else null }.toMap()
+            while (cur != null && allowedNames.add(cur))
+                cur = cnames[cur]
+        }
+        return objects.mapNotNull { obj ->
+            val type = typeOf(obj)
+            if (expectedName != null) {
+                if (type != 1) return@mapNotNull null
+                if (normName(field(obj, "name")) !in
+                    allowedNames) return@mapNotNull null
+            } else if (type != null && type != 1) {
+                return@mapNotNull null
+            }
+            field(obj, "data")
+        }.filter { isPublicIpv4(it) }.distinct()
+    }
 
     /**
      * Strip CR/LF (and other controls) from a header value so a
@@ -196,8 +366,10 @@ object ResilientFetch {
                         if (conn.responseCode in 200..299) {
                             parseDohAnswers(
                                 readCapped(conn.inputStream,
-                                    1_000_000)
-                                    .toString(Charsets.UTF_8))
+                                    1_000_000,
+                                    System.currentTimeMillis() + t)
+                                    .toString(Charsets.UTF_8),
+                                expectedName = host)
                         } else emptyList()
                     } catch (e: Exception) { emptyList() }
                 }
@@ -229,7 +401,8 @@ object ResilientFetch {
      * URLs go online via [fetchOnline]. Blocking, IO.
      */
     fun fetch(url: String, timeoutMs: Int = 20000,
-              maxRedirects: Int = 5): Result {
+              maxRedirects: Int = 5,
+              maxBytes: Int = MAX_BYTES): Result {
         ProviderImport.bundledResponseFor(url)?.let { bytes ->
             return Result(bytes, 200,
                 detail = "bundled-catalog-" +
@@ -240,7 +413,8 @@ object ResilientFetch {
             return Result(csv.toByteArray(Charsets.UTF_8), 200,
                 detail = source)
         }
-        return fetchOnline(url, timeoutMs, maxRedirects)
+        return fetchOnline(url, timeoutMs, maxRedirects,
+            maxBytes = maxBytes)
     }
 
     /**
@@ -256,9 +430,11 @@ object ResilientFetch {
     fun fetchOnline(url: String, timeoutMs: Int = 20000,
                     maxRedirects: Int = 5,
                     allowCleartextIpFallback: Boolean = false,
-                    budgetMs: Long = timeoutMs * 5L / 2): Result =
+                    budgetMs: Long = timeoutMs * 5L / 2,
+                    maxBytes: Int = MAX_BYTES): Result =
         request("GET", url, emptyMap(), null, timeoutMs,
-            maxRedirects, allowCleartextIpFallback, budgetMs)
+            maxRedirects, allowCleartextIpFallback, budgetMs,
+            maxBytes)
 
     /**
      * Authenticated request (provider account APIs) with the same
@@ -274,25 +450,40 @@ object ResilientFetch {
                 timeoutMs: Int = 20000,
                 maxRedirects: Int = 5,
                 allowCleartextIpFallback: Boolean = false,
-                budgetMs: Long = timeoutMs * 5L / 2): Result {
+                budgetMs: Long = timeoutMs * 5L / 2,
+                maxBytes: Int = MAX_BYTES): Result {
         val deadline = System.currentTimeMillis() + budgetMs
         var current = url
         var m = method
         var b = body
         var hdrs = headers
+        var hop = 0
         repeat(maxRedirects + 1) {
             // The overall deadline bounds the whole redirect
             // chain, not just each hop.
             if (remainingMs(deadline) <= 0) return Result(null,
                 fail = FailKind.TIMEOUT, detail = "deadline")
+            // A literal private IP is allowed only as the
+            // user's initial URL, never as a redirect hop.
             val r = fetchOnce(m, current, hdrs, b, timeoutMs,
-                allowCleartextIpFallback, deadline)
+                allowCleartextIpFallback, deadline,
+                allowLiteralPrivate = hop == 0,
+                maxBytes = maxBytes)
+            hop++
             if (r.httpCode in listOf(301, 302, 303, 307, 308)) {
                 val loc = r.detail
                 if (loc.isBlank()) return r
                 val next = try {
                     URL(URL(current), loc).toString()
                 } catch (e: Exception) { return r }
+                // https -> http downgrade is refused, not
+                // followed with credentials stripped: the
+                // body itself would be MITM-readable.
+                if (URL(current).protocol == "https" &&
+                    URL(next).protocol == "http")
+                    return Result(null, r.httpCode,
+                        FailKind.HTTP,
+                        detail = "https downgrade blocked")
                 // Credentials/body must never leak cross-host (or
                 // on https->http downgrade): strip sensitive
                 // headers and drop the body there. Same-host
@@ -320,16 +511,59 @@ object ResilientFetch {
                           headers: Map<String, String>,
                           body: ByteArray?, timeoutMs: Int,
                           allowCleartextIpFallback: Boolean,
-                          deadline: Long): Result {
+                          deadline: Long,
+                          allowLiteralPrivate: Boolean = false,
+                          maxBytes: Int = MAX_BYTES):
+            Result {
         val u = try { URL(url) } catch (e: Exception) {
             return Result(null, fail = FailKind.UNKNOWN,
                 detail = "bad url")
         }
+        // SSRF guard: a subscription/provider URL (or a
+        // redirect from one) resolving to a non-public
+        // address must not be fetched from inside the home
+        // network. A literal private IP is allowed only
+        // as the initial user URL. Resolution failure
+        // fails CLOSED for the direct path (the old code
+        // proceeded and let HttpURLConnection re-resolve
+        // unchecked) but still allows the DoH-IP path,
+        // which pins public IPs + verifies the hostname —
+        // that is the filtered-network lifeline.
+        val numericIp = parseNumericIpv4(u.host)
+        val isV6Literal = ':' in u.host
+        if (numericIp != null || isV6Literal) {
+            val public = if (numericIp != null)
+                isPublicIpv4(numericIp)
+            else isPublicIpv6(u.host)
+            if (!public && !allowLiteralPrivate)
+                return Result(null, fail = FailKind.CONNECT,
+                    detail = "private address blocked")
+        } else {
+            val addrs = try {
+                HandshakeTester.resolveCachedAll(u.host,
+                    budgetMs = minOf(3_000,
+                        remainingMs(deadline).toInt()
+                            .coerceAtLeast(100)))
+            } catch (e: Exception) { null }
+            if (addrs == null || addrs.isEmpty()) {
+                return fetchViaDohIp(method, u, headers, body,
+                    timeoutMs, allowCleartextIpFallback,
+                    deadline, maxBytes)
+                    ?: Result(null, fail = FailKind.DNS)
+            }
+            if (addrs.any { !isPublicAddress(it) })
+                return Result(null, fail = FailKind.CONNECT,
+                    detail = "private address blocked")
+        }
         // 1) Normal path.
         try {
             val conn = u.openConnection() as HttpURLConnection
+            // Direct attempt gets at most 2/3 of the
+            // remaining budget so a stalling direct TLS
+            // handshake cannot starve the DoH fallback.
             val t = minOf(timeoutMs.toLong(),
-                remainingMs(deadline)).toInt().coerceAtLeast(1000)
+                remainingMs(deadline) * 2 / 3)
+                .toInt().coerceAtLeast(1000)
             conn.connectTimeout = t
             // Read timeout is the remaining budget, not the full
             // per-attempt timeout: a slow-drip body must not
@@ -355,17 +589,27 @@ object ResilientFetch {
             val raw = try {
                 (if (code in 200..299) conn.inputStream
                     else conn.errorStream)
-                    ?.let { readCapped(it, MAX_BYTES) }
+                    ?.let { readCapped(it, maxBytes, deadline) }
                     ?: ByteArray(0)
             } catch (e: TooLargeException) {
+                conn.disconnect()
                 return Result(null, code, FailKind.HTTP,
                     detail = "response too large")
+            } catch (e: DeadlineException) {
+                conn.disconnect()
+                return Result(null, code, FailKind.TIMEOUT,
+                    detail = "deadline")
             }
+            conn.disconnect()
             val decoded = try {
-                maybeGunzip(raw, conn.contentEncoding ?: "")
+                maybeGunzip(raw, conn.contentEncoding ?: "",
+                    maxBytes)
             } catch (e: TooLargeException) {
                 return Result(null, code, FailKind.HTTP,
                     detail = "response too large")
+            } catch (e: IllegalStateException) {
+                return Result(null, code, FailKind.UNKNOWN,
+                    detail = e.message ?: "bad body")
             }
             if (code !in 200..299)
                 return Result(decoded, code, FailKind.HTTP)
@@ -376,23 +620,26 @@ object ResilientFetch {
             // SNI filtering often resets TLS; DoH-IP may still work
             // if only DNS was poisoned. Try it, else report TLS.
             val viaIp = fetchViaDohIp(method, u, headers, body,
-                timeoutMs, allowCleartextIpFallback, deadline)
+                timeoutMs, allowCleartextIpFallback, deadline,
+                maxBytes)
             return viaIp ?: Result(null, fail = FailKind.TLS,
                 detail = e.javaClass.simpleName)
         } catch (e: java.net.SocketTimeoutException) {
             val viaIp = fetchViaDohIp(method, u, headers, body,
-                timeoutMs, allowCleartextIpFallback, deadline)
+                timeoutMs, allowCleartextIpFallback, deadline,
+                maxBytes)
             return viaIp ?: Result(null, fail = FailKind.TIMEOUT,
                 detail = e.javaClass.simpleName)
         } catch (e: Exception) {
             val viaIp = fetchViaDohIp(method, u, headers, body,
-                timeoutMs, allowCleartextIpFallback, deadline)
+                timeoutMs, allowCleartextIpFallback, deadline,
+                maxBytes)
             return viaIp ?: Result(null, fail = FailKind.CONNECT,
                 detail = e.javaClass.simpleName)
         }
         // 2) DNS failed: DoH + direct IP.
         return fetchViaDohIp(method, u, headers, body, timeoutMs,
-            allowCleartextIpFallback, deadline)
+            allowCleartextIpFallback, deadline, maxBytes)
             ?: Result(null, fail = FailKind.DNS)
     }
 
@@ -401,7 +648,9 @@ object ResilientFetch {
                               body: ByteArray?,
                               timeoutMs: Int,
                               allowCleartextIpFallback: Boolean,
-                              deadline: Long): Result? {
+                              deadline: Long,
+                              maxBytes: Int = MAX_BYTES):
+            Result? {
         val https = u.protocol == "https"
         if (!https && !(u.protocol == "http" &&
                 allowCleartextIpFallback)) return null
@@ -410,9 +659,17 @@ object ResilientFetch {
         val port = if (u.port > 0) u.port else if (https) 443 else 80
         val path = (u.path.ifBlank { "/" }) +
             if (u.query.isNullOrBlank()) "" else "?${u.query}"
+        // Two rounds: a first resolver answer whose IPs
+        // are all dead/garbage must not end the attempt
+        // when another resolver would answer differently.
+        val triedIps = mutableSetOf<String>()
+        for (round in 0..1) {
         val ips = resolveViaDoh(host,
             budgetMs = minOf(6000L, remainingMs(deadline)))
+            .filter { it !in triedIps }
+        if (ips.isEmpty()) break
         for (ip in ips.take(3)) {
+            triedIps += ip
             if (remainingMs(deadline) <= 0) return null
             try {
                 val sock: Socket = if (https) {
@@ -447,10 +704,34 @@ object ResilientFetch {
                         }
                     }
                     val sb = StringBuilder()
+                    // Host must carry a non-default port (and
+                    // brackets for IPv6), or virtual-hosted
+                    // servers answer for the wrong site.
+                    val hostHeader = buildString {
+                        append(if (':' in host) "[$host]" else host)
+                        val defaultPort = if (https) 443 else 80
+                        if (port != defaultPort) append(":$port")
+                    }
                     sb.append("$method $path HTTP/1.1\r\n" +
-                        "Host: $host\r\n")
+                        "Host: $hostHeader\r\n")
                     sb.append("User-Agent: Kaveh/0.2\r\n")
                     sb.append("Accept-Encoding: gzip\r\n")
+                    // URL userinfo (user:pass@host subs)
+                    // was dropped on this path, losing
+                    // Basic auth on DoH fallback.
+                    u.userInfo?.takeIf { it.isNotBlank() }
+                        ?.let { ui ->
+                            // Percent-decode only: '+' in a
+                            // password is literal, URLDecoder
+                            // turned it into a space.
+                            val decoded = percentDecode(ui)
+                            sb.append("Authorization: Basic " +
+                                java.util.Base64.getEncoder()
+                                    .encodeToString(
+                                        decoded.toByteArray(
+                                            Charsets.UTF_8)) +
+                                "\r\n")
+                        }
                     sanitizeHeaders(headers).forEach { (k, v) ->
                         sb.append("$k: $v\r\n") }
                     if (body != null)
@@ -460,46 +741,231 @@ object ResilientFetch {
                         sb.toString().toByteArray(Charsets.UTF_8))
                     if (body != null) sock.outputStream.write(body)
                     sock.outputStream.flush()
-                    val all = readCapped(sock.inputStream, MAX_BYTES)
-                    return parseHttpResponse(all)
+                    // Deadline inside the read loop + soTimeout
+                    // refreshed to the remaining budget before
+                    // every read: drip feeds cannot stretch it.
+                    val all = readSocketCapped(sock, deadline, maxBytes)
+                    return parseHttpResponse(all, maxBytes)
                 } finally {
                     try { sock.close() } catch (e: Exception) { }
                 }
+            } catch (e: TooLargeException) {
+                return Result(null, fail = FailKind.HTTP,
+                    detail = "response too large")
             } catch (e: Exception) { /* try next IP */ }
+        }
         }
         return null
     }
 
-    /** Minimal HTTP/1.1 response parser (chunked + gzip). Pure. */
-    fun parseHttpResponse(all: ByteArray): Result {
-        val sep = indexOfHeaderEnd(all)
-        if (sep < 0) return Result(null, fail = FailKind.UNKNOWN,
-            detail = "bad http response")
-        val head = String(all, 0, sep, Charsets.UTF_8)
-        val lines = head.split("\r\n")
-        val code = lines.firstOrNull()
-            ?.split(' ')?.getOrNull(1)?.toIntOrNull() ?: 0
-        val headers = lines.drop(1).mapNotNull {
-            val kv = it.split(':', limit = 2)
-            if (kv.size == 2) kv[0].trim().lowercase() to
-                kv[1].trim() else null
-        }.toMap()
-        if (code in listOf(301, 302, 303, 307, 308)) {
-            return Result(ByteArray(0), code,
-                detail = headers["location"] ?: "")
+    private fun readSocketCapped(sock: Socket,
+                                 deadline: Long,
+                                 maxBytes: Int = MAX_BYTES):
+            ByteArray {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(64 * 1024)
+        var total = 0
+        // Expected total size once final headers are parsed
+        // (interim 1xx headers are skipped); -1 = unknown
+        // (chunked/no length: read to close, deadline-bound).
+        var expectedTotal = -1L
+        var headerScanFrom = 0
+        while (true) {
+            val remaining = remainingMs(deadline)
+            if (remaining <= 0) throw DeadlineException()
+            sock.soTimeout = remaining.toInt().coerceAtLeast(1)
+            val n = sock.inputStream.read(buf)
+            if (n < 0) break
+            total += n
+            if (total > maxBytes + 65_536)
+                throw TooLargeException()
+            out.write(buf, 0, n)
+            // Stop as soon as a complete response is in hand:
+            // a keep-alive server must not hold us until the
+            // deadline waiting for a close that never comes.
+            // Header scan runs once (not per chunk copy).
+            if (expectedTotal < 0 && total > headerScanFrom) {
+                val soFar = out.toByteArray()
+                var rest = soFar; var skipped = 0
+                while (true) {
+                    val sep = indexOfHeaderEnd(rest)
+                    if (sep < 0) break
+                    val head = String(rest, 0, sep,
+                        Charsets.UTF_8)
+                    val code = head.lineSequence().firstOrNull()
+                        ?.split(' ')?.getOrNull(1)
+                        ?.toIntOrNull() ?: 0
+                    if (code in 100..199 && code != 101) {
+                        skipped += sep + 4
+                        rest = rest.copyOfRange(sep + 4,
+                            rest.size)
+                        continue
+                    }
+                    val cl = Regex(
+                        "(?im)^content-length:\\s*(\\d+)")
+                        .find(head)?.groupValues?.get(1)
+                        ?.toLongOrNull()
+                    val noBody = code in listOf(204, 304) ||
+                        code in listOf(301, 302, 303, 307, 308)
+                    expectedTotal = when {
+                        noBody -> (skipped + sep + 4).toLong()
+                        cl != null -> skipped + sep + 4 + cl
+                        // Chunked/no-length: completeness
+                        // is checked per chunk below via
+                        // isCompleteResponse instead of
+                        // reading to close (keep-alive
+                        // chunked hung to the deadline).
+                        else -> Long.MAX_VALUE
+                    }
+                    break
+                }
+                headerScanFrom = total
+            }
+            if (expectedTotal == Long.MAX_VALUE) {
+                // Gate the full completeness walk on a
+                // plausible final-chunk marker in the tail
+                // (walking every chunk per read is O(n^2)
+                // on a large chunked body; trailers mean
+                // the marker is not at the very end).
+                val soFar = out.toByteArray()
+                val tail = String(soFar.copyOfRange(
+                    maxOf(0, soFar.size - 8192),
+                    soFar.size), Charsets.UTF_8)
+                if ((tail.contains("\r\n0\r\n") ||
+                        tail.contains("\r\n0;")) &&
+                    isCompleteResponse(soFar)) break
+            }
+            // Header drip-feed cap: no header end within
+            // 64KB is not a real response; the per-chunk
+            // whole-buffer copy was quadratic on it.
+            if (expectedTotal < 0 && total > 65_536)
+                throw java.io.IOException("headers too large")
+            if (expectedTotal in 0..total.toLong()) break
         }
-        var body = all.copyOfRange(sep + 4, all.size)
-        if ((headers["transfer-encoding"] ?: "")
-                .contains("chunked", true)) {
-            body = dechunk(body)
+        return out.toByteArray()
+    }
+
+    /** Header map + duplicate-Content-Length verdict.
+     *  Differing duplicate CL (or a non-numeric/negative
+     *  one) is a smuggling shape: caller must fail. */
+    internal fun parseHeaders(lines: List<String>):
+            Pair<Map<String, String>, Boolean> {
+        val map = LinkedHashMap<String, String>()
+        var badCl = false
+        for (line in lines.drop(1)) {
+            val kv = line.split(':', limit = 2)
+            if (kv.size != 2) continue
+            val k = kv[0].trim().lowercase()
+            val v = kv[1].trim()
+            if (k == "content-length") {
+                if (v.isEmpty() || !v.all { it.isDigit() })
+                    badCl = true
+                val prev = map[k]
+                if (prev != null && prev != v) badCl = true
+            }
+            if (k !in map) map[k] = v
         }
-        return try {
-            Result(maybeGunzip(body,
-                headers["content-encoding"] ?: ""), code,
-                if (code in 200..299) null else FailKind.HTTP)
-        } catch (e: TooLargeException) {
-            Result(null, code, FailKind.HTTP,
-                detail = "response too large")
+        return map to badCl
+    }
+
+    /** True when [all] holds a full final response (headers +
+     *  Content-Length body, or the terminating chunk). */
+    internal fun isCompleteResponse(all: ByteArray): Boolean {
+        var rest = all
+        while (true) {
+            val sep = indexOfHeaderEnd(rest)
+            if (sep < 0) return false
+            val head = String(rest, 0, sep, Charsets.UTF_8)
+            val lines = head.split("\r\n")
+            val code = lines.firstOrNull()
+                ?.split(' ')?.getOrNull(1)?.toIntOrNull() ?: 0
+            val body = rest.copyOfRange(sep + 4, rest.size)
+            if (code in 100..199 && code != 101) {
+                rest = body; continue
+            }
+            if (code in listOf(204, 304) ||
+                code in listOf(301, 302, 303, 307, 308))
+                return true
+            val (headers, badCl) = parseHeaders(lines)
+            if (badCl) return true // parser will reject
+            if ((headers["transfer-encoding"] ?: "")
+                    .contains("chunked", true))
+                return chunkedComplete(body)
+            val cl = headers["content-length"]?.toLongOrNull()
+            return cl != null && body.size >= cl
+        }
+    }
+
+    /**
+     * Minimal HTTP/1.1 response parser (chunked + gzip).
+     * Interim 1xx responses (100 Continue, 103 Early Hints)
+     * are skipped to the final response; the body is bounded
+     * by Content-Length so keep-alive trailing bytes never
+     * leak into it, and a short body is an honest failure.
+     * Pure.
+     */
+    fun parseHttpResponse(all: ByteArray,
+                          maxBytes: Int = MAX_BYTES): Result {
+        var rest = all
+        while (true) {
+            val sep = indexOfHeaderEnd(rest)
+            if (sep < 0) return Result(null,
+                fail = FailKind.UNKNOWN,
+                detail = "bad http response")
+            val head = String(rest, 0, sep, Charsets.UTF_8)
+            val lines = head.split("\r\n")
+            val code = lines.firstOrNull()
+                ?.split(' ')?.getOrNull(1)?.toIntOrNull() ?: 0
+            val (headers, badCl) = parseHeaders(lines)
+            if (badCl) return Result(null, code,
+                FailKind.UNKNOWN,
+                detail = "bad content-length")
+            var body = rest.copyOfRange(sep + 4, rest.size)
+            if (code in 100..199 && code != 101) {
+                if (body.isEmpty()) return Result(null,
+                    fail = FailKind.UNKNOWN,
+                    detail = "interim response only")
+                rest = body; continue
+            }
+            if (code in listOf(301, 302, 303, 307, 308)) {
+                return Result(ByteArray(0), code,
+                    detail = headers["location"] ?: "")
+            }
+            if (code == 204 || code == 304) body = ByteArray(0)
+            else if ((headers["transfer-encoding"] ?: "")
+                    .contains("chunked", true)) {
+                body = try { dechunk(body, maxBytes) }
+                    catch (e: IllegalStateException) {
+                        return Result(null, code,
+                            FailKind.UNKNOWN,
+                            detail = e.message
+                                ?: "bad chunked body")
+                    }
+            } else {
+                val cl = headers["content-length"]
+                    ?.toLongOrNull()
+                if (cl != null) {
+                    if (cl < 0 || cl > maxBytes) return Result(
+                        null, code, FailKind.HTTP,
+                        detail = "response too large")
+                    if (body.size < cl) return Result(null,
+                        code, FailKind.UNKNOWN,
+                        detail = "incomplete body")
+                    body = body.copyOf(cl.toInt())
+                }
+            }
+            return try {
+                Result(maybeGunzip(body,
+                    headers["content-encoding"] ?: "",
+                    maxBytes), code,
+                    if (code in 200..299) null else FailKind.HTTP)
+            } catch (e: TooLargeException) {
+                Result(null, code, FailKind.HTTP,
+                    detail = "response too large")
+            } catch (e: IllegalStateException) {
+                Result(null, code, FailKind.UNKNOWN,
+                    detail = e.message ?: "bad body")
+            }
         }
     }
 
@@ -513,7 +979,8 @@ object ResilientFetch {
         return -1
     }
 
-    fun dechunk(body: ByteArray): ByteArray {
+    fun dechunk(body: ByteArray,
+                maxBytes: Int = MAX_BYTES): ByteArray {
         val out = ByteArrayOutputStream()
         var pos = 0
         while (pos < body.size) {
@@ -522,19 +989,64 @@ object ResilientFetch {
                 if (body[i] == '\r'.code.toByte() &&
                     body[i + 1] == '\n'.code.toByte()) { eol = i; break }
             }
-            if (eol < 0) break
-            val size = String(body, pos, eol - pos, Charsets.UTF_8)
-                .trim().substringBefore(';').toIntOrNull(16) ?: break
-            if (size == 0) break
+            if (eol < 0) throw IllegalStateException(
+                "incomplete chunked body")
+            val sizeText = String(body, pos, eol - pos,
+                Charsets.UTF_8).trim().substringBefore(';')
+                .trim()
+            // Hex digits only: "-1"/"+5"/"0x10" are not
+            // chunk sizes (negative size crashed/misread).
+            if (sizeText.isEmpty() || sizeText.length > 8 ||
+                !sizeText.all { it in '0'..'9' ||
+                    it in 'a'..'f' || it in 'A'..'F' })
+                throw IllegalStateException("bad chunk size")
+            val size = sizeText.toLong(16)
+            if (size > maxBytes) throw IllegalStateException(
+                "chunk too large")
             val start = eol + 2
-            val end = minOf(start + size, body.size)
-            out.write(body, start, end - start)
+            if (size == 0L) {
+                // Trailers until an empty line; a body
+                // ending right after the 0-chunk is also
+                // accepted (close-delimited).
+                var t = start
+                while (t < body.size) {
+                    var te = -1
+                    for (i in t until body.size - 1) {
+                        if (body[i] == '\r'.code.toByte() &&
+                            body[i + 1] ==
+                            '\n'.code.toByte()) { te = i; break }
+                    }
+                    if (te < 0) throw IllegalStateException(
+                        "incomplete chunk trailers")
+                    if (te == t) break
+                    t = te + 2
+                }
+                return out.toByteArray()
+            }
+            if (size > body.size - start - 2)
+                throw IllegalStateException(
+                    "incomplete chunked body")
+            val end = start + size.toInt()
+            // Chunk data must be followed by CRLF.
+            if (body[end] != '\r'.code.toByte() ||
+                body[end + 1] != '\n'.code.toByte())
+                throw IllegalStateException("bad chunk ending")
+            out.write(body, start, size.toInt())
+            if (out.size() > maxBytes)
+                throw TooLargeException()
             pos = end + 2
         }
-        return out.toByteArray()
+        throw IllegalStateException("incomplete chunked body")
     }
 
-    private fun maybeGunzip(bytes: ByteArray, encoding: String):
+    /** True when chunked [body] holds the final chunk
+     *  (trailers included). */
+    internal fun chunkedComplete(body: ByteArray): Boolean =
+        try { dechunk(body); true }
+        catch (e: Exception) { false }
+
+    private fun maybeGunzip(bytes: ByteArray, encoding: String,
+                            maxBytes: Int = MAX_BYTES):
             ByteArray {
         val isGzip = encoding.contains("gzip", true) ||
             (bytes.size > 2 && bytes[0] == 0x1f.toByte() &&
@@ -543,8 +1055,11 @@ object ResilientFetch {
         return try {
             readCapped(
                 java.util.zip.GZIPInputStream(bytes.inputStream()),
-                MAX_BYTES)
+                maxBytes)
         } catch (e: TooLargeException) { throw e }
-        catch (e: Exception) { bytes }
+        // Corrupt gzip returned as raw "success" imported
+        // a partial subscription as if complete.
+        catch (e: Exception) {
+            throw IllegalStateException("corrupt gzip") }
     }
 }

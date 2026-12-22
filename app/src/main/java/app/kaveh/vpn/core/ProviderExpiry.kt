@@ -82,7 +82,12 @@ object ProviderExpiry {
                 val f = SimpleDateFormat(pat, Locale.US)
                 f.timeZone = TimeZone.getTimeZone("UTC")
                 f.isLenient = false
-                return f.parse(s)?.time ?: continue
+                // Full-consumption parse: DateFormat.parse
+                // happily accepts "2027-01-01junk" by prefix.
+                val pos = java.text.ParsePosition(0)
+                val date = f.parse(s, pos)
+                if (date != null && pos.index == s.length)
+                    return date.time
             } catch (e: Exception) { /* next */ }
         }
         return 0
@@ -100,6 +105,130 @@ object ProviderExpiry {
         }
         return null
     }
+
+    // ---- structural JSON (depth-capped) ----
+    // First-regex-match-anywhere picked expiry/plan from
+    // unrelated nested objects (an old trial, an error
+    // blob). Parse structure and read fields from the
+    // object they belong to.
+    internal fun parseJson(text: String): Any? {
+        var i = 0
+        fun ws() { while (i < text.length &&
+            text[i] in " \t\r\n") i++ }
+        fun value(depth: Int): Any? {
+            if (depth > 32) return null
+            ws(); if (i >= text.length) return null
+            return when (text[i]) {
+                '{' -> {
+                    i++; val m = LinkedHashMap<String, Any?>()
+                    ws()
+                    if (i < text.length && text[i] == '}') {
+                        i++; return m }
+                    while (i < text.length) {
+                        ws()
+                        val k = value(depth + 1) as? String
+                            ?: return null
+                        ws()
+                        if (i >= text.length ||
+                            text[i] != ':') return null
+                        i++; ws()
+                        if (i >= text.length ||
+                            text[i] in ",}]") return null
+                        m[k] = value(depth + 1)
+                        ws()
+                        if (i >= text.length) return null
+                        when (text[i]) {
+                            ',' -> i++
+                            '}' -> { i++; return m }
+                            else -> return null
+                        }
+                    }
+                    null
+                }
+                '[' -> {
+                    i++; val l = mutableListOf<Any?>()
+                    ws()
+                    if (i < text.length && text[i] == ']') {
+                        i++; return l }
+                    while (i < text.length) {
+                        ws()
+                        if (i < text.length &&
+                            text[i] in ",]}") return null
+                        l += value(depth + 1)
+                        ws()
+                        if (i >= text.length) return null
+                        when (text[i]) {
+                            ',' -> i++
+                            ']' -> { i++; return l }
+                            else -> return null
+                        }
+                    }
+                    null
+                }
+                '"' -> {
+                    i++; val sb = StringBuilder()
+                    while (i < text.length) {
+                        val c = text[i++]
+                        when (c) {
+                            '"' -> return sb.toString()
+                            '\\' -> {
+                                if (i >= text.length)
+                                    return null
+                                when (val e = text[i++]) {
+                                    '"', '\\', '/' ->
+                                        sb.append(e)
+                                    'b' -> sb.append('\b')
+                                    'f' -> sb.append('\u000C')
+                                    'n' -> sb.append('\n')
+                                    'r' -> sb.append('\r')
+                                    't' -> sb.append('\t')
+                                    'u' -> {
+                                        if (i + 4 > text.length)
+                                            return null
+                                        sb.append(text.substring(
+                                            i, i + 4)
+                                            .toIntOrNull(16)
+                                            ?.toChar() ?: return null)
+                                        i += 4
+                                    }
+                                    else -> return null
+                                }
+                            }
+                            else -> sb.append(c)
+                        }
+                    }
+                    null
+                }
+                't' -> if (text.startsWith("true", i)) {
+                    i += 4; true } else null
+                'f' -> if (text.startsWith("false", i)) {
+                    i += 5; false } else null
+                'n' -> if (text.startsWith("null", i)) {
+                    i += 4; null } else null
+                else -> {
+                    val start = i
+                    while (i < text.length &&
+                        text[i] in "-+0123456789.eE") i++
+                    if (i == start) null
+                    else text.substring(start, i)
+                        .toDoubleOrNull()
+                }
+            }
+        }
+        val v = value(0)
+        ws()
+        return if (i >= text.length) v else null
+    }
+
+    private fun asMap(v: Any?): Map<*, *>? = v as? Map<*, *>
+    private fun fieldText(m: Map<*, *>, k: String): String? =
+        when (val v = m[k]) {
+            is String -> v
+            is Double -> if (v % 1.0 == 0.0)
+                v.toLong().toString() else v.toString()
+            is Boolean -> v.toString()
+            else -> null
+        }
 
     /** Escape a string for embedding in JSON, including all
      *  control characters (a raw tab/control in a password made
@@ -130,47 +259,45 @@ object ProviderExpiry {
 
     // ---- response parsers (pure, fixture-tested) ----
 
-    /** Nord GET /v1/users/services: array, may include expired
-     *  services; pick the service with the latest expiry and
-     *  take the plan name from THAT service object (the first
-     *  name in the array may belong to an expired/other plan). */
+    /** Nord GET /v1/users/services: array (or wrapped),
+     *  may include expired/cancelled services; pick the
+     *  latest expiry among ACTIVE services only, plan from
+     *  that same object. Numeric expires_at accepted. */
     fun parseNordServices(json: String): Info {
-        // Split into top-level objects (brace counting that
-        // respects strings/escapes) so each expires_at stays
-        // paired with the name in its own object.
-        val objects = mutableListOf<String>()
-        var depth = 0; var inStr = false; var esc = false
-        var objStart = -1
-        for (i in json.indices) {
-            val ch = json[i]
-            if (inStr) {
-                if (esc) esc = false
-                else if (ch == '\\') esc = true
-                else if (ch == '"') inStr = false
-                continue
-            }
-            when (ch) {
-                '"' -> inStr = true
-                '{' -> { if (depth == 0) objStart = i; depth++ }
-                '}' -> {
-                    if (depth > 0) depth--
-                    if (depth == 0 && objStart >= 0) {
-                        objects += json.substring(objStart, i + 1)
-                        objStart = -1
-                    }
-                }
-            }
+        val root = parseJson(json)
+        val items: List<*> = when {
+            root is List<*> -> root
+            asMap(root)?.get("services") is List<*> ->
+                asMap(root)!!["services"] as List<*>
+            asMap(root) != null -> listOf(root)
+            else -> emptyList<Any?>()
         }
         var bestExpiry = 0L; var bestPlan = ""
-        for (obj in objects) {
-            val expiry = Regex(
-                "\"expires_at\"\\s*:\\s*\"([^\"]+)\"")
-                .find(obj)?.let { parseDateMs(it.groupValues[1]) }
-                ?: 0L
+        for (item in items) {
+            val obj = asMap(item) ?: continue
+            val service = asMap(obj["service"])
+            val status = (fieldText(obj, "status")
+                ?: service?.let { fieldText(it, "status") }
+                ?: "").lowercase()
+            val inactive = status in setOf("expired",
+                "cancelled", "canceled", "inactive",
+                "terminated", "refunded") ||
+                fieldText(obj, "is_active") == "false" ||
+                fieldText(obj, "expired") == "true" ||
+                service?.let {
+                    fieldText(it, "is_active") } == "false"
+            if (inactive) continue
+            val expiry = parseDateMs(
+                fieldText(obj, "expires_at")
+                    ?: fieldText(obj, "expiry_date")
+                    ?: service?.let {
+                        fieldText(it, "expires_at") })
             if (expiry <= bestExpiry) continue
             bestExpiry = expiry
-            bestPlan = Regex("\"name\"\\s*:\\s*\"([^\"]+)\"")
-                .findAll(obj).map { it.groupValues[1] }
+            bestPlan = listOfNotNull(
+                service?.let { fieldText(it, "name") },
+                fieldText(obj, "name"),
+                fieldText(obj, "plan"))
                 .firstOrNull { it.contains("Nord", true) ||
                     it.contains("VPN", true) } ?: ""
         }
@@ -180,21 +307,59 @@ object ProviderExpiry {
             plan = bestPlan.ifBlank { "NordVPN" })
     }
 
-    /** Generic expiry fields used by PIA/IPVanish APIs. */
+    /** Generic expiry fields used by PIA/IPVanish APIs.
+     *  Structural: root object first, then the known
+     *  subscription/account/data containers; fields are
+     *  read from one object, never first-match-anywhere.
+     *  due_date/next_due_date are billing dates, NOT
+     *  expiry, and are deliberately not read. */
     fun parseGenericExpiry(json: String, planKeys: List<String>): Info {
-        val expiry = parseDateMs(jsonField(json,
+        val expiryKeys = listOf(
             "expires_at", "expiry_date", "expiration_date",
             "expires", "expiry", "expire_date", "end_date",
-            "subscription_expiry", "valid_until", "renewal_date",
-            "expiration_time", "sub_end_epoch",
-            "next_due_date", "due_date"))
-        val plan = jsonField(json, *planKeys.toTypedArray()) ?: ""
-        val active = jsonField(json, "active", "is_active",
-            "subscription_active")
-        val expired = jsonField(json, "expired")
-        return Info(expiryMs = expiry, plan = plan,
-            refused = expired == "true" ||
-                (active == "false" && expiry == 0L))
+            "subscription_expiry", "valid_until",
+            "expiration_time", "sub_end_epoch")
+        val root = asMap(parseJson(json))
+        val candidates = mutableListOf<Map<*, *>>()
+        if (root != null) {
+            candidates += root
+            for (k in listOf("subscription", "account",
+                    "data", "user", "result")) {
+                asMap(root[k])?.let { candidates += it }
+            }
+        }
+        for (obj in candidates) {
+            val expiry = expiryKeys.firstNotNullOfOrNull {
+                parseDateMs(fieldText(obj, it))
+                    .takeIf { ms -> ms > 0 } } ?: 0L
+            val plan = planKeys.firstNotNullOfOrNull {
+                fieldText(obj, it)?.takeIf { v ->
+                    v.isNotBlank() } }
+                ?: root?.let { r ->
+                    planKeys.firstNotNullOfOrNull {
+                        fieldText(r, it)?.takeIf { v ->
+                            v.isNotBlank() } } } ?: ""
+            if (expiry > 0 || obj === root) {
+                val active = listOf("active", "is_active",
+                    "subscription_active")
+                    .firstNotNullOfOrNull {
+                        fieldText(obj, it) }
+                val expired = fieldText(obj, "expired")
+                val status = (fieldText(obj, "status") ?: "")
+                    .lowercase()
+                if (expiry > 0) return Info(
+                    expiryMs = expiry, plan = plan,
+                    refused = expired == "true" ||
+                        status in setOf("expired",
+                            "cancelled", "canceled"))
+                if (obj === candidates.lastOrNull())
+                    return Info(expiryMs = 0, plan = plan,
+                        refused = expired == "true" ||
+                            (active == "false"))
+            }
+        }
+        // Unparseable shape: no expiry invented.
+        return Info()
     }
 
     // ---- fetchers (blocking IO; call off UI thread) ----
@@ -284,12 +449,12 @@ object ProviderExpiry {
             listOf("plan", "plan_name", "subscription_plan"))
     }
 
-    /** IPVanish refusal classifier (pure): 401 / error code =
-     *  credentials refused; 403 = temporary block, not refused. */
+    /** IPVanish refusal classifier (pure): ONLY 401 means the
+     *  credentials were refused. A 200 carrying an error code,
+     *  a 403 block, or any other answer must not mark the
+     *  account expired/refused (Saeid's rule). */
     fun ipVanishRefused(httpCode: Int, body: String): Boolean =
-        httpCode == 401 ||
-            (httpCode != 403 && jsonField(body, "code") != null &&
-                jsonField(body, "account_type") == null)
+        httpCode == 401
 
     private fun fetchIpVanish(account: ProviderAccount): Info {
         // Unofficial app login API (reverse-engineered, several
@@ -317,9 +482,10 @@ object ProviderExpiry {
             refused = ipVanishRefused(r.httpCode, body),
             noteFa = if (r.httpCode == 403)
                 "IPVanish موقتاً بلاک کرده (تلاش زیاد)؛ بعداً دوباره بزن"
-            else if (r.httpCode == 401 ||
-                jsonField(body, "code") != null)
+            else if (r.httpCode == 401)
                 "IPVanish یوزر/پسورد رو رد کرد؛ ممکنه اکانت تموم شده باشه"
+            else if (jsonField(body, "code") != null)
+                "IPVanish لاگین رو قبول نکرد ولی اکانت تموم‌شده حساب نشد؛ بعداً دوباره بزن"
             else r.messageFa().ifBlank {
                 "IPVanish جواب ${r.httpCode} داد" })
         val info = parseGenericExpiry(body,

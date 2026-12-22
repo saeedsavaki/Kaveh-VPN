@@ -28,6 +28,59 @@ object SsPlugin {
      *  SS outbound here; the service owns the relay lifecycle. */
     const val RELAY_PORT = 18189
 
+    /** Port the currently-running relay actually bound.
+     *  Normally RELAY_PORT; an ephemeral fallback when the
+     *  fixed port stayed busy (parallel obfs-tls tests used
+     *  to crash the whole sweep with BindException, and a
+     *  test while an obfs config was connected could never
+     *  bind). The builder reads this AFTER the relay starts
+     *  (test path) so JSON and relay agree. */
+    @Volatile var activeRelayPort: Int = RELAY_PORT
+
+    /**
+     * Per-endpoint relay ports: parallel obfs-tls tests each
+     * bind their own port (fixed first, ephemeral after) and
+     * register it under their server endpoint, so the builder
+     * for config A never reads the port test B just bound
+     * (the old single global was a race). A stack per key:
+     * duplicate configs for one server can run at once, and
+     * stopping one relay only removes its own port.
+     */
+    private val relayPorts =
+        mutableMapOf<String, MutableList<Int>>()
+
+    private fun relayKey(host: String, port: Int,
+                         obfsHost: String) =
+        "${host.lowercase()}|$port|${obfsHost.lowercase()}"
+
+    internal fun registerRelay(host: String, port: Int,
+                               obfsHost: String,
+                               boundPort: Int) {
+        synchronized(relayPorts) {
+            relayPorts.getOrPut(
+                relayKey(host, port, obfsHost)) {
+                mutableListOf() } += boundPort
+        }
+    }
+
+    internal fun unregisterRelay(host: String, port: Int,
+                                 obfsHost: String,
+                                 boundPort: Int) {
+        synchronized(relayPorts) {
+            val key = relayKey(host, port, obfsHost)
+            relayPorts[key]?.remove(boundPort)
+            if (relayPorts[key].isNullOrEmpty())
+                relayPorts.remove(key)
+        }
+    }
+
+    fun relayPortFor(host: String, port: Int,
+                     obfsHost: String): Int? =
+        synchronized(relayPorts) {
+            relayPorts[relayKey(host, port, obfsHost)]
+                ?.lastOrNull()
+        }
+
     sealed interface Plan {
         object None : Plan
         /** Emit SS outbound with these stream-param overrides. */
@@ -74,22 +127,83 @@ object SsPlugin {
         return Parsed(name, opts, flags)
     }
 
+    /** SHA-256 hex pin from a v2ray-plugin certRaw value
+     *  (base64 DER, or base64 of a PEM block), or null when
+     *  it does not decode to a certificate-shaped blob. */
+    internal fun certRawPin(raw: String): String? {
+        fun b64(s: String): ByteArray? = try {
+            val norm = s.trim().replace('-', '+')
+                .replace('_', '/').replace(Regex("\\s"), "")
+            java.util.Base64.getDecoder().decode(
+                norm + "=".repeat((4 - norm.length % 4) % 4))
+        } catch (e: Exception) { null }
+        var der = b64(raw) ?: return null
+        val asText = String(der, Charsets.UTF_8)
+        if (asText.contains("BEGIN CERTIFICATE")) {
+            val body = asText.substringAfter(
+                "BEGIN CERTIFICATE-----")
+                .substringBefore("-----END CERTIFICATE")
+            der = b64(body) ?: return null
+        }
+        if (der.size < 32) return null
+        return java.security.MessageDigest
+            .getInstance("SHA-256").digest(der)
+            .joinToString("") { "%02x".format(it) }
+    }
+
     fun plan(config: ServerConfig): Plan {
         if (config.protocol != Protocol.SHADOWSOCKS) return Plan.None
         val raw = config.params["plugin"]?.takeIf { it.isNotBlank() }
             ?: return Plan.None
-        val p = parse(raw) ?: return Plan.None
+        // Non-blank plugin with an empty name (";tls", ";")
+        // used to parse to null and silently become
+        // Plan.None: connect dialed plain SS at a plugin
+        // endpoint. A plugin we cannot even name is
+        // unsupported, never absent.
+        val p = parse(raw) ?: return Plan.Unsupported(
+            "پلاگین Shadowsocks این کانفیگ اسم نداره و " +
+                "قابل خوندن نیست؛ این سرور وصل نمی‌شه.")
         val o = p.opts
         return when (p.name) {
             "v2ray-plugin", "xray-plugin" -> {
                 val mode = (o["mode"] ?: o["obfs"] ?: "websocket")
                     .lowercase()
                 val tls = "tls" in p.flags ||
-                    o["tls"]?.lowercase() in listOf("1", "true") ||
+                    ConfigParser.boolString(o["tls"]) ||
                     mode == "https"
-                val host = o["host"] ?: o["obfs-host"] ?: config.host
-                val path = o["path"] ?: "/"
-                val mux = (o["mux"]?.toIntOrNull() ?: 0) != 0
+                // Host may be a comma list; SNI/Host take one.
+                // After DoH pinning config.host is an IP; the
+                // plugin SNI/Host must stay the original name.
+                val fallbackHost =
+                    config.params["originalHost"]
+                        ?.takeIf { it.isNotBlank() }
+                        ?: config.host
+                val host = (o["host"] ?: o["obfs-host"]
+                    ?: fallbackHost).split(',').first().trim()
+                    .ifBlank { fallbackHost }
+                val path = o["path"] ?: o["obfs-uri"]
+                    ?: o["uri"] ?: "/"
+                // mux=true/1/yes (and a bare mux flag), not
+                // only mux=<number>.
+                val mux = "mux" in p.flags ||
+                    ConfigParser.boolString(o["mux"]) ||
+                    (o["mux"]?.toIntOrNull() ?: 0) != 0
+                // certRaw pins the server certificate; cert=
+                // names a file we cannot read. Either way,
+                // silently verifying normally (or not at all)
+                // is wrong: pin when we can, reject when not.
+                val certRaw = o["certraw"] ?: o["cert-raw"]
+                val pin = certRaw?.let { certRawPin(it) }
+                if (certRaw != null && pin == null)
+                    return Plan.Unsupported(
+                        "certRaw پلاگین Shadowsocks معتبر نیست؛ " +
+                            "این سرور وصل نمی‌شه.")
+                if (o["cert"] != null)
+                    return Plan.Unsupported(
+                        "پلاگین Shadowsocks با cert فایلی " +
+                            "پشتیبانی نمی‌شه؛ این سرور وصل نمی‌شه.")
+                val pinOverrides = if (pin != null)
+                    mapOf("pinSHA256" to pin) else emptyMap()
                 when (mode) {
                     "websocket", "ws", "http", "https" -> Plan.Native(
                         mapOf(
@@ -98,17 +212,21 @@ object SsPlugin {
                             "path" to path,
                             "security" to if (tls) "tls" else "none",
                             "sni" to host,
+                            // ws upgrade cannot ride h2.
+                            "alpn" to "http/1.1",
                             "headerType" to "none",
-                        ), forceMux = mux)
+                        ) + pinOverrides, forceMux = mux)
                     "grpc" -> Plan.Native(
                         mapOf(
                             "type" to "grpc",
                             "host" to host,
-                            "serviceName" to path.trim('/'),
+                            "serviceName" to
+                                path.trimStart('/'),
                             "security" to if (tls) "tls" else "none",
                             "sni" to host,
+                            "alpn" to "h2",
                             "headerType" to "none",
-                        ), forceMux = mux)
+                        ) + pinOverrides, forceMux = mux)
                     else -> Plan.Unsupported(
                         "پلاگین Shadowsocks با حالت «$mode» " +
                             "پشتیبانی نمی‌شه؛ این سرور وصل نمی‌شه.")
@@ -117,14 +235,24 @@ object SsPlugin {
             "obfs-local", "simple-obfs", "obfs" -> {
                 val mode = (o["obfs"] ?: o["mode"] ?: "http")
                     .lowercase()
-                val host = o["obfs-host"] ?: o["host"] ?: config.host
+                val fallbackHost =
+                    config.params["originalHost"]
+                        ?.takeIf { it.isNotBlank() }
+                        ?: config.host
+                val host = (o["obfs-host"] ?: o["host"]
+                    ?: fallbackHost).split(',').first().trim()
+                    .ifBlank { fallbackHost }
                 when (mode) {
                     "http" -> Plan.Native(
                         mapOf(
                             "type" to "tcp",
                             "headerType" to "http",
                             "host" to host,
-                            "path" to "/",
+                            // obfs-uri is the fake HTTP path;
+                            // hardcoding "/" 404'd on servers
+                            // that check it.
+                            "path" to (o["obfs-uri"]
+                                ?: o["uri"] ?: o["path"] ?: "/"),
                             "security" to "none",
                         ), forceMux = false)
                     "tls" -> Plan.RelayTls(host)
@@ -208,8 +336,11 @@ object SsCheck {
             // must be a full-length base64 key.
             val ok = password.trim().split(':').all { seg ->
                 val decoded = try {
+                    val norm = seg.trim()
+                        .replace('-', '+').replace('_', '/')
                     java.util.Base64.getDecoder().decode(
-                        seg.replace('-', '+').replace('_', '/'))
+                        norm + "=".repeat(
+                            (4 - norm.length % 4) % 4))
                 } catch (e: Exception) { null }
                 decoded != null && decoded.size == need
             }
@@ -242,11 +373,61 @@ class SsObfsTlsRelay(
     private val clients = mutableSetOf<Socket>()
     private val random = SecureRandom()
 
-    /** Bind and start accepting; returns the bound port. */
+    private var boundPort: Int = -1
+
+    /** Bind and start accepting; returns the bound port.
+     *  The fixed port is tried first (the connect path
+     *  builds its JSON before the relay starts, so it must
+     *  land there when free); if another obfs-tls test in
+     *  the same sweep holds it, bind an ephemeral port
+     *  immediately instead of stalling the sweep, and
+     *  register it under this relay's endpoint so the
+     *  builder for THIS config finds THIS port.
+     *  Never throws BindException into the sweep. */
     fun start(port: Int = SsPlugin.RELAY_PORT): Int {
         val ss = ServerSocket()
         ss.reuseAddress = true
-        ss.bind(InetSocketAddress("127.0.0.1", port))
+        try {
+            ss.bind(InetSocketAddress("127.0.0.1", port))
+        } catch (e: java.net.BindException) {
+            try { ss.close() } catch (ignored: Exception) { }
+            if (port != SsPlugin.RELAY_PORT) throw e
+            val eph = ServerSocket()
+            eph.reuseAddress = true
+            eph.bind(InetSocketAddress("127.0.0.1", 0))
+            return startAccepting(eph)
+        }
+        return startAccepting(ss)
+    }
+
+    /** Connect-path start: the core JSON already names
+     *  [port], so an ephemeral fallback would leave the live
+     *  core dialing a test relay (wrong server, then a dead
+     *  port when the test ends). Wait for the fixed port to
+     *  free instead; throw if it never does. */
+    fun startExact(port: Int = SsPlugin.RELAY_PORT,
+                   waitMs: Long = 15_000): Int {
+        val deadline = System.currentTimeMillis() + waitMs
+        while (true) {
+            val ss = ServerSocket()
+            ss.reuseAddress = true
+            try {
+                ss.bind(InetSocketAddress("127.0.0.1", port))
+                return startAccepting(ss)
+            } catch (e: java.net.BindException) {
+                try { ss.close() } catch (ignored: Exception) { }
+                if (System.currentTimeMillis() >= deadline)
+                    throw e
+                Thread.sleep(200)
+            }
+        }
+    }
+
+    private fun startAccepting(ss: ServerSocket): Int {
+        boundPort = ss.localPort
+        SsPlugin.activeRelayPort = boundPort
+        SsPlugin.registerRelay(serverHost, serverPort,
+            obfsHost, boundPort)
         server = ss
         Thread {
             while (!ss.isClosed) {
@@ -263,6 +444,12 @@ class SsObfsTlsRelay(
     fun stop() {
         try { server?.close() } catch (e: Exception) { }
         server = null
+        if (boundPort > 0)
+            SsPlugin.unregisterRelay(serverHost, serverPort,
+                obfsHost, boundPort)
+        if (SsPlugin.activeRelayPort == boundPort)
+            SsPlugin.activeRelayPort = SsPlugin.RELAY_PORT
+        boundPort = -1
         synchronized(clients) {
             clients.forEach { try { it.close() } catch (e: Exception) { } }
             clients.clear()
@@ -276,13 +463,30 @@ class SsObfsTlsRelay(
             val up = Socket()
             protect(up)
             up.tcpNoDelay = true
-            up.connect(InetSocketAddress(serverHost, serverPort),
+            // Resolve under a deadline (InetSocketAddress
+            // resolved inside connect with none, and the
+            // DNS query itself bypassed protect()).
+            val addr = HandshakeTester.resolveCached(
+                serverHost, budgetMs = 5_000)
+            up.connect(InetSocketAddress(addr, serverPort),
                 15_000)
             upstream = up
             synchronized(clients) { clients += up }
+            // Handshake timeout: first chunk and the fake
+            // ServerHello flight must arrive promptly; once
+            // established, idle connections may live as long
+            // as the core keeps them (timeout cleared).
+            client.soTimeout = 15_000
+            up.soTimeout = 15_000
             pump(client.getInputStream(),
                 client.getOutputStream(),
-                up.getInputStream(), up.getOutputStream())
+                up.getInputStream(), up.getOutputStream(),
+                onEstablished = {
+                    try { client.soTimeout = 0 }
+                    catch (e: Exception) { }
+                    try { up.soTimeout = 0 }
+                    catch (e: Exception) { }
+                })
             try { up.shutdownOutput() } catch (e: Exception) { }
         } catch (e: Exception) {
             // Dead server / reset: closing both ends is the
@@ -300,7 +504,16 @@ class SsObfsTlsRelay(
     /** Framing pump, stream-based so it is unit-testable
      *  without sockets (build VM intercepts Java loopback). */
     internal fun pump(cin: InputStream, cout: OutputStream,
-                      uin: InputStream, uout: OutputStream) {
+                      uin: InputStream, uout: OutputStream,
+                      onEstablished: () -> Unit = {}) {
+        fun closeQuietly(c: java.io.Closeable) {
+            try { c.close() } catch (e: Exception) { }
+        }
+        fun closeAll() {
+            closeQuietly(cin); closeQuietly(cout)
+            closeQuietly(uin); closeQuietly(uout)
+        }
+        try {
             // First chunk -> inside the ClientHello. SS writes
             // its salt+header first; one read is the chunk the
             // real obfs-local would embed.
@@ -311,10 +524,14 @@ class SsObfsTlsRelay(
             uout.flush()
             // Upstream -> client: discard the fake ServerHello
             // flight, then unframe application-data records.
+            // When this side ends, close BOTH directions so
+            // the client->upstream loop cannot block forever
+            // on a dead server (and vice versa below).
             val reader = Thread {
                 try {
                     discardFully(uin, SERVER_FLIGHT)
                     var firstRecord = true
+                    var established = false
                     while (true) {
                         // First record's type/version already
                         // rode inside the 105-byte flight; later
@@ -324,21 +541,40 @@ class SsObfsTlsRelay(
                         val len = readRecordLength(uin) ?: break
                         copyFully(uin, cout, len)
                         cout.flush()
+                        // Established only after the first
+                        // real record: clearing timeouts at
+                        // flight-discard let a server stall
+                        // mid-record forever.
+                        if (!established) {
+                            established = true
+                            onEstablished()
+                        }
                     }
                 } catch (e: Exception) { }
-                try { cout.close() } catch (e: Exception) { }
+                closeAll()
             }.apply { isDaemon = true; start() }
             // Client -> upstream: frame as app-data records.
-            val buf = ByteArray(CHUNK)
-            while (true) {
-                val n = cin.read(buf)
-                if (n < 0) break
-                uout.write(byteArrayOf(0x17, 0x03, 0x03,
-                    (n ushr 8).toByte(), n.toByte()))
-                uout.write(buf, 0, n)
-                uout.flush()
+            try {
+                val buf = ByteArray(CHUNK)
+                while (true) {
+                    val n = cin.read(buf)
+                    if (n < 0) break
+                    uout.write(byteArrayOf(0x17, 0x03, 0x03,
+                        (n ushr 8).toByte(), n.toByte()))
+                    uout.write(buf, 0, n)
+                    uout.flush()
+                }
+            } catch (e: Exception) {
+                // Reader closed cin (upstream died) or the
+                // client reset: either way both ends close.
+            } finally {
+                closeQuietly(uin); closeQuietly(cout)
             }
             reader.join(2_000)
+            closeAll()
+        } finally {
+            closeAll()
+        }
     }
 
     private fun discardFully(input: InputStream, count: Int) {

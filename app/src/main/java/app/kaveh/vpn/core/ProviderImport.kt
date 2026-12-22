@@ -103,10 +103,19 @@ object ProviderImport {
             providerId, base, username, password))
     }
 
-    /** Per-entry decompressed cap for zip import (32 MB). */
-    const val MAX_ZIP_ENTRY_BYTES = 32 * 1024 * 1024
-    /** Total extracted .ovpn text cap for zip import (128 MB). */
-    const val MAX_ZIP_TOTAL_BYTES = 128 * 1024 * 1024
+    /** Per-entry decompressed cap for zip import (4 MB; a
+     *  real .ovpn with inline certs is well under 1 MB). */
+    const val MAX_ZIP_ENTRY_BYTES = 4 * 1024 * 1024
+    /** Total extracted .ovpn text cap for zip import (64 MB). */
+    const val MAX_ZIP_TOTAL_BYTES = 64 * 1024 * 1024
+    /** Entry-count cap: Nord's full zip carries ~15k real
+     *  entries (UDP+TCP) and grows; 20000 truncated it
+     *  mid-alphabet before the per-country cap could run. */
+    const val MAX_ZIP_ENTRIES = 40000
+    /** Scanned-entry cap incl. non-.ovpn/_2.6 duplicates
+     *  (Nord's zip scans ~31k): a zip of millions of junk
+     *  entries must not loop forever. */
+    const val MAX_ZIP_SCANNED_ENTRIES = 80000
 
     /**
      * .ovpn entries from zip bytes (official or bundled).
@@ -115,42 +124,111 @@ object ProviderImport {
      * extraction stops once [maxTotalBytes] of .ovpn text has
      * been read — a zip bomb must not OOM the app.
      */
+    data class ZipReport(
+        val entries: List<Pair<String, String>>,
+        /** True when caps/corruption cut the list short:
+         *  partial success must be surfaced, not silent. */
+        val truncated: Boolean,
+        val skippedOversized: Int = 0)
+
     fun ovpnEntriesFromZip(bytes: ByteArray,
-                           limit: Int = 20000,
+                           limit: Int = MAX_ZIP_ENTRIES,
                            maxEntryBytes: Int = MAX_ZIP_ENTRY_BYTES,
-                           maxTotalBytes: Int = MAX_ZIP_TOTAL_BYTES):
-            List<Pair<String, String>> {
+                           maxTotalBytes: Int = MAX_ZIP_TOTAL_BYTES,
+                           maxScannedEntries: Int =
+                               MAX_ZIP_SCANNED_ENTRIES):
+            List<Pair<String, String>> =
+        ovpnEntriesFromZipWithReport(bytes, limit,
+            maxEntryBytes, maxTotalBytes,
+            maxScannedEntries).entries
+
+    fun ovpnEntriesFromZipWithReport(
+            bytes: ByteArray,
+            limit: Int = MAX_ZIP_ENTRIES,
+            maxEntryBytes: Int = MAX_ZIP_ENTRY_BYTES,
+            maxTotalBytes: Int = MAX_ZIP_TOTAL_BYTES,
+            maxScannedEntries: Int = MAX_ZIP_SCANNED_ENTRIES):
+            ZipReport {
         val out = mutableListOf<Pair<String, String>>()
+        var truncated = false
+        var skippedOversized = 0
+        // Not a zip at all (block page): empty + truncated,
+        // never a clean empty import.
+        if (bytes.size < 4 || bytes[0] != 'P'.code.toByte() ||
+                bytes[1] != 'K'.code.toByte())
+            return ZipReport(out, truncated = true)
         var total = 0L
+        // Hard decompression budget incl. skipped/drained
+        // entries: the old code drained oversized and
+        // non-.ovpn entries via nextEntry uncounted, so a
+        // zip bomb of skipped entries decompressed without
+        // bound. 4x the kept-text cap covers Nord's _2.6
+        // duplicates with room to spare.
+        val hardCap = maxTotalBytes.toLong() * 4
+        var decompressed = 0L
+        var scanned = 0
         java.util.zip.ZipInputStream(bytes.inputStream()).use { zip ->
             var entry = zip.nextEntry
             while (entry != null) {
-                if (out.size >= limit) break
+                if (out.size >= limit) {
+                    truncated = true; break }
+                if (++scanned > maxScannedEntries) {
+                    truncated = true; break }
                 if (entry.name.endsWith(".ovpn", true) &&
                     !entry.name.contains("_2.6.")) {
                     val remaining = maxTotalBytes - total
-                    if (remaining <= 0) break
+                    if (remaining <= 0) {
+                        truncated = true; break }
                     val cap = minOf(maxEntryBytes.toLong(), remaining)
-                    val data = readZipEntryCapped(zip, cap)
+                    val (data, readBytes) =
+                        readZipEntryCapped(zip, cap)
+                    decompressed += readBytes
                     if (data != null) {
                         total += data.size
                         out += entry.name to
                             data.toString(Charsets.UTF_8)
+                    } else {
+                        skippedOversized++
+                        truncated = true
+                        // Oversized: drain the rest, counted.
+                        decompressed += drainZipEntry(
+                            zip, hardCap - decompressed)
                     }
-                    // Oversized entry: skipped; nextEntry drains
-                    // the rest without allocating it.
+                } else {
+                    decompressed += drainZipEntry(
+                        zip, hardCap - decompressed)
                 }
+                if (decompressed > hardCap) {
+                    truncated = true; break }
                 entry = zip.nextEntry
             }
         }
-        return out
+        return ZipReport(out, truncated, skippedOversized)
+    }
+
+    /** Drain one zip entry without allocating, counting
+     *  bytes; stops early past [budget] (caller then stops
+     *  extraction entirely). Returns bytes drained. */
+    private fun drainZipEntry(
+            zip: java.util.zip.ZipInputStream,
+            budget: Long): Long {
+        val buf = ByteArray(64 * 1024)
+        var total = 0L
+        while (true) {
+            val n = zip.read(buf)
+            if (n < 0) break
+            total += n
+            if (total > budget) break
+        }
+        return total
     }
 
     /** Read one zip entry, returning null as soon as it grows
-     *  past [cap] bytes (the remainder is left for the caller
-     *  to drain via nextEntry). */
+     *  past [cap] bytes, plus how many bytes were read (the
+     *  remainder is left for the caller to drain, counted). */
     private fun readZipEntryCapped(
-            zip: java.util.zip.ZipInputStream, cap: Long): ByteArray? {
+            zip: java.util.zip.ZipInputStream,
+            cap: Long): Pair<ByteArray?, Long> {
         val out = java.io.ByteArrayOutputStream()
         val buf = ByteArray(64 * 1024)
         var total = 0L
@@ -158,10 +236,10 @@ object ProviderImport {
             val n = zip.read(buf)
             if (n < 0) break
             total += n
-            if (total > cap) return null
+            if (total > cap) return null to total
             out.write(buf, 0, n)
         }
-        return out.toByteArray()
+        return out.toByteArray() to total
     }
 
     /**
@@ -174,7 +252,8 @@ object ProviderImport {
                            username: String, password: String):
             Pair<List<ServerConfig>, String> {
         if (providerId == "privatevpn") {
-            val r = ResilientFetch.fetchOnline(PRIVATEVPN_LIST_URL)
+            val r = ResilientFetch.fetchOnline(PRIVATEVPN_LIST_URL,
+                maxBytes = 4 * 1024 * 1024)
             val html = (if (r.ok) r.text() else null)
                 ?: return emptyList<ServerConfig>() to
                     r.messageFa().ifBlank {
@@ -196,35 +275,83 @@ object ProviderImport {
                     "دانلود لیست نشد (جواب ${r.httpCode})" }
                 emptyList()
             } else {
-                fromOvpnEntries(providerId, group,
-                    ovpnEntriesFromZip(r.bytes), username, password)
+                try {
+                    val report =
+                        ovpnEntriesFromZipWithReport(r.bytes)
+                    if (report.truncated)
+                        lastError = "لیست سرور کامل نیومد " +
+                            "(بریده شد)؛ بخشی از سرورها نیستن"
+                    fromOvpnEntries(providerId, group,
+                        report.entries,
+                        username, password)
+                } catch (e: Exception) {
+                    // Corrupt/block-page zip: Persian error
+                    // per contract, not a raw ZipException.
+                    lastError = "فایل لیست سرور خراب بود؛ " +
+                        "دوباره تلاش کن"
+                    emptyList()
+                }
             }
         }
         val extra = extraProtocolConfigs(
             providerId, configs, username, password)
+        // Partial success (one zip of two failed) must say so,
+        // not report a clean full import.
         return withExtras(configs, extra,
-            lastError.ifBlank { "لیست سرور نیومد؛ اینترنت رو چک کن" })
+            lastError.ifBlank { "لیست سرور نیومد؛ اینترنت رو چک کن" },
+            partialError = if (configs.isNotEmpty()) lastError
+                else "")
     }
 
-    private fun withCreds(c: ServerConfig, user: String, pass: String) =
-        c.copy(params = c.params + mapOf("username" to user,
-            "password" to pass))
+    private fun withCreds(c: ServerConfig, providerId: String,
+                          user: String, pass: String) =
+        c.copy(params = c.params + mapOf(
+            "provider_id" to providerId,
+            "username" to user.trim(), "password" to pass))
 
     /** Generic: .ovpn entries (filename to text) -> configs. */
     fun fromOvpnEntries(providerId: String, group: String,
                         entries: List<Pair<String, String>>,
                         username: String, password: String,
-                        limit: Int = 20000): List<ServerConfig> {
+                        limit: Int = MAX_ZIP_ENTRIES): List<ServerConfig> {
+        // Nord memory: ~15k entries each carrying a ~2.9k
+        // template were all parsed into configs (raw
+        // retained) before the per-country cap discarded
+        // ~88% — transient peak well over 100MB. Pre-sample
+        // entries per country/transport from the filename
+        // (40 kept, cap to 15 after parse) so the parse
+        // itself is bounded.
+        val effectiveEntries = if (providerId == "nordvpn") {
+            val groups = entries.groupBy { (file, _) ->
+                val cc = Regex(
+                    "(?:^|/)([a-z]{2})(?:\\d+|-)[a-z0-9-]*\\.")
+                    .find(file)?.groupValues?.get(1)
+                    ?.uppercase() ?: "??"
+                cc to if (file.contains("tcp", true))
+                    "tcp" else "udp"
+            }
+            groups.values.flatMap { list ->
+                if (list.size <= 40) list
+                else (0 until 40).map { i ->
+                    list[(i.toLong() * list.size / 40)
+                        .toInt()] }
+            }
+        } else entries
         val out = mutableListOf<ServerConfig>()
         val seen = mutableSetOf<String>()
-        for ((file, text) in entries) {
+        for ((file, text) in effectiveEntries) {
             if (!file.endsWith(".ovpn", true)) continue
             if (file.contains("_2.6.")) continue // Nord duplicate variant
-            val base = file.substringAfterLast('/').removeSuffix(".ovpn")
+            // .OVPN is accepted above, so strip the suffix
+            // case-insensitively too (it leaked into city/name).
+            val fileName = file.substringAfterLast('/')
+            val base = if (fileName.endsWith(".ovpn", true))
+                fileName.dropLast(5) else fileName
             val parsed = ConfigParser.parseOvpn(text, group, base)
                 ?: continue
-            val key = parsed.host + ":" + parsed.port + ":" +
-                (parsed.params["transport"] ?: "")
+            val key = parsed.host.lowercase() + ":" +
+                parsed.port + ":" +
+                (parsed.params["transport"] ?: "").lowercase()
             if (!seen.add(key)) continue
             var (city, cc) = cityCountry(providerId, base, parsed.host)
             if (cc.isEmpty()) {
@@ -239,9 +366,14 @@ object ProviderImport {
                 }
             }
             out += withCreds(parsed.copy(
-                id = "$providerId-$key".hashCode().toString(),
+                // Structured id: provider/protocol/transport/
+                // host/port, stable across imports (the old
+                // hashCode id could collide across providers).
+                id = "$providerId-openvpn-" +
+                    "${(parsed.params["transport"] ?: "udp")
+                        .lowercase()}-${parsed.host}-${parsed.port}",
                 name = city.ifBlank { base }, city = city,
-                countryCode = cc), username, password)
+                countryCode = cc), providerId, username, password)
             if (out.size >= limit) break
         }
         // Nord ships ~15k .ovpn files (hundreds per country);
@@ -284,33 +416,83 @@ object ProviderImport {
         return configs.filter { it.id in keep }
     }
 
+    /** ISO code for a provider country token: UK->GB and
+     *  friends; two-letter codes pass through uppercased. */
+    fun normalizeCountryCode(raw: String): String =
+        when (val up = raw.trim().uppercase()) {
+            "UK" -> "GB"; "EL" -> "GR"; "TP" -> "TL"
+            else -> if (up.length == 2 &&
+                up.all { it in 'A'..'Z' }) up else ""
+        }
+
     /** Extract (city, countryCode) from provider filename/host shapes. */
     fun cityCountry(providerId: String, base: String,
                     host: String): Pair<String, String> = when (providerId) {
         "ipvanish" -> {
             // ipvanish-US-Buffalo-buf-a36 / ipvanish-EC-Quito---Virtual-uio-c03
             val parts = base.split('-')
-            val cc = parts.getOrNull(1)?.uppercase() ?: ""
+            val cc = normalizeCountryCode(parts.getOrNull(1) ?: "")
             val city = parts.getOrNull(2)?.replace('_', ' ') ?: ""
             city to cc
         }
         "torguard" -> {
-            // TorGuard.Australia.Sydney / TorGuard.Austria
-            val parts = base.split('.')
-            val city = parts.getOrNull(2) ?: ""
-            val cc = countryNameToCode[parts.getOrNull(1)?.lowercase()] ?: ""
+            // TorGuard.Australia.Sydney / TorGuard.Hong.Kong /
+            // TorGuard.South.Korea / TorGuard.USA-ATLANTA /
+            // TorGuard.UK.London / TorGuard.UAE
+            val rest = base.removePrefix("TorGuard.")
+                .removePrefix("torguard.")
+            val flat = rest.lowercase()
+                .replace(".", "").replace("-", "")
+                .replace("_", "").replace(" ", "")
+            // Longest country-name prefix wins (southkorea
+            // before korea, hongkong before kong...).
+            val match = countryNameToCode.entries
+                .filter { flat.startsWith(it.key) }
+                .maxByOrNull { it.key.length }
+            val cc = match?.value ?: ""
+            val city = when {
+                rest.contains('.') ->
+                    rest.substringAfterLast('.')
+                        .replace('-', ' ')
+                rest.contains('-') ->
+                    rest.substringAfter('-').replace('-', ' ')
+                else -> ""
+            }.let { c ->
+                // "Kong"/"Korea"/"Zealand" are country tails,
+                // not cities.
+                if (c.lowercase() in setOf("kong", "korea",
+                        "zealand")) "" else c
+            }
             city to cc
         }
         "nordvpn" -> {
             // de978.nordvpn.com.udp -> host label de978, cc DE, no city
             val label = host.substringBefore('.')
-            val cc = label.takeWhile { it.isLetter() }.uppercase()
+            val cc = normalizeCountryCode(
+                label.takeWhile { it.isLetter() })
             label to cc
         }
         "pia" -> {
-            // al.privacy.network -> no city in source; host label only
+            // Filename carries the country: uk_london,
+            // au_melbourne, armenia, south_korea, us_east.
+            // Host label alone gave wrong flags (UK, YE for
+            // yerevan, SO for sofia...).
             val label = host.substringBefore('.')
-            label to label.uppercase().take(2)
+            val tokens = base.lowercase().split('_')
+            val first = tokens.firstOrNull() ?: ""
+            val cc = when {
+                first.length == 2 ->
+                    normalizeCountryCode(first)
+                else -> {
+                    val flat = base.lowercase()
+                        .replace("_", "")
+                    countryNameToCode.entries
+                        .filter { flat.startsWith(it.key) }
+                        .maxByOrNull { it.key.length }
+                        ?.value ?: ""
+                }
+            }
+            label to cc
         }
         else -> "" to ""
     }
@@ -356,23 +538,30 @@ ilw/
      *  OpenConnect configs per analyzer domain+port rules. */
     fun privateVpnFromHtml(html: String, username: String,
                            password: String): List<ServerConfig> {
+        // Caps: a hostile/huge page must not mint unbounded
+        // hosts/configs (real list is ~83 hosts).
+        val page = html.take(2_000_000)
         val pv = Regex("""([a-z]{2})-([a-z]{3})\.pvdata\.host""")
-            .findAll(html).map { it.value to (it.groupValues[1] to
-                it.groupValues[2]) }.distinctBy { it.first }.toList()
+            .findAll(page).map { it.value to (it.groupValues[1] to
+                it.groupValues[2]) }.distinctBy { it.first }
+            .take(500).toList()
         val oc = Regex("""([a-z]{2})-([a-z]{3})\.ipdatafone\.net""")
-            .findAll(html).map { it.value to (it.groupValues[1] to
-                it.groupValues[2]) }.distinctBy { it.first }.toList()
+            .findAll(page).map { it.value to (it.groupValues[1] to
+                it.groupValues[2]) }.distinctBy { it.first }
+            .take(500).toList()
         val out = mutableListOf<ServerConfig>()
         for ((host, ccCity) in pv) {
             val (cc, cityCode) = ccCity
             val city = cityName(cc, cityCode)
             fun cfg(proto: Protocol, port: Int, transport: String) =
                 ServerConfig(
-                    id = "privatevpn-$host-$port-$transport",
+                    id = "privatevpn-${proto.name.lowercase()}-" +
+                        "$transport-$host-$port",
                     name = city, protocol = proto, host = host, port = port,
                     group = "PrivateVPN", city = city,
-                    countryCode = cc.uppercase(),
-                    params = mapOf("username" to username,
+                    countryCode = normalizeCountryCode(cc),
+                    params = mapOf("provider_id" to "privatevpn",
+                        "username" to username.trim(),
                         "password" to password, "transport" to transport) +
                         if (proto == Protocol.OPENVPN)
                             mapOf("ca" to PRIVATEVPN_CA)
@@ -386,11 +575,13 @@ ilw/
             val (cc, cityCode) = ccCity
             val city = cityName(cc, cityCode)
             out += ServerConfig(
-                id = "privatevpn-oc-$host", name = city,
+                id = "privatevpn-openconnect-tcp-$host-443",
+                name = city,
                 protocol = Protocol.OPENCONNECT, host = host, port = 443,
                 group = "PrivateVPN", city = city,
-                countryCode = cc.uppercase(),
-                params = mapOf("username" to username,
+                countryCode = normalizeCountryCode(cc),
+                params = mapOf("provider_id" to "privatevpn",
+                    "username" to username.trim(),
                     "password" to password))
         }
         return out
@@ -410,10 +601,11 @@ ilw/
      */
     fun withExtras(base: List<ServerConfig>,
                    extra: List<ServerConfig>,
-                   baseError: String):
+                   baseError: String,
+                   partialError: String = ""):
             Pair<List<ServerConfig>, String> =
         if (base.isEmpty()) emptyList<ServerConfig>() to baseError
-        else dedupeGenerated(base + extra) to ""
+        else dedupeGenerated(base + extra) to partialError
 
     /**
      * Drop generated duplicates by protocol/host/port
@@ -448,11 +640,13 @@ ilw/
             .matchEntire(h) ?: return null
         val city = cityName(m.groupValues[1], m.groupValues[2])
         return ServerConfig(
-            id = "surfshark-$h", name = city, protocol = Protocol.OPENVPN,
+            id = "surfshark-openvpn-udp-$h-1194", name = city,
+            protocol = Protocol.OPENVPN,
             host = h, port = 1194, group = "Surfshark", city = city,
-            countryCode = m.groupValues[1].uppercase(),
-            params = mapOf("username" to username, "password" to password,
-                "transport" to "udp"))
+            countryCode = normalizeCountryCode(m.groupValues[1]),
+            params = mapOf("provider_id" to "surfshark",
+                "username" to username.trim(),
+                "password" to password, "transport" to "udp"))
     }
 
     /** Windscribe: config generator is behind account login, so
@@ -465,10 +659,12 @@ ilw/
                 .matchEntire(h) == null) return emptyList()
         val label = h.substringBefore('.')
         fun cfg(port: Int, transport: String) = ServerConfig(
-            id = "windscribe-$h-$transport", name = label,
+            id = "windscribe-openvpn-$transport-$h-$port",
+            name = label,
             protocol = Protocol.OPENVPN, host = h, port = port,
             group = "Windscribe", city = label,
-            params = mapOf("username" to username,
+            params = mapOf("provider_id" to "windscribe",
+                "username" to username.trim(),
                 "password" to password, "transport" to transport))
         return listOf(cfg(1194, "udp"), cfg(443, "tcp"))
     }
@@ -527,7 +723,33 @@ ilw/
         "ca-tor" to "Toronto", "pl-tor" to "Torun",
     )
 
+    // Keys are flattened (no space/underscore/dot): callers
+    // flatten the provider token the same way and take the
+    // longest prefix match.
     val countryNameToCode: Map<String, String> = mapOf(
+        "albania" to "AL", "algeria" to "DZ", "andorra" to "AD",
+        "argentina" to "AR", "armenia" to "AM", "bahamas" to "BS",
+        "bangladesh" to "BD", "bolivia" to "BO",
+        "bosniaandherzegovina" to "BA", "cambodia" to "KH",
+        "china" to "CN", "colombia" to "CO", "costarica" to "CR",
+        "croatia" to "HR", "cyprus" to "CY",
+        "czechrepublic" to "CZ", "ecuador" to "EC",
+        "egypt" to "EG", "estonia" to "EE", "georgia" to "GE",
+        "greenland" to "GL", "guatemala" to "GT",
+        "hungary" to "HU", "indonesia" to "ID",
+        "isleofman" to "IM", "kazakhstan" to "KZ",
+        "latvia" to "LV", "liechtenstein" to "LI",
+        "lithuania" to "LT", "luxembourg" to "LU",
+        "macao" to "MO", "malta" to "MT", "moldova" to "MD",
+        "monaco" to "MC", "mongolia" to "MN",
+        "montenegro" to "ME", "morocco" to "MA", "nepal" to "NP",
+        "nigeria" to "NG", "northmacedonia" to "MK",
+        "panama" to "PA", "peru" to "PE", "philippines" to "PH",
+        "qatar" to "QA", "serbia" to "RS", "slovenia" to "SI",
+        "southafrica" to "ZA", "southkorea" to "KR",
+        "srilanka" to "LK", "uae" to "AE",
+        "unitedarabemirates" to "AE", "uruguay" to "UY",
+        "venezuela" to "VE",
         "australia" to "AU", "austria" to "AT", "belgium" to "BE",
         "brazil" to "BR", "bulgaria" to "BG", "canada" to "CA",
         "chile" to "CL", "czech" to "CZ", "denmark" to "DK",

@@ -17,17 +17,24 @@ class XrayBuilderFixTest {
 
     @Test fun wsTlsAlpnIsHttp11Only() {
         val json = XrayConfigBuilder.build(cfg(Protocol.VLESS,
-            mapOf("userinfo" to "u", "type" to "ws",
+            mapOf("userinfo" to "123e4567-e89b-12d3-a456-426614174000", "type" to "ws",
                 "security" to "tls", "path" to "/ws")))
         assertTrue(json.contains("\"alpn\": [\"http/1.1\"]"))
         assertFalse(json.contains("\"h2\""))
     }
 
     @Test fun linkAlpnRespected() {
-        val json = XrayConfigBuilder.build(cfg(Protocol.VLESS,
-            mapOf("userinfo" to "u", "type" to "ws",
+        // Respected where the transport can ride it: tcp TLS
+        // keeps the link list; ws filters it to http/1.1 (the
+        // server picking h2 killed the upgrade, see above).
+        val tcp = XrayConfigBuilder.build(cfg(Protocol.VLESS,
+            mapOf("userinfo" to "123e4567-e89b-12d3-a456-426614174000", "type" to "tcp",
                 "security" to "tls", "alpn" to "h2,http/1.1")))
-        assertTrue(json.contains("\"alpn\": [\"h2\",\"http/1.1\"]"))
+        assertTrue(tcp.contains("\"alpn\": [\"h2\",\"http/1.1\"]"))
+        val ws = XrayConfigBuilder.build(cfg(Protocol.VLESS,
+            mapOf("userinfo" to "123e4567-e89b-12d3-a456-426614174000", "type" to "ws",
+                "security" to "tls", "alpn" to "h2,http/1.1")))
+        assertTrue(ws.contains("\"alpn\": [\"http/1.1\"]"))
     }
 
     @Test fun trojanDefaultsToTls() {
@@ -44,11 +51,11 @@ class XrayBuilderFixTest {
 
     @Test fun xhttpModeAndHttpupgrade() {
         val x = XrayConfigBuilder.build(cfg(Protocol.VLESS,
-            mapOf("userinfo" to "u", "type" to "xhttp",
+            mapOf("userinfo" to "123e4567-e89b-12d3-a456-426614174000", "type" to "xhttp",
                 "mode" to "stream-up", "path" to "/x")))
         assertTrue(x.contains("\"mode\": \"stream-up\""))
         val h = XrayConfigBuilder.build(cfg(Protocol.VLESS,
-            mapOf("userinfo" to "u", "type" to "httpupgrade",
+            mapOf("userinfo" to "123e4567-e89b-12d3-a456-426614174000", "type" to "httpupgrade",
                 "security" to "tls", "path" to "/hu")))
         assertTrue(h.contains("httpupgradeSettings"))
         assertTrue(h.contains("\"alpn\": [\"http/1.1\"]"))

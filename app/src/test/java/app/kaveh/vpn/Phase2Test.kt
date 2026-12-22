@@ -42,7 +42,7 @@ class VpnGateTest {
             *vpn_servers
             #HostName,IP,Score,Ping,Speed,CountryLong,CountryShort,NumVpnSessions,Uptime,TotalUsers,TotalTraffic,LogType,Operator,Message,OpenVPN_ConfigData_Base64
             public-vpn-1,1.2.3.4,100,20,50000000,Japan,JP,10,100,100,100,2weeks,op,,$ovpnUdp
-            public-vpn-2,5.6.7.8,90,10,80000000,Korea,KR,10,100,100,100,2weeks,op,,$ovpnTcp
+            public-vpn-2,5.6.7.8,90,10,80000000,Japan,JP,10,100,100,100,2weeks,op,,$ovpnTcp
         """.trimIndent()
     }
     @Test fun parseAndOrder() {

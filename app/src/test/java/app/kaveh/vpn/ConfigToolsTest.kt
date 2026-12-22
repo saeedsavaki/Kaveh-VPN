@@ -51,7 +51,7 @@ class ConfigToolsTest {
     @Test fun exportNeverIncludesPasswordsOrRawLinks() {
         val list = listOf(
             cfg("link", "h", 1,
-                raw = "vless://secret-uuid@h:443#x"),
+                raw = "vless://123e4567-e89b-12d3-a456-426614174000@h:443#x"),
             cfg("manual", "srv.example", 1,
                 params = mapOf("username" to "u",
                     "password" to "s3cret")))
@@ -70,10 +70,10 @@ class ConfigToolsTest {
     @Test fun dedupeKeepsDifferentCredentials() {
         val list = listOf(
             cfg("a", "x.example", 100, p = Protocol.VLESS,
-                raw = "vless://uuid-1@x.example:500#a",
-                params = mapOf("userinfo" to "uuid-1")),
+                raw = "vless://123e4567-e89b-12d3-a456-426614174000@x.example:500#a",
+                params = mapOf("userinfo" to "123e4567-e89b-12d3-a456-426614174000")),
             cfg("b", "x.example", 100, p = Protocol.VLESS,
-                raw = "vless://uuid-2@x.example:500#b",
+                raw = "vless://123e4567-e89b-12d3-a456-426614174001@x.example:500#b",
                 params = mapOf("userinfo" to "uuid-2")),
             cfg("c", "x.example", 100,
                 params = mapOf("username" to "u",
