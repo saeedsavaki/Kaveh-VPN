@@ -145,6 +145,84 @@ object SsPlugin {
 }
 
 /**
+ * Shadowsocks cipher/password validation against what the
+ * bundled Xray core actually accepts (verified 2026-12-22
+ * against Xray 26.11.9 config load, same core family as the
+ * AAR): AEAD + 2022 methods load; legacy stream ciphers
+ * (aes-*-cfb, rc4-md5, chacha20, salsa20, none/plain) make
+ * the WHOLE core config fail to load, which on the phone
+ * looked like a generic "وصل نشد" with a raw English error.
+ * Catching it here gives a clear Persian reason before any
+ * connect/test attempt, and the key itself is never echoed
+ * (the core's own error message prints it verbatim).
+ */
+object SsCheck {
+
+    /** Methods the core loads (lowercase canonical form). */
+    val SUPPORTED = setOf(
+        "aes-128-gcm", "aes-256-gcm",
+        "chacha20-poly1305", "xchacha20-poly1305",
+        "2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm",
+        "2022-blake3-chacha20-poly1305",
+    )
+
+    /** Link spellings the core also accepts, canonicalised so
+     *  logs/tests compare one form. */
+    private val ALIASES = mapOf(
+        "chacha20-ietf-poly1305" to "chacha20-poly1305",
+        "xchacha20-ietf-poly1305" to "xchacha20-poly1305",
+    )
+
+    fun canonicalMethod(raw: String?): String {
+        val m = raw?.trim()?.lowercase().orEmpty()
+        return ALIASES[m] ?: m
+    }
+
+    /** Required decoded key length for 2022 methods, else null. */
+    fun keyLength2022(method: String): Int? = when (method) {
+        "2022-blake3-aes-128-gcm" -> 16
+        "2022-blake3-aes-256-gcm",
+        "2022-blake3-chacha20-poly1305" -> 32
+        else -> null
+    }
+
+    /** Persian reason this SS config cannot connect, or null. */
+    fun reasonFa(config: ServerConfig): String? {
+        if (config.protocol != Protocol.SHADOWSOCKS) return null
+        SsPlugin.unsupportedReason(config)?.let { return it }
+        val method = canonicalMethod(config.params["method"])
+        if (method.isEmpty())
+            return "روش رمز Shadowsocks تو کانفیگ نیست؛ " +
+                "کانفیگ ناقصه و وصل نمی‌شه."
+        if (method !in SUPPORTED)
+            return "روش رمز Shadowsocks «$method» قدیمیه و " +
+                "هسته Xray قبولش نمی‌کنه؛ این سرور با کاوه " +
+                "وصل نمی‌شه. از ارائه‌دهنده کانفیگ با رمز " +
+                "aes-256-gcm یا chacha20-poly1305 بگیر."
+        val password = config.params["password"].orEmpty()
+        if (password.isEmpty())
+            return "پسورد Shadowsocks تو کانفیگ نیست؛ " +
+                "کانفیگ ناقصه و وصل نمی‌شه."
+        keyLength2022(method)?.let { need ->
+            // EIH multi-key form "iPSK:uPSK": every segment
+            // must be a full-length base64 key.
+            val ok = password.trim().split(':').all { seg ->
+                val decoded = try {
+                    java.util.Base64.getDecoder().decode(
+                        seg.replace('-', '+').replace('_', '/'))
+                } catch (e: Exception) { null }
+                decoded != null && decoded.size == need
+            }
+            if (!ok)
+                return "کلید Shadowsocks 2022 این کانفیگ " +
+                    "درست نیست (باید base64 از $need بایت " +
+                    "باشه)؛ وصل نمی‌شه."
+        }
+        return null
+    }
+}
+
+/**
  * simple-obfs `tls` client framing as a loopback relay: Xray's SS
  * outbound dials 127.0.0.1:[SsPlugin.RELAY_PORT], we dial the real
  * server and wrap the stream exactly like obfs-local does:

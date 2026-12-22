@@ -11,7 +11,6 @@ import android.os.ParcelFileDescriptor
 import android.os.Process
 import app.kaveh.vpn.core.AppLog
 import app.kaveh.vpn.core.EngineKind
-import app.kaveh.vpn.core.IpValidation
 import app.kaveh.vpn.core.EngineRouter
 import app.kaveh.vpn.core.GeoUpdater
 import app.kaveh.vpn.core.Protocol
@@ -138,7 +137,7 @@ class KavehVpnService : VpnService() {
                         }
                         if (VpnState.lastError == null)
                             intent.getStringExtra(EXTRA_XRAY_JSON)
-                                ?.let { startXray(it, gen) }
+                                ?.let { startXray(intent, it, gen) }
                         else { stopTunnel(gen); stopSelf() }
                     }
                     EngineKind.SSTP -> startSstp(intent, gen)
@@ -164,7 +163,10 @@ class KavehVpnService : VpnService() {
     fun ensureGeo(): File = XrayEnv.ensureGeo(this)
 
     // ---------- Xray ----------
-    private fun startXray(xrayJson: String, gen: Int) {
+    private fun startXray(intent: Intent, xrayJson: String,
+                          gen: Int) {
+        val protocol = intent.getStringExtra(EXTRA_PROTOCOL)
+            ?: "" 
         val prefs = getSharedPreferences("kaveh", Context.MODE_PRIVATE)
         val proxyMode = prefs.getBoolean("proxy_mode", false)
         try {
@@ -176,25 +178,58 @@ class KavehVpnService : VpnService() {
             return
         }
         if (!proxyMode) {
+            // TUN shape reimplemented from the rivals'
+            // engineering (Exclave/Tunnelix/ZedSecure):
+            // 172.19.0.1/30 client, virtual DNS 172.19.0.2
+            // inside the TUN subnet answered by the core
+            // itself (dns-out), IPv6 ALWAYS captured into
+            // the TUN (proxied when the IPv6 setting is on,
+            // blackholed by a core routing rule when off —
+            // never leaked outside), MTU 1500, own app
+            // excluded so core sockets cannot loop (the
+            // libv2ray callback has no protect() hook).
+            // WireGuard: AllowedIPs is BOTH the cryptokey
+            // routing table and the TUN route set (official
+            // WG app / WG Tunnel). Capturing 0.0.0.0/0 for a
+            // split-tunnel WG config blackholed everything
+            // outside AllowedIPs instead of letting it go
+            // direct. MTU follows the config (WG default
+            // 1280), not a blanket 1500.
+            val wgAllowed = intent.getStringExtra(
+                EXTRA_WG_ALLOWED)?.split(',')
+                ?.map { it.trim() }
+                ?.filter { it.isNotEmpty() }.orEmpty()
+            val wgSplit = protocol == "WIREGUARD" &&
+                wgAllowed.isNotEmpty() &&
+                wgAllowed.none { it == "0.0.0.0/0" } &&
+                wgAllowed.none { it == "::/0" }
+            val wgMtu = intent.getIntExtra(EXTRA_WG_MTU, 0)
             val builder = Builder()
                 .setSession("Kaveh")
-                .setMtu(1500)
+                .setMtu(if (protocol == "WIREGUARD")
+                    (if (wgMtu in 576..1500) wgMtu else 1280)
+                    else 1500)
                 .addAddress("172.19.0.1", 30)
-                .addRoute("0.0.0.0", 0)
                 .addDisallowedApplication(packageName)
-            // A half-typed/invalid DNS value must not crash
-            // addDnsServer; fall back to 1.1.1.1.
-            val dnsPref = prefs.getString("dns_server", "1.1.1.1")
-                ?.trim() ?: "1.1.1.1"
-            val dnsOk = IpValidation.isValidIp(dnsPref) &&
-                runCatching { builder.addDnsServer(dnsPref) }.isSuccess
-            if (!dnsOk) runCatching { builder.addDnsServer("1.1.1.1") }
-            if (prefs.getBoolean("ipv6", false)) {
-                runCatching {
-                    builder.addAddress("fd00:1::1", 64)
-                    builder.addRoute("::", 0)
+            if (wgSplit) {
+                for (route in wgAllowed) {
+                    val parts = route.split("/")
+                    if (parts.size == 2) runCatching {
+                        builder.addRoute(parts[0],
+                            parts[1].toInt()) }
                 }
+                // Virtual DNS must stay reachable.
+                runCatching { builder.addRoute("172.19.0.2", 32) }
+            } else {
+                builder.addRoute("0.0.0.0", 0)
             }
+            runCatching { builder.addDnsServer("172.19.0.2") }
+            runCatching {
+                builder.addAddress("fd00:1::1", 126)
+                if (!wgSplit) builder.addRoute("::", 0)
+            }
+            if (android.os.Build.VERSION.SDK_INT >= 29)
+                runCatching { builder.setMetered(false) }
             // Split tunnel: chosen apps bypass the VPN entirely.
             if (prefs.getBoolean("split_tunnel", false)) {
                 val bypass = prefs.getStringSet("split_packages",
@@ -222,18 +257,32 @@ class KavehVpnService : VpnService() {
             // code set connected=true only after it returned, i.e.
             // never while running — UI showed disconnected, second
             // press restarted and got stuck. startup() is the real
-            // "core is up" signal.
+            // "core is up" signal. It is NOT proof traffic
+            // passes (Shadowsocks dials lazily): the traffic
+            // check below separates "core up" from "internet
+            // works" so the next failure is diagnosable.
             override fun startup(): Long {
-                if (gen == generation)
+                if (gen == generation) {
                     VpnState.setConnected(true, sessionConfigId)
+                    checkTraffic(gen, prefs)
+                }
                 return 0
             }
             override fun shutdown(): Long = 0
-            override fun onEmitStatus(code: Long, message: String?): Long = 0
+            override fun onEmitStatus(code: Long, message: String?): Long {
+                // Was discarded: core status lines are the
+                // first diagnostic when a connect fails.
+                if (!message.isNullOrBlank() && gen == generation)
+                    AppLog.add("هسته: $message")
+                return 0
+            }
         })
         controller = ctrl
+        VpnState.activeController = ctrl
         running = true
         val fd = tunFd?.fd ?: 0
+        AppLog.add("شروع هسته Xray؛ TUN fd=$fd" +
+            if (proxyMode) " (حالت پروکسی)" else "")
         Thread {
             try {
                 ctrl.startLoop(xrayJson, fd)
@@ -258,7 +307,11 @@ class KavehVpnService : VpnService() {
                 }
             } catch (e: Exception) {
                 if (gen != generation) return@Thread
-                VpnState.setError(e.message ?: e.javaClass.simpleName)
+                // Raw core errors are English and can echo
+                // the SS 2022 key; log sanitized, show Persian.
+                AppLog.add("خطای هسته: " +
+                    (e.message ?: e.javaClass.simpleName))
+                VpnState.setError(mapCoreError(e))
                 VpnState.setConnected(false)
                 // Kill switch: keep the TUN up (blackhole) instead of
                 // leaking traffic outside a dead tunnel.
@@ -272,6 +325,90 @@ class KavehVpnService : VpnService() {
         }.start()
     }
 
+    /**
+     * Post-connect traffic check (ZedSecure active-health
+     * pattern): a real HTTPS request through the running
+     * core via controller.measureDelay, with one fallback
+     * URL. Separates "core started" from "traffic passes":
+     * Shadowsocks with a wrong password/method or a blocked
+     * server starts fine and only fails here. Result goes
+     * to VpnState + AppLog; the tunnel is left up so the
+     * user sees the honest state and can read the log.
+     */
+    private fun checkTraffic(gen: Int,
+                             prefs: android.content.SharedPreferences) {
+        val ctrl = controller ?: return
+        Thread {
+            val urls = listOf(
+                prefs.getString("test_url",
+                    "https://www.gstatic.com/generate_204")
+                    ?: "https://www.gstatic.com/generate_204",
+                "https://www.google.com/generate_204",
+            ).distinct()
+            var lastError: String? = null
+            for (url in urls) {
+                if (gen != generation) return@Thread
+                try {
+                    val ms = ctrl.measureDelay(url)
+                    if (gen != generation) return@Thread
+                    if (ms > 0) {
+                        VpnState.setTraffic(true, ms, null)
+                        AppLog.add("چک ترافیک: اینترنت از داخل " +
+                            "تونل رد شد (${ms}ms)")
+                        return@Thread
+                    }
+                    lastError = "جواب نداد"
+                } catch (e: Exception) {
+                    lastError = e.message
+                        ?: e.javaClass.simpleName
+                }
+            }
+            if (gen != generation) return@Thread
+            VpnState.setTraffic(false, null, lastError)
+            AppLog.add("چک ترافیک: هسته بالا اومد ولی ترافیک " +
+                "رد نشد (${lastError ?: "نامشخص"})؛ سرور/پسورد/" +
+                "روش رمز یا فیلترینگ رو چک کن")
+            VpnState.setError("وصل شد ولی اینترنت از تونل رد " +
+                "نمی‌شه؛ لاگ رو ببین")
+        }.apply { isDaemon = true; start() }
+    }
+
+    /** Persian, secret-free version of a core start error. */
+    private fun mapCoreError(e: Exception): String {
+        val m = (e.message ?: "").lowercase()
+        return when {
+            "unknown cipher" in m ->
+                "روش رمز این کانفیگ رو هسته قبول نمی‌کنه"
+            "invalid key" in m || "bad key" in m ->
+                "کلید/پسورد این کانفیگ درست نیست"
+            "password is not specified" in m ->
+                "پسورد این کانفیگ خالیه"
+            "geoip" in m || "geosite" in m ->
+                "فایل geo هسته مشکل داره؛ دوباره تلاش کن"
+            "address already in use" in m ->
+                "پورت پروکسی داخلی اشغاله؛ اپ رو ببند و باز کن"
+            "permission" in m || "operation not permitted" in m ->
+                "هسته اجازه ساخت تونل نگرفت"
+            else -> "هسته Xray شروع نشد؛ جزئیات تو لاگه"
+        }
+    }
+
+    /** Per-app split tunnel parity for every engine: the
+     *  bypass list used to apply only to Xray/AmneziaWG, so
+     *  SSTP/L2TP/OpenConnect silently routed bypassed apps
+     *  through the tunnel anyway. */
+    private fun applySplitTunnel(builder: Builder) {
+        val prefs = getSharedPreferences("kaveh",
+            Context.MODE_PRIVATE)
+        if (!prefs.getBoolean("split_tunnel", false)) return
+        val bypass = prefs.getStringSet("split_packages",
+            emptySet()) ?: emptySet()
+        for (pkg in bypass)
+            if (pkg != packageName)
+                runCatching {
+                    builder.addDisallowedApplication(pkg) }
+    }
+
     // ---------- PPP engines (SSTP / L2TP) ----------
     private fun establishPppTun(cfg: PppIpConfig): ParcelFileDescriptor? {
         val builder = Builder()
@@ -282,6 +419,7 @@ class KavehVpnService : VpnService() {
         listOfNotNull(cfg.dns1, cfg.dns2).filter { it.isNotBlank() }
             .ifEmpty { listOf("1.1.1.1") }
             .forEach { runCatching { builder.addDnsServer(it) } }
+        applySplitTunnel(builder)
         // Outer sockets are protect()ed individually, so the app
         // itself stays in the tunnel for leak checks / speed tests.
         return builder.establish()
@@ -407,7 +545,17 @@ class KavehVpnService : VpnService() {
                     host = host, username = user, password = pass,
                     psk = psk,
                     protect = { sock -> protect(sock) },
-                    log = { if (gen == generation) VpnState.setLog(it) },
+                    // Also persist to the in-app log: L2tpClient
+                    // emits safe stage diagnostics (payload
+                    // types/lengths, no secrets) that must survive
+                    // for the next device test. setLog alone only
+                    // keeps the last line.
+                    log = {
+                        if (gen == generation) {
+                            VpnState.setLog(it)
+                            AppLog.add(it)
+                        }
+                    },
                     onIpConfig = { cfg ->
                         if (gen != generation)
                             throw IllegalStateException("cancelled")
@@ -560,6 +708,10 @@ class KavehVpnService : VpnService() {
         val user = intent.getStringExtra(EXTRA_USERNAME) ?: ""
         val pass = intent.getStringExtra(EXTRA_PASSWORD) ?: ""
         val otp = intent.getStringExtra(EXTRA_OTP) ?: ""
+        val authGroup = intent.getStringExtra(EXTRA_AUTH_GROUP)
+            ?: ""
+        val ocProtocol = intent.getStringExtra(
+            EXTRA_OC_PROTOCOL) ?: ""
         Thread {
             var oc: LibOpenConnect? = null
             try {
@@ -572,6 +724,9 @@ class KavehVpnService : VpnService() {
                         caFile.outputStream().use { input.copyTo(it) }
                     }
                 }
+                // The full-auth test needs the same bundle.
+                app.kaveh.vpn.core.HandshakeTester
+                    .openConnectCaFile = caFile.absolutePath
                 val conn = object : LibOpenConnect("Kaveh") {
                     override fun onProcessAuthForm(
                         authForm: AuthForm): Int {
@@ -594,6 +749,20 @@ class KavehVpnService : VpnService() {
                                     opt.value = otp
                                     filledToken = true }
                             }
+                        }
+                        // Auth group (gateway realm) selection:
+                        // servers with several groups reject
+                        // logins that never pick one. The
+                        // config may carry authGroup/group.
+                        val groupOpt = authForm.authgroupOpt
+                        if (groupOpt != null &&
+                            authGroup.isNotBlank()) {
+                            val idx = groupOpt.choices
+                                .indexOfFirst {
+                                    it.name == authGroup ||
+                                        it.label == authGroup }
+                            if (idx >= 0)
+                                authForm.authgroupSelection = idx
                         }
                         return OC_FORM_RESULT_OK
                     }
@@ -634,19 +803,48 @@ class KavehVpnService : VpnService() {
                                             ?.toIntOrNull() ?: 128)
                                 }
                             }
-                            if (info.splitIncludes.isNullOrEmpty()) {
-                                builder.addRoute("0.0.0.0", 0)
-                                if (info.addr6 != null) runCatching {
-                                    builder.addRoute("::", 0) }
-                            } else {
-                                for (route in info.splitIncludes) {
-                                    val parts = route.split("/")
-                                    if (parts.size == 2) runCatching {
-                                        builder.addRoute(parts[0],
-                                            parts[1].toInt())
-                                    }
+                            // Split excludes were ignored: ranges
+                            // the gateway said must stay OUTSIDE
+                            // (LAN, local services) were routed
+                            // into the tunnel and broke. Carve
+                            // them out of the include set (pure
+                            // CIDR subtraction, works pre-API33;
+                            // reference: OpenConnect Android /
+                            // vpnc-script route handling).
+                            val includes = info.splitIncludes
+                                ?.filterNotNull()
+                                ?.filter { it.isNotBlank() }
+                                .orEmpty()
+                            val excludes = info.splitExcludes
+                                ?.filterNotNull()
+                                ?.filter { it.isNotBlank() }
+                                .orEmpty()
+                            val routes = app.kaveh.vpn.core.Cidr
+                                .subtract(includes, excludes)
+                            for (route in routes) {
+                                val parts = route.split("/")
+                                if (parts.size == 2) runCatching {
+                                    builder.addRoute(parts[0],
+                                        parts[1].toInt())
                                 }
                             }
+                            if (includes.isEmpty() &&
+                                info.addr6 != null) runCatching {
+                                builder.addRoute("::", 0) }
+                            // Search domain from the gateway:
+                            // dropping it broke intranet names.
+                            info.domain?.takeIf {
+                                it.isNotBlank() }?.let { dom ->
+                                dom.split(',').map { it.trim() }
+                                    .filter { it.isNotEmpty() }
+                                    .forEach {
+                                        runCatching {
+                                            builder
+                                                .addSearchDomain(it)
+                                        }
+                                    }
+                            }
+                            applySplitTunnel(builder)
                             val dns = info.DNS?.filterNotNull()
                                 ?.filter { it.isNotBlank() }
                             if (dns.isNullOrEmpty())
@@ -689,6 +887,12 @@ class KavehVpnService : VpnService() {
                 if (gen != generation) return@Thread
                 openConnect = conn
                 conn.setCAFile(caFile.absolutePath)
+                // Gateway family (anyconnect default, gp,
+                // pulse, f5, nc): the config may carry it;
+                // without setProtocol a GlobalProtect gateway
+                // gets AnyConnect auth and fails.
+                if (ocProtocol.isNotBlank())
+                    conn.setProtocol(ocProtocol)
                 val urlHost = if (host.contains(':') &&
                     !host.startsWith("[")) "[$host]" else host
                 val url = if (port == 443) "https://$urlHost"
@@ -702,9 +906,14 @@ class KavehVpnService : VpnService() {
                 rc = conn.makeCSTPConnection()
                 if (rc != 0) throw IllegalStateException(
                     "اتصال CSTP نشد (rc=$rc)")
-                conn.setupDTLS(60)
+                // DPD 30s = AnyConnect default dead-peer
+                // detection (60 left a dead tunnel looking
+                // alive for a minute). Reconnect timeout
+                // 300s = openconnect CLI default; 30s gave
+                // up during a normal Wi-Fi/mobile handover.
+                conn.setupDTLS(30)
                 if (gen == generation) running = true
-                rc = conn.mainloop(30, 10)
+                rc = conn.mainloop(300, 10)
                 if (gen == generation && running) {
                     VpnState.setError("OpenConnect قطع شد (rc=$rc)")
                     stopTunnel()
@@ -769,6 +978,7 @@ class KavehVpnService : VpnService() {
         sessionConfigId = null
         try { controller?.stopLoop() } catch (e: Exception) { }
         controller = null
+        VpnState.activeController = null
         try { sstp?.close() } catch (e: Exception) { }
         sstp = null
         try { l2tp?.close() } catch (e: Exception) { }
@@ -792,11 +1002,17 @@ class KavehVpnService : VpnService() {
         // Probe sockets bypass our tunnel, same as connect.
         app.kaveh.vpn.core.HandshakeTester.protectTcp = { protect(it) }
         app.kaveh.vpn.core.HandshakeTester.protectUdp = { protect(it) }
+        app.kaveh.vpn.core.HandshakeTester.protectFd = { protect(it) }
+        val ca = java.io.File(filesDir, "cacert.pem")
+        if (ca.exists() && ca.length() > 0)
+            app.kaveh.vpn.core.HandshakeTester
+                .openConnectCaFile = ca.absolutePath
     }
 
     override fun onDestroy() {
         app.kaveh.vpn.core.HandshakeTester.protectTcp = null
         app.kaveh.vpn.core.HandshakeTester.protectUdp = null
+        app.kaveh.vpn.core.HandshakeTester.protectFd = null
         stopTunnel(); super.onDestroy()
     }
 
@@ -834,6 +1050,10 @@ class KavehVpnService : VpnService() {
         const val EXTRA_PASSWORD = "password"
         const val EXTRA_PSK = "psk"
         const val EXTRA_OTP = "otp"
+        const val EXTRA_AUTH_GROUP = "auth_group"
+        const val EXTRA_OC_PROTOCOL = "oc_protocol"
+        const val EXTRA_WG_ALLOWED = "wg_allowed"
+        const val EXTRA_WG_MTU = "wg_mtu"
         const val EXTRA_SS_RELAY_HOST = "ss_relay_host"
         const val EXTRA_SS_RELAY_PORT = "ss_relay_port"
         const val EXTRA_SS_RELAY_OBFS_HOST = "ss_relay_obfs_host"
@@ -853,6 +1073,15 @@ class KavehVpnService : VpnService() {
                     config.params["password"] ?: "")
                 putExtra(EXTRA_PSK, config.params["psk"] ?: "")
                 putExtra(EXTRA_OTP, config.params["otp"] ?: "")
+                putExtra(EXTRA_AUTH_GROUP,
+                    config.params["authGroup"]
+                        ?: config.params["group"] ?: "")
+                putExtra(EXTRA_OC_PROTOCOL,
+                    config.params["ocProtocol"] ?: "")
+                putExtra(EXTRA_WG_ALLOWED,
+                    config.params["allowedIPs"] ?: "")
+                putExtra(EXTRA_WG_MTU,
+                    config.params["mtu"]?.toIntOrNull() ?: 0)
                 (SsPlugin.plan(config)
                     as? SsPlugin.Plan.RelayTls)?.let { relay ->
                     putExtra(EXTRA_SS_RELAY_HOST, config.host)
@@ -869,13 +1098,56 @@ class KavehVpnService : VpnService() {
                         "kaveh", Context.MODE_PRIVATE)
                     val antiAuto = prefs.getBoolean(
                         "antifilter_auto", false)
+                    // Geo-gated Iran-direct: rules referencing
+                    // a missing/corrupt geo file make the core
+                    // refuse the whole config. Extract first,
+                    // then only emit the rules if geo is whole.
+                    XrayEnv.ensureGeo(context)
+                    val geoOk = XrayEnv.geoOk(context)
+                    val iranDirect = prefs.getBoolean(
+                        "iran_direct", true) && geoOk
+                    if (prefs.getBoolean("iran_direct", true) &&
+                        !geoOk)
+                        AppLog.add("فایل geo کامل نیست؛ " +
+                            "مستقیم ایران این بار خاموشه")
+                    val fragment = prefs.getBoolean(
+                        "fragment", false) || antiAuto
+                    val mux = prefs.getBoolean("mux", false)
+                    // Safe diagnostic line: protocol, masked
+                    // host, SS method/plugin shape, effective
+                    // fragment/mux. No password/UUID/address.
+                    AppLog.add(buildString {
+                        append("اتصال ${config.protocol.label} به ")
+                        append(AppLog.maskHost(config.host))
+                        append(":${config.port}")
+                        if (config.protocol ==
+                            Protocol.SHADOWSOCKS) {
+                            append(" روش=" + app.kaveh.vpn.core
+                                .SsCheck.canonicalMethod(
+                                    config.params["method"]))
+                            append(" پلاگین=" + when (
+                                SsPlugin.plan(config)) {
+                                is SsPlugin.Plan.None -> "نداره"
+                                is SsPlugin.Plan.Native -> "داخلی"
+                                is SsPlugin.Plan.RelayTls ->
+                                    "obfs-tls"
+                                is SsPlugin.Plan.Unsupported ->
+                                    "پشتیبانی‌نشده"
+                            })
+                        }
+                        append(" fragment=" +
+                            (fragment && XrayConfigBuilder
+                                .fragmentApplies(config)))
+                        append(" mux=" + (mux &&
+                            XrayConfigBuilder.muxApplies(config)))
+                        append(" ipv6=" + prefs.getBoolean(
+                            "ipv6", false))
+                    })
                     putExtra(EXTRA_XRAY_JSON, XrayConfigBuilder.build(
                         config,
-                        fragment = prefs.getBoolean("fragment", false) ||
-                            antiAuto,
-                        mux = prefs.getBoolean("mux", false),
-                        iranDirect = prefs.getBoolean(
-                            "iran_direct", true),
+                        fragment = fragment,
+                        mux = mux,
+                        iranDirect = iranDirect,
                         noise = prefs.getBoolean("noise", false),
                         sharing = prefs.getBoolean(
                             "connection_sharing", false),
@@ -886,7 +1158,8 @@ class KavehVpnService : VpnService() {
                         chain = if (config.protocol ==
                                 Protocol.WIREGUARD) null
                             else loadChainConfig(context, prefs,
-                                config.id)))
+                                config.id),
+                        ipv6 = prefs.getBoolean("ipv6", false)))
                 }
             }
 
@@ -908,7 +1181,9 @@ class KavehVpnService : VpnService() {
             return pw
         }
 
-        private fun loadChainConfig(
+        /** Shared with the real-delay test so test and
+         *  connect walk the same chain path. */
+        fun loadChainConfig(
             context: Context,
             prefs: android.content.SharedPreferences,
             mainId: String): ServerConfig? {
@@ -959,8 +1234,31 @@ object VpnState {
         connectedConfigId = if (v) configId else null
         if (!v) connectingConfigId = null
         if (v) lastError = null
+        if (!v) { trafficOk = null; trafficMs = null }
     }
     fun setError(e: String) { lastError = e; AppLog.add("خطا: $e") }
     fun clearError() { lastError = null }
     fun setLog(s: String) { lastLog = s }
+
+    /** Post-connect traffic check result: null = not checked
+     *  yet, true = real HTTPS crossed the tunnel. */
+    @Volatile var trafficOk: Boolean? = null; private set
+    @Volatile var trafficMs: Long? = null; private set
+    @Volatile var trafficError: String? = null; private set
+
+    @Synchronized
+    fun setTraffic(ok: Boolean, ms: Long?, error: String?) {
+        trafficOk = ok; trafficMs = ms; trafficError = error
+    }
+
+    /** Running Xray controller, for real-delay probes of the
+     *  active connection (game-mode live ping). Set/cleared
+     *  by the service only. */
+    @Volatile var activeController: CoreController? = null
+
+    /** Real HTTPS delay through the ACTIVE core, or null.
+     *  Blocking; call off the main thread. */
+    fun measureActiveDelay(url: String): Long? = try {
+        activeController?.measureDelay(url)?.takeIf { it > 0 }
+    } catch (e: Exception) { null }
 }

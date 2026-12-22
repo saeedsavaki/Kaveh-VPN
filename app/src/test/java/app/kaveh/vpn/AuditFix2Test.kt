@@ -114,7 +114,12 @@ class AuditFix2Test {
         val json = XrayConfigBuilder.build(cfg(Protocol.VLESS,
             mapOf("userinfo" to "u")))
         assertFalse(json.contains("localhost"))
-        assertTrue(json.contains("\"servers\": [\"1.1.1.1\"]"))
+        // DNS architecture 2026-12-22: core answers DNS
+        // (dns-out), upstream DoH through the proxy with
+        // plain-IP fallback. No raw UDP relay.
+        assertTrue(json.contains(
+            "\"servers\": [\"https://1.1.1.1/dns-query\",\"1.1.1.1\"]"))
+        assertTrue(json.contains("\"protocol\": \"dns\""))
         assertEquals(2, json.split("\"sniffing\"").size - 1)
         assertTrue(json.contains(
             "\"destOverride\": [\"http\", \"tls\", \"quic\"]"))

@@ -15,6 +15,19 @@ object TestPlan {
      *  contention with Xray measureDelay, untested on device. */
     const val PARALLELISM = 12
 
+    /** Full-connect tests (L2TP/SSTP) log in with real
+     *  credentials: at most 4 at a time (enforced by a gate in
+     *  HandshakeTester too), one attempt only — the phase-2
+     *  requeue would be a second login against the same
+     *  account, which is exactly the lockout pattern to avoid.
+     *  Their budget is a real connect budget, not a ping one. */
+    const val FULL_CONNECT_PARALLELISM = 4
+    const val FULL_CONNECT_TIMEOUT_MS = 12_000
+
+    fun isFullConnect(p: Protocol): Boolean =
+        p == Protocol.L2TP || p == Protocol.SSTP ||
+            p == Protocol.OPENCONNECT
+
     /** Phase timeouts from the user's ping-timeout setting:
      *  short first pass, longer second pass for failures only.
      *  Default 4000 -> 1500 + 3000. A dead server costs

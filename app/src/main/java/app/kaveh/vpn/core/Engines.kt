@@ -118,9 +118,20 @@ object OpenVpnProfile {
             // (no NCP push) must not fail after a passing handshake
             // test. data-ciphers is the OpenVPN 2.5+/3 list; the
             // legacy cipher line stays as fallback for old cores.
+            // CHACHA20-POLY1305 first: on phones without AES
+            // acceleration it is much faster/cooler than
+            // AES-GCM (official OpenVPN Connect default list
+            // includes it; "?" = skip if the core lacks it).
             appendLine("data-ciphers " +
-                "AES-256-GCM:AES-128-GCM:AES-256-CBC:AES-128-CBC")
+                "CHACHA20-POLY1305?:AES-256-GCM:AES-128-GCM:" +
+                "AES-256-CBC:AES-128-CBC")
+            appendLine("data-ciphers-fallback AES-256-GCM")
             appendLine("cipher AES-256-GCM")
+            // UDP: tell the server on exit so its session
+            // slot frees immediately (provider session
+            // limits otherwise block the next connect).
+            if (transport == "udp")
+                appendLine("explicit-exit-notify 1")
             appendLine("verb 3")
         }
         // Inline CA from params (provider-generated configs):

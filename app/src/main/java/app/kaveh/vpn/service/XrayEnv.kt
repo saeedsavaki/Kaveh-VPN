@@ -1,6 +1,7 @@
 package app.kaveh.vpn.service
 
 import android.content.Context
+import app.kaveh.vpn.core.AppLog
 import app.kaveh.vpn.core.GeoUpdater
 import app.kaveh.vpn.core.XudpKey
 import libv2ray.Libv2ray
@@ -14,6 +15,8 @@ import java.io.File
  * global ID stays stable across sessions.
  */
 object XrayEnv {
+
+    @Volatile private var lastLoggedGeo: String? = null
 
     /** Extract bundled geo if needed; a newer downloaded update wins.
      *
@@ -106,12 +109,32 @@ object XrayEnv {
         return key
     }
 
+    /** True when every geo file the routing rules reference
+     *  is present and non-empty. Iran-direct rules with a
+     *  missing/corrupt geo file make the core refuse the
+     *  whole config; callers drop those rules (and log it)
+     *  instead of failing the connect. */
+    fun geoOk(context: Context): Boolean {
+        val dir = File(context.filesDir, "geo")
+        return GeoUpdater.FILES.all { File(dir, it).length() > 0 }
+    }
+
     /** Call before measureOutboundDelay / startLoop, every time.
-     *  Synchronized: test-all calls this from 8 parallel probes;
+     *  Synchronized: test-all calls this from parallel probes;
      *  concurrent initCoreEnv/geo extraction raced. */
     @Synchronized
     fun init(context: Context) {
         val geoDir = ensureGeo(context)
         Libv2ray.initCoreEnv(geoDir.absolutePath, xudpBaseKey(context))
+        // Diagnostic line for the in-app log: geo state is a
+        // classic silent connect killer, make it visible.
+        // Once per distinct state: init runs per test probe.
+        val sizes = GeoUpdater.FILES.joinToString(", ") {
+            "$it=${File(geoDir, it).length() / 1024}KB"
+        }
+        if (sizes != lastLoggedGeo) {
+            lastLoggedGeo = sizes
+            AppLog.add("هسته Xray آماده شد؛ geo: $sizes")
+        }
     }
 }

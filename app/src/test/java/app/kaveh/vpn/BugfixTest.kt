@@ -191,10 +191,10 @@ class BugfixTest {
             .map { HandshakeTester.testLabelFa(it) }
         // Xray family shares one label; others must be distinct.
         assertTrue(labels.contains("پینگ WireGuard"))
-        assertTrue(labels.contains("پینگ L2TP"))
+        assertTrue(labels.contains("اتصال کامل L2TP"))
         assertTrue(labels.contains("پینگ OpenVPN"))
-        assertTrue(labels.contains("پینگ SSTP"))
-        assertTrue(labels.contains("پینگ OpenConnect"))
+        assertTrue(labels.contains("اتصال کامل SSTP"))
+        assertTrue(labels.contains("اتصال کامل OpenConnect"))
         assertTrue(labels.contains("پینگ SOCKS5"))
     }
 

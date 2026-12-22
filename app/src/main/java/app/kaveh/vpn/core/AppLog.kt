@@ -29,8 +29,32 @@ object AppLog {
     @Synchronized
     fun clear() = entries.clear()
 
+    /** Mask a server host for diagnostic logs: enough to tell
+     *  two servers apart, never the full address. IPv4 keeps
+     *  the first octet, a domain keeps its first label's first
+     *  two chars + TLD, IPv6 keeps the first group. */
+    fun maskHost(host: String): String {
+        val h = host.trim().trim('[', ']')
+        if (h.isEmpty()) return "؟"
+        if (h.count { it == ':' } >= 2)
+            return h.substringBefore(':') + ":•••"
+        val parts = h.split('.')
+        if (parts.size == 4 && parts.all {
+                it.toIntOrNull() in 0..255 })
+            return parts[0] + ".•••.•••." + parts[3]
+        if (parts.size >= 2)
+            return parts[0].take(2) + "•••." + parts.last()
+        return h.take(2) + "•••"
+    }
+
     fun sanitize(s: String): String {
         var out = s
+        // Xray core error messages echo the Shadowsocks 2022
+        // key verbatim ("invalid key: <key>"); a 24-char
+        // aes-128 key is under the long-blob threshold below
+        // and would leak into the log screen / copied log.
+        out = out.replace(
+            Regex("(?i)(invalid key\\s*[:=]\\s*)\\S+"), "$1•••")
         // Authorization header, any scheme (Basic creds are
         // short base64, under the long-blob threshold below).
         out = out.replace(

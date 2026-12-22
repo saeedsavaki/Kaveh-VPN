@@ -36,8 +36,18 @@ class RankingWorker(context: Context, params: WorkerParameters) :
             // are skipped: without the core their probe is a plain
             // TCP connect, which must not overwrite a real Xray
             // ping (or erase it with null on failure).
+            // L2TP/SSTP/OpenConnect skipped too: their test
+            // is a full login; background logins every 6h
+            // risk lockout. SOCKS/HTTP/WireGuard ride Xray
+            // real-delay in the UI (RealDelay set), so the
+            // fallback probe here must not overwrite their
+            // real number either.
             val toTest = configs
-                .filter { !RankingMerge.isXrayFamily(it.protocol) }
+                .filter {
+                    !app.kaveh.vpn.core.RealDelay
+                        .isRealDelayProtocol(it.protocol) &&
+                    !app.kaveh.vpn.core.TestPlan
+                        .isFullConnect(it.protocol) }
                 .sortedByDescending { it.pingMs != null }
                 .take(200)
             val sem = kotlinx.coroutines.sync.Semaphore(8)

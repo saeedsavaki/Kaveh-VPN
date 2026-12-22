@@ -73,7 +73,13 @@ object ConfigParser {
         "hop-interval",
         "method", "password", "address", "mtu", "reserved",
         "dns", "allowedIPs", "persistentKeepalive", "privateKey",
-        "presharedKey", "mode", "multiMode", "encryption"
+        "presharedKey", "mode", "multiMode", "encryption",
+        // Core-26 share-link keys the builder now honours;
+        // without canonicalisation PCS=/VCN=/PQV= were dropped.
+        "pcs", "vcn", "ech", "echConfigList", "pqv",
+        "mldsa65Verify", "fm", "packetEncoding", "seed",
+        "quicSecurity", "key", "downloadSettings",
+        "up", "down", "upmbps", "downmbps", "pinSHA256"
     ).associateBy { it.lowercase() }
 
     fun parseLink(link: String, group: String = "Manual"): ServerConfig? {

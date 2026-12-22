@@ -274,11 +274,56 @@ fun KavehApp() {
     LaunchedEffect(connected, gameMode, selected?.id) {
         livePing = null
         if (!connected || !gameMode || selected == null) return@LaunchedEffect
+        // Full-connect protocols must never be "pinged" here:
+        // their test is a real login, and logging in every 2s
+        // would hammer the account. No live number for them.
+        if (TestPlan.isFullConnect(selected.protocol))
+            return@LaunchedEffect
         while (true) {
-            val r = withContext(Dispatchers.IO) {
-                HandshakeTester.test(selected, timeoutMs = 2000)
+            // Xray: real HTTPS delay through the ACTIVE core
+            // (ZedSecure active-health pattern). The old
+            // handshake probe fell back to a plain TCP
+            // connect for SS/VLESS/etc. — the symbolic ping
+            // Saeid called out. Non-Xray keeps its probe.
+            val ms = withContext(Dispatchers.IO) {
+                if (RealDelay.isRealDelayProtocol(
+                        selected.protocol))
+                    VpnState.measureActiveDelay(
+                        prefs.getString("test_url",
+                            "https://www.gstatic.com/generate_204")
+                            ?: "https://www.gstatic.com/generate_204")
+                else {
+                    // AmneziaWG/OpenVPN: measure through the
+                    // live TUN (MLM Game Booster real-ping
+                    // pattern). Re-probing the connected
+                    // AmneziaWG peer from a second socket
+                    // makes the server roam its endpoint to
+                    // the probe socket and breaks the tunnel;
+                    // OpenVPN hard-resets every 2s churn
+                    // server sessions. The app itself is in
+                    // these tunnels, so a plain HTTPS fetch
+                    // IS tunnel traffic. No answer = no number.
+                    val t0 = System.nanoTime()
+                    try {
+                        val url = java.net.URL(
+                            prefs.getString("test_url",
+                                "https://www.gstatic.com/generate_204")
+                                ?: "https://www.gstatic.com/generate_204")
+                        val conn = url.openConnection(
+                            java.net.Proxy.NO_PROXY)
+                            as java.net.HttpURLConnection
+                        conn.connectTimeout = 2000
+                        conn.readTimeout = 2000
+                        conn.instanceFollowRedirects = false
+                        val code = conn.responseCode
+                        conn.disconnect()
+                        if (code in 200..399)
+                            (System.nanoTime() - t0) / 1_000_000
+                        else null
+                    } catch (e: Exception) { null }
+                }
             }
-            if (r.ok) livePing = r.ms
+            if (ms != null) livePing = ms
             delay(2000)
         }
     }
@@ -297,7 +342,16 @@ fun KavehApp() {
             setStatus("در حال اتصال OpenVPN…", Screen.MAIN)
         } else {
             OpenVpnEngine.disconnect()
-            context.startService(KavehVpnService.startIntent(context, cfg))
+            try {
+                context.startService(
+                    KavehVpnService.startIntent(context, cfg))
+            } catch (e: IllegalArgumentException) {
+                // Builder validation (SS cipher/plugin/chain):
+                // Persian reason, never a crash.
+                setStatus(e.message ?: "این کانفیگ وصل نمی‌شه",
+                    Screen.MAIN)
+                return
+            }
             setStatus("در حال اتصال ${cfg.protocol.label}…", Screen.MAIN)
         }
         scope.launch {
@@ -374,7 +428,10 @@ fun KavehApp() {
             VpnState.connectingConfigId == cfg.id) return
         selectedId = cfg.id
         prefs.edit().putString("selected", cfg.id).apply()
-        SsPlugin.unsupportedReason(cfg)?.let { reason ->
+        // SS plugin + cipher/password validation up front:
+        // a legacy cipher otherwise killed the whole core
+        // config load behind a raw English error.
+        SsCheck.reasonFa(cfg)?.let { reason ->
             setStatus(reason, Screen.MAIN)
             return
         }
@@ -438,9 +495,12 @@ fun KavehApp() {
     }
 
     /**
-     * Level-1 test for one config. Xray family uses the core's real
-     * HTTPS measureDelay (Exclave-style, through the outbound);
-     * other protocols use their protocol handshake probe.
+     * Level-1 test for one config. Xray family (incl.
+     * SOCKS/HTTP/WireGuard, which ride the core) uses a
+     * real HTTPS request through the core outbound
+     * (measureOutboundDelay): ms only when real traffic
+     * crossed the proxy, never a symbolic ping. Other
+     * protocols use their protocol handshake probe.
      */
     suspend fun testOneConfig(
         cfg: ServerConfig,
@@ -451,9 +511,8 @@ fun KavehApp() {
             // Per-protocol test engines (Saeid screenshot: OpenVPN
             // configs were failed by Xray core-init and 208 configs
             // marked dead). ONLY the Xray family touches the core.
-            when (cfg.protocol) {
-                Protocol.VLESS, Protocol.VMESS, Protocol.TROJAN,
-                Protocol.SHADOWSOCKS, Protocol.HYSTERIA2 -> {
+            when {
+                RealDelay.isRealDelayProtocol(cfg.protocol) -> {
                     // obfs-tls plugin: relay must listen while
                     // the core measures through it (same as
                     // connect, or test/connect diverge).
@@ -463,38 +522,48 @@ fun KavehApp() {
                             it.obfsHost).also { r -> r.start() } }
                     try {
                         XrayEnv.init(context)
-                        // Bound the native call: previously a hung
-                        // measureDelay held its test-all slot with
-                        // no timeout at all. Cancellation cannot
-                        // kill the native call, but it frees the
-                        // slot; the stray IO thread ends on its own.
+                        // Bound the native call (8s, ZedSecure
+                        // real-delay timeout): a hung
+                        // measureDelay must not hold its slot.
+                        // Cancellation cannot kill the native
+                        // call, but it frees the slot; the
+                        // stray IO thread ends on its own (the
+                        // library itself stops after ~12s).
                         val delayMs = withTimeoutOrNull(
-                            timeoutMs.toLong()) {
+                            RealDelay.REAL_TIMEOUT_MS) {
                             Libv2ray.measureOutboundDelay(
-                                // Same settings as connect, or
-                                // test-alive/connect-dead.
-                                XrayConfigBuilder.build(cfg,
+                                // Same outbound/fragment/mux/
+                                // chain/DNS as connect, no TUN
+                                // or SOCKS inbound to fight the
+                                // live core (buildForTest).
+                                XrayConfigBuilder.buildForTest(cfg,
                                     fragment = prefs.getBoolean(
                                         "fragment", false) ||
                                         prefs.getBoolean(
                                             "antifilter_auto", false),
                                     mux = prefs.getBoolean(
                                         "mux", false),
-                                    iranDirect = prefs.getBoolean(
-                                        "iran_direct", true),
                                     noise = prefs.getBoolean(
                                         "noise", false),
                                     dnsServer = prefs.getString(
                                         "dns_server", "1.1.1.1")
-                                        ?: "1.1.1.1"),
+                                        ?: "1.1.1.1",
+                                    chain = if (cfg.protocol ==
+                                            Protocol.WIREGUARD) null
+                                        else KavehVpnService
+                                            .loadChainConfig(
+                                                context, prefs,
+                                                cfg.id),
+                                    ipv6 = prefs.getBoolean(
+                                        "ipv6", false)),
                                 prefs.getString("test_url",
                                     "https://www.gstatic.com/generate_204")
                                     ?: "https://www.gstatic.com/generate_204")
                         } ?: -1L
                         if (delayMs > 0) HandshakeResult(true, delayMs,
-                            "تست Xray (اتصال واقعی + HTTPS)")
+                            "تأخیر واقعی از داخل هسته (HTTPS)")
                         else HandshakeResult(false, null,
-                            "تست Xray جواب نداد")
+                            "ترافیک واقعی از این سرور رد نشد")
                     } catch (e: Exception) {
                         if (e is IllegalArgumentException)
                             return@withContext HandshakeResult(
@@ -519,9 +588,10 @@ fun KavehApp() {
                     // cost ~9s per 83-config sweep for +0.1pp
                     // detection (dead UDP held a slot 8s).
                     val first = HandshakeTester.test(cfg, timeoutMs)
+                    // L2TP/SSTP are full-connect logins now:
+                    // never auto-retry them (second login).
                     val udpBased = cfg.protocol in setOf(
-                        Protocol.WIREGUARD, Protocol.AMNEZIAWG,
-                        Protocol.L2TP) ||
+                        Protocol.AMNEZIAWG) ||
                         (cfg.protocol == Protocol.OPENVPN &&
                             cfg.params["transport"] != "tcp")
                     if (!first.ok && udpBased && udpRetry)
@@ -616,9 +686,8 @@ fun KavehApp() {
     }
 
     var testGeneration by remember { mutableStateOf(0) }
-    // Per-section test buttons (Saeid): each group header tests
-    // only its own servers; the All section tests everything.
-    // There is no separate global test-all button anymore.
+    // Per-section test buttons (Saeid): each source section tests
+    // exactly the cards under it. No global test-all button.
     fun testSubset(subset: List<ServerConfig>, label: String?,
                    thenConnectBest: Boolean = false) {
         if (subset.isEmpty()) {
@@ -638,7 +707,13 @@ fun KavehApp() {
             // retry), 12 parallel, results shown as they land.
             val (t1, t2) = TestPlan.phaseTimeouts(
                 prefs.getInt("ping_timeout_ms", 4000))
-            val ordered = TestPlan.orderForTest(subset)
+            // Xray family: two-stage real-delay sweep
+            // (RealDelay: cheap TCP filter, then real HTTPS
+            // through the core, capped). Non-Xray keeps the
+            // measured two-phase handshake sweep untouched.
+            val (xraySubset, otherSubset) = subset.partition {
+                RealDelay.isRealDelayProtocol(it.protocol) }
+            val ordered = TestPlan.orderForTest(otherSubset)
             val results = java.util.concurrent
                 .ConcurrentHashMap<String, ServerConfig>()
             val unresolved = java.util.concurrent.atomic
@@ -649,6 +724,62 @@ fun KavehApp() {
                 .AtomicLong(Long.MAX_VALUE)
             val lastUiMs = java.util.concurrent.atomic
                 .AtomicLong(0)
+            val stopEarly = java.util.concurrent.atomic
+                .AtomicBoolean(false)
+            suspend fun recordResult(cfg: ServerConfig,
+                                     r: HandshakeResult) {
+                results[cfg.id] = when {
+                    r.ok -> cfg.copy(pingMs = r.ms,
+                        testLevel = if (TestPlan
+                                .isFullConnect(cfg.protocol))
+                            TestLevel.FULL_CONNECTION
+                        else TestLevel.HANDSHAKE)
+                    // Infra failure / beyond cap: keep
+                    // previous result, never dead.
+                    r.infraError -> {
+                        infraIds += cfg.id; cfg }
+                    else -> cfg.copy(pingMs = null,
+                        testLevel = TestLevel.NONE)
+                }
+                val n = testedCount.incrementAndGet()
+                if (r.ok && r.ms != null)
+                    bestPing.updateAndGet { minOf(it, r.ms) }
+                if (TestPlan.shouldEarlyStop(n,
+                        bestPing.get()
+                            .takeIf { it != Long.MAX_VALUE },
+                        thenConnectBest))
+                    stopEarly.set(true)
+                // Progressive display, throttled, in memory
+                // only: persisting per result would rewrite
+                // the encrypted config file dozens of times.
+                val now = System.currentTimeMillis()
+                val prev = lastUiMs.get()
+                if (now - prev > 150 &&
+                    lastUiMs.compareAndSet(prev, now) &&
+                    generation == testGeneration) {
+                    withContext(Dispatchers.Main) {
+                        if (generation == testGeneration)
+                            configs = configs.map {
+                                results[it.id] ?: it }
+                    }
+                }
+            }
+            val xrayJob = async(Dispatchers.IO) {
+                if (xraySubset.isNotEmpty())
+                    RealDelay.runSweep(
+                        configs = xraySubset,
+                        filterProbe = { RealDelay.tcpFilter(it) },
+                        realProbe = { testOneConfig(it) },
+                        shouldStop = {
+                            stopEarly.get() ||
+                                generation != testGeneration },
+                        onResult = { cfg, r ->
+                            // recordResult suspends for UI;
+                            // bridge from the sweep callback.
+                            kotlinx.coroutines.runBlocking {
+                                recordResult(cfg, r) }
+                        })
+            }
             val queue = kotlinx.coroutines.channels.Channel<
                 Pair<ServerConfig, Int>>(
                 kotlinx.coroutines.channels.Channel.UNLIMITED)
@@ -656,46 +787,23 @@ fun KavehApp() {
             val workers = List(TestPlan.PARALLELISM) {
                 async(Dispatchers.IO) {
                     for ((cfg, phase) in queue) {
-                        if (generation != testGeneration) {
+                        if (generation != testGeneration ||
+                            stopEarly.get()) {
                             queue.close(); break }
+                        val fullConnect =
+                            TestPlan.isFullConnect(cfg.protocol)
                         val r = testOneConfig(cfg,
-                            if (phase == 1) t1 else t2,
+                            if (fullConnect)
+                                TestPlan.FULL_CONNECT_TIMEOUT_MS
+                            else if (phase == 1) t1 else t2,
                             udpRetry = false)
-                        if (!r.ok && !r.infraError && phase == 1) {
+                        // No phase-2 requeue for full-connect
+                        // (L2TP/SSTP): that would log in again.
+                        if (!r.ok && !r.infraError && phase == 1 &&
+                            !fullConnect) {
                             queue.trySend(cfg to 2); continue }
-                        results[cfg.id] = when {
-                            r.ok -> cfg.copy(pingMs = r.ms,
-                                testLevel = TestLevel.HANDSHAKE)
-                            // Infra failure (e.g. core init):
-                            // keep previous result, never dead.
-                            r.infraError -> {
-                                infraIds += cfg.id; cfg }
-                            else -> cfg.copy(pingMs = null,
-                                testLevel = TestLevel.NONE)
-                        }
-                        val n = testedCount.incrementAndGet()
-                        if (r.ok && r.ms != null)
-                            bestPing.updateAndGet {
-                                minOf(it, r.ms) }
-                        // Progressive display, throttled, in
-                        // memory only: persisting per result
-                        // would rewrite the encrypted config
-                        // file dozens of times per sweep.
-                        val now = System.currentTimeMillis()
-                        val prev = lastUiMs.get()
-                        if (now - prev > 150 &&
-                            lastUiMs.compareAndSet(prev, now) &&
-                            generation == testGeneration) {
-                            withContext(Dispatchers.Main) {
-                                if (generation == testGeneration)
-                                    configs = configs.map {
-                                        results[it.id] ?: it }
-                            }
-                        }
-                        if (TestPlan.shouldEarlyStop(n,
-                                bestPing.get()
-                                    .takeIf { it != Long.MAX_VALUE },
-                                thenConnectBest)) {
+                        recordResult(cfg, r)
+                        if (stopEarly.get()) {
                             queue.close(); break }
                         if (unresolved.decrementAndGet() == 0)
                             queue.close()
@@ -703,11 +811,12 @@ fun KavehApp() {
                 }
             }
             workers.awaitAll()
+            xrayJob.await()
             if (generation != testGeneration) return@launch
             // Merge back: a section test must not drop other
             // sections' configs or their previous results.
             // Untested configs (early stop) keep theirs too.
-            val tested = ordered.mapNotNull { results[it.id] }
+            val tested = subset.mapNotNull { results[it.id] }
             save(configs.map { results[it.id] ?: it })
             tested.forEach { recordHistory(it) }
             deadIds = DeadCleanup.deadConfigs(tested, infraIds)
@@ -863,8 +972,6 @@ fun KavehApp() {
                                     else { screen = Screen.ADD }
                                 },
                                 onTestGroup = { list, label -> testSubset(list, label) },
-                                onTestSubset = { list, label ->
-                                    testSubset(list, label) },
                                 onBest = { testAll(thenConnectBest = true) },
                                 onSpeedTap = { screen = Screen.CHART },
                                 onModeChange = {
@@ -877,8 +984,6 @@ fun KavehApp() {
                                 onAdd = { screen = Screen.ADD },
                                 onSelect = { cfg -> connectTo(cfg) },
                                 onTestGroup = { list, label -> testSubset(list, label) },
-                                onTestSubset = { list, label ->
-                                    testSubset(list, label) },
                                 onTestFull = { cfg -> fullTest(cfg) },
                                 onTestOne = { cfg ->
                                     scope.launch {
@@ -915,11 +1020,13 @@ fun KavehApp() {
                                         disconnect()
                                     save(configs.filter { it.id != cfg.id }) },
                                 onDeleteGroup = { group ->
-                                    if (configs.any { it.group == group &&
+                                    if (configs.any {
+                                            ServerSections.sourceOf(it) == group &&
                                             (it.id == VpnState.connectedConfigId ||
                                                 it.id == VpnState.connectingConfigId) })
                                         disconnect()
-                                    save(configs.filter { it.group != group })
+                                    save(configs.filter {
+                                        ServerSections.sourceOf(it) != group })
                                     setStatus("همه کانفیگ‌های بخش $group پاک شد",
                                         Screen.MAIN) },
                                 deadIds = deadIds,
@@ -1034,7 +1141,7 @@ private fun fetchSubscription(url: String): Pair<String?, String?> {
     try {
         val conn = URL(url).openConnection() as HttpURLConnection
         conn.connectTimeout = 10000; conn.readTimeout = 10000
-        conn.setRequestProperty("User-Agent", "Kaveh/0.1")
+        conn.setRequestProperty("User-Agent", "Kaveh/0.2")
         val header = conn.getHeaderField("subscription-userinfo")
         if (conn.responseCode in 200..299) {
             return ResilientFetch.readCapped(
@@ -1171,7 +1278,6 @@ private fun HomeScreen(connected: Boolean, selected: ServerConfig?,
                        onAddAmnezia: (ServerConfig) -> Unit = {},
                        onDelete: (ServerConfig) -> Unit = {},
                        onTestGroup: (List<ServerConfig>, String) -> Unit = { _, _ -> },
-                       onTestSubset: (List<ServerConfig>, String?) -> Unit = { _, _ -> },
                        onToggle: () -> Unit, onBest: () -> Unit,
                        onSpeedTap: () -> Unit = {},
                        onModeChange: (UiMode) -> Unit) {
@@ -1249,12 +1355,9 @@ private fun HomeScreen(connected: Boolean, selected: ServerConfig?,
         InfoBox("Ping") {
             Text(selected?.pingMs?.let { "$it ms" } ?: "—",
                 color = Gold, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-            if (selected?.testLevel == TestLevel.HANDSHAKE &&
-                selected != null)
-                Text(HandshakeTester.testLabelFa(selected.protocol),
+            if (selected != null && selected.pingMs != null)
+                Text(selected.displayProtocolLabel,
                     color = Muted, fontSize = 12.sp)
-            if (selected?.testLevel == TestLevel.FULL_CONNECTION)
-                Text("اتصال کامل", color = Green, fontSize = 12.sp)
         }
         // Tap Speed box -> speed chart (Saeid: no separate tab).
         Box(Modifier.clickable { onSpeedTap() }) {
@@ -1336,16 +1439,13 @@ private fun HomeScreen(connected: Boolean, selected: ServerConfig?,
                         .clip(RoundedCornerShape(14.dp))
                         .background(NavyCard)
                         .clickable {
-                            val shownNow = ServerSearch.apply(
-                                ServerFilters.apply(configs, homeFilter),
-                                homeSearch)
                             // item 0 = header, item 1 = servers block
                             var idx = 2; var target = -1
-                            for ((_, list) in shownNow.groupBy { it.group }) {
+                            for (section in ServerSections.sections(
+                                    configs, homeFilter, homeSearch,
+                                    homeSortByPing)) {
                                 idx++
-                                val ordered = if (homeSortByPing)
-                                    ConfigTools.sortByPing(list) else list
-                                for (c in ordered) {
+                                for (c in section.configs) {
                                     if (c.id == selected?.id) target = idx
                                     idx++
                                 }
@@ -1354,36 +1454,13 @@ private fun HomeScreen(connected: Boolean, selected: ServerConfig?,
                                 homeListState.animateScrollToItem(target) }
                         }.padding(horizontal = 12.dp, vertical = 7.dp))
             }
-            Spacer(Modifier.height(4.dp))
-            Row(Modifier.fillMaxWidth().padding(vertical = 4.dp)
-                .clip(RoundedCornerShape(14.dp)).background(NavyCard)
-                .padding(horizontal = 14.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween) {
-                Text("${homeFilter.label}  " +
-                    "(${ServerFilters.count(configs, homeFilter)})",
-                    color = Gold, fontWeight = FontWeight.Bold,
-                    fontSize = 15.sp)
-                Text("تست این بخش", color = Gold, fontSize = 13.sp,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier.clip(RoundedCornerShape(10.dp))
-                        .background(Color(0xFF0D1730))
-                        .clickable {
-                            onTestSubset(
-                                ServerSearch.apply(
-                                    ServerFilters.apply(
-                                        configs, homeFilter),
-                                    homeSearch),
-                                if (homeFilter == ServerFilter.All) null
-                                else homeFilter.label) }
-                        .padding(horizontal = 10.dp, vertical = 5.dp))
-            }
         }
-        ServerSearch.apply(
-            ServerFilters.apply(configs, homeFilter), homeSearch)
-            .groupBy { it.group }.forEach { (group, rawList) ->
-            val list = if (homeSortByPing)
-                ConfigTools.sortByPing(rawList) else rawList
+        // One section level, by source only (Saeid 2026-12-22):
+        // chips filter, they are not sections.
+        ServerSections.sections(configs, homeFilter, homeSearch,
+            homeSortByPing).forEach { section ->
+            val group = section.name
+            val list = section.configs
             item(key = "home-group-$group") {
                 Row(Modifier.fillMaxWidth().padding(vertical = 8.dp)
                     .clip(RoundedCornerShape(14.dp)).background(NavyCard)
@@ -1392,7 +1469,7 @@ private fun HomeScreen(connected: Boolean, selected: ServerConfig?,
                     Text("$group  (${list.size})", color = Gold,
                         fontWeight = FontWeight.Bold, fontSize = 15.sp)
                     Spacer(Modifier.weight(1f))
-                    Text("تست این بخش", color = Gold, fontSize = 13.sp,
+                    Text("⚡️ Test All", color = Gold, fontSize = 13.sp,
                         fontWeight = FontWeight.Bold,
                         modifier = Modifier.clip(RoundedCornerShape(10.dp))
                             .background(Color(0xFF0D1730))
@@ -1431,8 +1508,7 @@ private fun ServersScreen(configs: List<ServerConfig>, selectedId: String?,
                           onDelete: (ServerConfig) -> Unit,
                           onDeleteGroup: (String) -> Unit,
                           onTestGroup: (List<ServerConfig>, String) -> Unit = { _, _ -> },
-                          onTestSubset: (List<ServerConfig>, String?) -> Unit = { _, _ -> },
-                          deadIds: Set<String> = emptySet(),
+                             deadIds: Set<String> = emptySet(),
                           onDeleteDead: () -> Unit = {},
                           onDedupe: () -> Unit = {},
                           onExport: () -> Unit = {},
@@ -1494,14 +1570,11 @@ private fun ServersScreen(configs: List<ServerConfig>, selectedId: String?,
                     .clip(RoundedCornerShape(14.dp))
                     .background(NavyCard)
                     .clickable {
-                        val shownNow = ServerSearch.apply(
-                            ServerFilters.apply(configs, filter), search)
                         var idx = 0; var target = -1
-                        for ((_, list) in shownNow.groupBy { it.group }) {
-                            idx++ // group header
-                            val ordered = if (sortByPing)
-                                ConfigTools.sortByPing(list) else list
-                            for (c in ordered) {
+                        for (section in ServerSections.sections(
+                                configs, filter, search, sortByPing)) {
+                            idx++ // section header
+                            for (c in section.configs) {
                                 if (c.id == selectedId) target = idx
                                 idx++
                             }
@@ -1511,28 +1584,8 @@ private fun ServersScreen(configs: List<ServerConfig>, selectedId: String?,
                     }.padding(horizontal = 12.dp, vertical = 7.dp))
         }
         Spacer(Modifier.height(12.dp))
-        // No global test-all button (Saeid): the All section has
-        // its own test button, which tests everything shown.
-        Row(Modifier.fillMaxWidth().padding(vertical = 4.dp)
-            .clip(RoundedCornerShape(14.dp)).background(NavyCard)
-            .padding(horizontal = 14.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween) {
-            Text("${filter.label}  (${ServerFilters.count(configs, filter)})",
-                color = Gold, fontWeight = FontWeight.Bold,
-                fontSize = 16.sp)
-            Text("تست این بخش", color = Gold, fontSize = 13.sp,
-                fontWeight = FontWeight.Bold,
-                modifier = Modifier.clip(RoundedCornerShape(10.dp))
-                    .background(Color(0xFF0D1730))
-                    .clickable {
-                        onTestSubset(ServerSearch.apply(
-                            ServerFilters.apply(configs, filter),
-                            search),
-                            if (filter == ServerFilter.All) null
-                            else filter.label) }
-                    .padding(horizontal = 10.dp, vertical = 5.dp))
-        }
+        // Chips are filters only; sections below are by source
+        // (Saeid 2026-12-22). No "All"/protocol header row.
         if (deadIds.isNotEmpty()) {
             Spacer(Modifier.height(8.dp))
             Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
@@ -1563,9 +1616,10 @@ private fun ServersScreen(configs: List<ServerConfig>, selectedId: String?,
                 color = Muted)
         }
         LazyColumn(state = listState) {
-            shown.groupBy { it.group }.forEach { (group, rawList) ->
-                val list = if (sortByPing)
-                    ConfigTools.sortByPing(rawList) else rawList
+            ServerSections.sections(configs, filter, search,
+                    sortByPing).forEach { section ->
+                val group = section.name
+                val list = section.configs
                 item {
                     Row(Modifier.fillMaxWidth().padding(vertical = 8.dp)
                         .clip(RoundedCornerShape(14.dp)).background(NavyCard)
@@ -1574,7 +1628,7 @@ private fun ServersScreen(configs: List<ServerConfig>, selectedId: String?,
                         horizontalArrangement = Arrangement.SpaceBetween) {
                         Text("$group  (${list.size})", color = Gold,
                             fontWeight = FontWeight.Bold, fontSize = 16.sp)
-                        Text("تست این بخش", color = Gold, fontSize = 13.sp,
+                        Text("⚡️ Test All", color = Gold, fontSize = 13.sp,
                             fontWeight = FontWeight.Bold,
                             modifier = Modifier.clip(RoundedCornerShape(10.dp))
                                 .background(Color(0xFF0D1730))
@@ -1663,18 +1717,15 @@ private fun ConfigCard(cfg: ServerConfig, selected: Boolean,
         Row(verticalAlignment = Alignment.CenterVertically) {
             Pill(cfg.pingMs?.let { "$it ms" } ?: "— ms", Gold)
             Spacer(Modifier.width(8.dp))
-            // Speed only exists after the full-connection test;
-            // say so instead of a bare dash (Saeid asked why the
-            // speed was empty while ping was filled).
+            // One real ping + one real speed (Saeid 2026-12-22:
+            // «یه پینگ، یه تست سرعت واقعی»). Speed is measured
+            // through the tunnel by the full test; until then an
+            // honest dash, no symbolic label.
             if (cfg.speedMbps != null)
                 Pill("${cfg.speedMbps.toInt()} Mbps", Green)
-            else Pill("سرعت: تست کامل", Muted)
-            Spacer(Modifier.width(8.dp))
-            when (cfg.testLevel) {
-                TestLevel.HANDSHAKE -> Pill("پینگ", Muted)
-                TestLevel.FULL_CONNECTION -> Pill("اتصال کامل", Green)
-                TestLevel.NONE -> {}
-            }
+            else Pill("— Mbps", Muted)
+            // No extra "پینگ" pill (Saeid 2026-12-22): the ms
+            // number IS the delay; speed pill shows full test.
             Spacer(Modifier.weight(1f))
             Text("تست", color = Gold, fontSize = 14.sp,
                 modifier = Modifier.clickable { onTestOne(cfg) }.padding(6.dp))
@@ -2887,7 +2938,7 @@ private fun SettingsScreen(statusMsg: String = "",
                 color = Muted, fontSize = 13.sp)
             Spacer(Modifier.height(8.dp))
             Text("About", color = Cream, fontSize = 16.sp)
-            Text("Kaveh v0.1 beta — کلاینت VPN اندروید، " +
+            Text("Kaveh v0.2 beta — کلاینت VPN اندروید، " +
                 "متن‌باز. Xray + OpenVPN + SSTP + L2TP + OpenConnect.",
                 color = Muted, fontSize = 13.sp)
             if (prefs.getBoolean("connection_sharing", false)) {
@@ -2904,7 +2955,7 @@ private fun SettingsScreen(statusMsg: String = "",
             Text(geoStatus, color = Muted, fontSize = 13.sp)
             Spacer(Modifier.height(8.dp))
         }
-        Text("Kaveh v0.1 beta — Xray + OpenVPN + SSTP + L2TP + " +
+        Text("Kaveh v0.2 beta — Xray + OpenVPN + SSTP + L2TP + " +
             "OpenConnect، جئوی کامل FDeghy فشرده تو APK",
             color = Muted, fontSize = 12.sp)
     }

@@ -10,7 +10,7 @@ object UpdateCheck {
     // check would 404 / miss every beta.
     const val LATEST_URL =
         "https://api.github.com/repos/saeedsavaki/Kaveh-VPN/releases?per_page=1"
-    const val CURRENT = "0.1-beta"
+    const val CURRENT = "0.2-beta"
 
     data class Release(val tag: String, val url: String)
 

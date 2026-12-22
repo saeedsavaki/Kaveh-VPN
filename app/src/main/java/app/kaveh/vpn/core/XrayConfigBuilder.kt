@@ -79,47 +79,169 @@ object XrayConfigBuilder {
         return v.coerceIn(5, 3600).toString()
     }
 
+    /** First name of a comma-separated host list. */
+    internal fun firstHost(raw: String?): String? =
+        raw?.split(',')?.firstOrNull()?.trim()
+            ?.takeIf { it.isNotEmpty() }
+
+    /** Bandwidth value from a link ("100", "100mbps",
+     *  "100 Mbps") as plain Mbps number, or null. */
+    internal fun mbps(raw: String?): String? {
+        val v = raw?.trim()?.lowercase()
+            ?.removeSuffix("mbps")?.trim()?.toDoubleOrNull()
+            ?: return null
+        if (v <= 0 || v > 100000) return null
+        return if (v == v.toLong().toDouble())
+            v.toLong().toString() else v.toString()
+    }
+
+    /** DNS upstream servers for the core DNS module.
+     *  Architecture (same as Exclave/Tunnelix/ZedSecure,
+     *  reimplemented): apps' DNS packets from the TUN are
+     *  answered by the core itself (dns-out), and the core
+     *  asks upstream through the proxy outbound over a
+     *  TCP-based transport (DoH for well-known resolvers,
+     *  tcp:// otherwise — Exclave's default remote DNS is
+     *  tcp://1.1.1.1, Tunnelix/ZedSecure default to DoH).
+     *  The old shape relayed the raw UDP DNS packet through
+     *  the proxy: a Shadowsocks server with UDP relay
+     *  disabled (common) silently dropped every DNS query,
+     *  so the tunnel showed "connected" with no internet.
+     *  Verified locally 2026-12-22 with Xray 26.11.9 + a
+     *  TCP-only SS server: raw-UDP shape times out,
+     *  dns-out + tcp:// upstream through SS answers.
+     *  Plain IP stays as second server (UDP fallback for
+     *  servers that do relay UDP). */
+    internal fun dnsUpstreams(dnsServer: String): List<String> {
+        val ip = dnsServer.trim()
+            .takeIf { IpValidation.isValidIp(it) } ?: "1.1.1.1"
+        val primary = if (ip in DOH_IPS)
+            "https://$ip/dns-query"
+        else if (':' in ip) "tcp://[$ip]" else "tcp://$ip"
+        return listOf(primary, ip)
+    }
+
+    private val DOH_IPS = setOf(
+        "1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4",
+        "9.9.9.9", "94.140.14.14")
+
+    private fun dnsJson(dnsServer: String, ipv6: Boolean): String {
+        val servers = dnsUpstreams(dnsServer)
+            .joinToString(",") { "\"${esc(it)}\"" }
+        // queryStrategy UseIPv4 while IPv6 is off: AAAA
+        // answers only add happy-eyeballs timeouts on a
+        // v4-only tunnel (Tunnelix/ZedSecure do the same).
+        return "{\"servers\": [$servers], " +
+            "\"tag\": \"dns-module\", \"queryStrategy\": " +
+            "\"${if (ipv6) "UseIP" else "UseIPv4"}\"}"
+    }
+
+    /** Fragment/noise only make sense on a TLS ClientHello
+     *  over TCP (Tunnelix gates it the same way). Dialing a
+     *  plain Shadowsocks/WireGuard/Hysteria2 outbound through
+     *  the fragment freedom outbound did nothing useful and
+     *  put UDP relay at risk. */
+    internal fun fragmentApplies(c: ServerConfig): Boolean {
+        if (c.protocol == Protocol.HYSTERIA2 ||
+            c.protocol == Protocol.WIREGUARD ||
+            c.protocol == Protocol.AMNEZIAWG) return false
+        val plan = SsPlugin.plan(c)
+        if (plan is SsPlugin.Plan.Native) {
+            // Plugin transport decides: ws+tls yes, plain
+            // ws/obfs-http no.
+            return plan.overrides["security"] == "tls"
+        }
+        if (plan is SsPlugin.Plan.RelayTls) return false
+        val sec = c.params.nb("security")?.lowercase()
+            ?: if (c.params.nb("tls") == "tls") "tls"
+            else if (c.protocol == Protocol.TROJAN) "tls"
+            else "none"
+        return sec == "tls" || sec == "reality"
+    }
+
+    /** Mux (mux.cool) only where the server side speaks it:
+     *  never over plain Shadowsocks (a non-Xray SS server
+     *  drops mux streams — Tunnelix excludes SS too), never
+     *  with VLESS flow, Hysteria2 or xhttp. SS plugin mux
+     *  (v2ray-plugin mux=1) is forced separately because
+     *  the plugin server expects it. */
+    internal fun muxApplies(c: ServerConfig): Boolean {
+        if (c.protocol == Protocol.SHADOWSOCKS ||
+            c.protocol == Protocol.HYSTERIA2 ||
+            c.protocol == Protocol.WIREGUARD ||
+            c.protocol == Protocol.AMNEZIAWG) return false
+        if (!c.params["flow"].isNullOrBlank()) return false
+        val net = (c.params.nb("type") ?: c.params.nb("net")
+            ?: "tcp").lowercase()
+        return net != "xhttp" && net != "splithttp"
+    }
+
     fun build(config: ServerConfig, socksPort: Int = 10808,
               fragment: Boolean = false, mux: Boolean = false,
               iranDirect: Boolean = true, noise: Boolean = false,
               sharing: Boolean = false,
               sharingUser: String = "", sharingPass: String = "",
               dnsServer: String = "1.1.1.1",
-              chain: ServerConfig? = null): String {
+              chain: ServerConfig? = null,
+              ipv6: Boolean = false): String {
         // Proxy chain: main outbound dials through the chain
-        // outbound (dialerProxy). Fragment, if on, applies to the
-        // chain hop instead of the main one.
+        // outbound (dialerProxy). Fragment, if it applies,
+        // goes on the outermost hop that speaks TLS.
+        val fragMain = (fragment || noise) &&
+            fragmentApplies(config)
+        val fragChain = (fragment || noise) &&
+            chain != null && fragmentApplies(chain)
         val outbound = outboundJson(config, mux,
             dialerTag = when {
                 chain != null -> "chain"
-                fragment || noise -> "fragment"
+                fragMain -> "fragment"
                 else -> null
             })
         val chainOut = if (chain != null) ",\n            " +
             outboundJson(chain, mux, allowRelay = false,
-                dialerTag = if (fragment || noise) "fragment"
-                    else null)
+                dialerTag = if (fragChain) "fragment" else null)
                 .replaceFirst("\"tag\": \"proxy\"",
                     "\"tag\": \"chain\"")
             else ""
-        val routing = if (iranDirect) """
-            "routing": {"domainStrategy": "IPIfNonMatch", "rules": [
-              {"type": "field", "domain": ["geosite:category-ir"], "outboundTag": "direct"},
-              {"type": "field", "ip": ["geoip:ir", "geoip:private"], "outboundTag": "direct"}
-            ]},
-        """.trimIndent() else ""
-        // Fragment + noise live on a freedom outbound that the proxy
-        // outbound dials through (sockopt dialerProxy). Without the
-        // dialerProxy link the fragment outbound is dead weight and
-        // fragmenting silently does nothing (audit bug 2026-12-20).
-        val noiseJson = if (noise)
-            """, "noises": [{"type": "rand", "packet": "10-20",
-               "delay": "10-20"}]""" else ""
-        val fragmentOut = if (fragment || noise) """,
+        val fragmentOut = if (fragMain || fragChain) """,
             {"tag": "fragment", "protocol": "freedom",
              "settings": {"fragment": {"packets": "tlshello",
-               "length": "10-20", "interval": "10-20"}$noiseJson}}
+               "length": "10-20", "interval": "10-20"}${
+               if (noise) """, "noises": [{"type": "rand",
+                 "packet": "10-20", "delay": "10-20"}]"""
+               else ""}}}
         """.trimIndent() else ""
+        // Routing order matters:
+        // 1. DNS-module upstream queries -> proxy (never
+        //    direct = no DNS leak, never dns-out = no loop).
+        // 2. App DNS packets from the TUN (any dst :53) ->
+        //    dns-out, answered by the core. Inbound-scoped
+        //    like Tunnelix so the module's own upstream
+        //    query cannot match it.
+        // 3. IPv6 blackhole while IPv6 is off: the TUN
+        //    always captures ::/0 (no leak outside), the
+        //    core blocks it here (Tunnelix behaviour).
+        // 4. Iran-direct geo rules.
+        val rules = mutableListOf(
+            "{\"type\": \"field\", \"inboundTag\": " +
+                "[\"dns-module\"], \"outboundTag\": \"proxy\"}",
+            "{\"type\": \"field\", \"inboundTag\": " +
+                "[\"tun\", \"socks\"], \"port\": \"53\", " +
+                "\"outboundTag\": \"dns-out\"}",
+        )
+        if (!ipv6) rules += "{\"type\": \"field\", " +
+            "\"ip\": [\"::/0\"], \"outboundTag\": \"block\"}"
+        if (iranDirect) {
+            rules += "{\"type\": \"field\", \"domain\": " +
+                "[\"geosite:category-ir\"], " +
+                "\"outboundTag\": \"direct\"}"
+            rules += "{\"type\": \"field\", \"ip\": " +
+                "[\"geoip:ir\", \"geoip:private\"], " +
+                "\"outboundTag\": \"direct\"}"
+        }
+        val routing = "\"routing\": {\"domainStrategy\": " +
+            "\"IPIfNonMatch\", \"rules\": [" +
+            rules.joinToString(",") + "]},"
         // Connection sharing exposes the SOCKS inbound on the
         // LAN. With geoip:private routed direct, an unauthenticated
         // 0.0.0.0 SOCKS also gave every LAN device direct access
@@ -146,9 +268,7 @@ object XrayConfigBuilder {
         return """
         {
           "log": {"loglevel": "warning"},
-          "dns": {"servers": ["${esc(
-              if (IpValidation.isValidIp(dnsServer.trim()))
-                  dnsServer.trim() else "1.1.1.1")}"]},
+          "dns": ${dnsJson(dnsServer, ipv6)},
           "inbounds": [
             {"tag": "socks", "port": $socksPort,
              "listen": "${if (shareOnLan) "0.0.0.0" else "127.0.0.1"}",
@@ -156,10 +276,72 @@ object XrayConfigBuilder {
              "settings": {"udp": true$shareAuthJson},
              "sniffing": $sniffingJson},
             {"tag": "tun", "protocol": "tun",
-             "settings": {"name": "kaveh-tun", "MTU": 1500},
+             "settings": {"name": "kaveh-tun", "mtu": 1500},
              "sniffing": $sniffingJson}
           ],
           $routing
+          "outbounds": [
+            $outbound,
+            {"tag": "direct", "protocol": "freedom"},
+            {"tag": "block", "protocol": "blackhole"},
+            {"tag": "dns-out", "protocol": "dns"}$fragmentOut$chainOut
+          ]
+        }
+        """.trimIndent()
+    }
+
+    /**
+     * Real-delay test config: the SAME outbound, fragment,
+     * mux, chain and DNS architecture as connect, but no
+     * TUN/SOCKS inbounds (Tunnelix buildSingle shape).
+     * The old test passed the full connect config, so a
+     * test while connected fought the live core for the
+     * SOCKS port and carried a TUN inbound with no fd.
+     * No geo routing either: a test must not fail because
+     * geo assets are stale, and the test URL is not an
+     * Iran-direct destination. DNS still resolves through
+     * the proxy exactly like connect (dns-module rule).
+     */
+    fun buildForTest(config: ServerConfig,
+                     fragment: Boolean = false,
+                     mux: Boolean = false,
+                     noise: Boolean = false,
+                     dnsServer: String = "1.1.1.1",
+                     chain: ServerConfig? = null,
+                     ipv6: Boolean = false): String {
+        val fragMain = (fragment || noise) &&
+            fragmentApplies(config)
+        val fragChain = (fragment || noise) &&
+            chain != null && fragmentApplies(chain)
+        val outbound = outboundJson(config, mux,
+            dialerTag = when {
+                chain != null -> "chain"
+                fragMain -> "fragment"
+                else -> null
+            })
+        val chainOut = if (chain != null) ",\n            " +
+            outboundJson(chain, mux, allowRelay = false,
+                dialerTag = if (fragChain) "fragment" else null)
+                .replaceFirst("\"tag\": \"proxy\"",
+                    "\"tag\": \"chain\"")
+            else ""
+        val fragmentOut = if (fragMain || fragChain) """,
+            {"tag": "fragment", "protocol": "freedom",
+             "settings": {"fragment": {"packets": "tlshello",
+               "length": "10-20", "interval": "10-20"}${
+               if (noise) """, "noises": [{"type": "rand",
+                 "packet": "10-20", "delay": "10-20"}]"""
+               else ""}}}
+        """.trimIndent() else ""
+        return """
+        {
+          "log": {"loglevel": "warning", "access": "none"},
+          "dns": ${dnsJson(dnsServer, ipv6)},
+          "routing": {"domainStrategy": "IPIfNonMatch",
+            "rules": [
+              {"type": "field", "inboundTag": ["dns-module"],
+               "outboundTag": "proxy"}
+            ]},
           "outbounds": [
             $outbound,
             {"tag": "direct", "protocol": "freedom"},
@@ -213,10 +395,35 @@ object XrayConfigBuilder {
                 // against Xray 26.11.9, 2026-12-21). Pin instead
                 // when the link carries pinSHA256; otherwise the
                 // certificate is verified normally.
-                val pin = p.nb("pinSHA256") ?: p.nb("pinsha256")
-                val pinJson = if (pin != null)
-                    """"pinnedPeerCertSha256": "${esc(pin)}", """
+                // pinSHA256 (Hysteria2 spelling) and pcs (Xray
+                // share-link spelling) both carry SHA-256 pins,
+                // often colon-separated/uppercase or a comma
+                // list. The core wants lowercase hex and refuses
+                // to start on anything else, so normalize and
+                // drop malformed pins instead of breaking the
+                // whole config load.
+                val pins = (p.nb("pinSHA256") ?: p.nb("pinsha256")
+                    ?: p.nb("pcs"))?.split(',')
+                    ?.map { it.replace(":", "").replace(" ", "")
+                        .trim().lowercase() }
+                    ?.filter { it.matches(Regex("[0-9a-f]{64}")) }
+                    .orEmpty()
+                val pinJson = if (pins.isNotEmpty())
+                    """"pinnedPeerCertSha256": """ +
+                        """"${pins.joinToString(",")}", """
                     else ""
+                // vcn: verify the cert against this name instead
+                // of the SNI (CDN/fronting setups); ech: ECH
+                // config list from the link. Both are the other
+                // half of the allowInsecure replacement in core
+                // 26.x; dropping them silently broke such links.
+                val vcnJson = p.nb("vcn")?.let {
+                    """"verifyPeerCertByName": "${esc(it)}", """
+                } ?: ""
+                val echJson = (p.nb("ech")
+                    ?: p.nb("echConfigList"))?.let {
+                    """"echConfigList": "${esc(it)}", """
+                } ?: ""
                 // ALPN: respect the link; WS/httpupgrade cannot
                 // ride h2 (server picks h2, upgrade dies - live
                 // verified 2026-12-21), gRPC needs h2, Hy2 is h3.
@@ -240,21 +447,29 @@ object XrayConfigBuilder {
                 val fpJson = p.nb("fp")?.let {
                     ", \"fingerprint\": \"${esc(it)}\"" } ?: ""
                 parts += """"tlsSettings": {"serverName": "${esc(sni)}",
-                    $pinJson"alpn": [$alpnJson]$fpJson}"""
+                    $pinJson$vcnJson$echJson"alpn": [$alpnJson]$fpJson}"""
             } else {
                 // pbk/sid and the long publicKey/shortId spellings
                 // both occur in links; spx is spiderX.
                 val spxJson = p.nb("spx")?.let {
                     ", \"spiderX\": \"${esc(it)}\"" } ?: ""
+                // pqv = ML-DSA-65 verify key (post-quantum
+                // REALITY); dropping it fails verification on
+                // servers that require it.
+                val pqvJson = (p.nb("pqv")
+                    ?: p.nb("mldsa65Verify"))?.let {
+                    ", \"mldsa65Verify\": \"${esc(it)}\"" } ?: ""
                 parts += """"realitySettings": {"serverName": "${esc(sni)}",
                     "publicKey": "${esc(p.nb("pbk") ?: p.nb("publicKey") ?: "")}",
                     "shortId": "${esc(p.nb("sid") ?: p.nb("shortId") ?: "")}",
-                    "fingerprint": "${esc(p.nb("fp") ?: "chrome")}"$spxJson}"""
+                    "fingerprint": "${esc(p.nb("fp") ?: "chrome")}"$spxJson$pqvJson}"""
             }
         }
         when (net) {
+            // host may be a comma list (CDN fronting); the
+            // Host header takes the first name only.
             "ws" -> parts += """"wsSettings": {"path": "${esc(p.nb("path") ?: "/")}",
-                "headers": {"Host": "${esc(p.nb("host") ?: c.host)}"}}"""
+                "headers": {"Host": "${esc(firstHost(p.nb("host")) ?: c.host)}"}}"""
             "grpc" -> {
                 val authorityJson = p.nb("authority")?.let {
                     ", \"authority\": \"${esc(it)}\"" } ?: ""
@@ -273,17 +488,44 @@ object XrayConfigBuilder {
                 val extraJson = p.nb("extra")
                     ?.takeIf { isJsonObject(it) }
                     ?.let { ", \"extra\": ${it.trim()}" } ?: ""
+                val dlJson = p.nb("downloadSettings")
+                    ?.takeIf { isJsonObject(it) }
+                    ?.let { ", \"downloadSettings\": ${it.trim()}" }
+                    ?: ""
                 parts += """"xhttpSettings":
-                    {"path": "${esc(p.nb("path") ?: "/")}", "host": "${esc(p.nb("host") ?: c.host)}"${p.nb("mode")?.let { ", \"mode\": \"${esc(it)}\"" } ?: ""}$extraJson}"""
+                    {"path": "${esc(p.nb("path") ?: "/")}", "host": "${esc(firstHost(p.nb("host")) ?: c.host)}"${p.nb("mode")?.let { ", \"mode\": \"${esc(it)}\"" } ?: ""}$extraJson$dlJson}"""
             }
             "httpupgrade" -> parts += """"httpupgradeSettings":
-                {"path": "${esc(p.nb("path") ?: "/")}", "host": "${esc(p.nb("host") ?: c.host)}"}"""
+                {"path": "${esc(p.nb("path") ?: "/")}", "host": "${esc(firstHost(p.nb("host")) ?: c.host)}"}"""
+            // mKCP: seed + header camouflage are wire-visible;
+            // emitting network=kcp without kcpSettings made
+            // every seeded/obfuscated mKCP config fail.
+            "kcp" -> {
+                val seedJson = p.nb("seed")?.let {
+                    ", \"seed\": \"${esc(it)}\"" } ?: ""
+                val hdr = headerType?.takeIf { it != "none" }
+                    ?: "none"
+                parts += "\"kcpSettings\": {\"header\": " +
+                    "{\"type\": \"${esc(hdr)}\"}$seedJson}"
+            }
+            // Legacy QUIC transport: security/key/headerType
+            // are part of the handshake, not decoration.
+            "quic" -> {
+                val qsec = p.nb("quicSecurity") ?: "none"
+                val qkey = p.nb("key") ?: ""
+                val hdr = headerType?.takeIf { it != "none" }
+                    ?: "none"
+                parts += "\"quicSettings\": {\"security\": " +
+                    "\"${esc(qsec)}\", \"key\": " +
+                    "\"${esc(qkey)}\", \"header\": " +
+                    "{\"type\": \"${esc(hdr)}\"}}"
+            }
             "tcp" -> if (headerType != null && headerType != "none") {
                 val requestJson = if (headerType == "http")
                     ", \"request\": {\"path\": " +
                         "[\"${esc(p.nb("path") ?: "/")}\"], " +
                         "\"headers\": {\"Host\": " +
-                        "[\"${esc(p.nb("host") ?: c.host)}\"]}}"
+                        "[\"${esc(firstHost(p.nb("host")) ?: c.host)}\"]}}"
                     else ""
                 parts += "\"tcpSettings\": {\"header\": " +
                     "{\"type\": \"${esc(headerType)}\"$requestJson}}"
@@ -318,9 +560,39 @@ object XrayConfigBuilder {
                     "\"interval\": \"$interval\", " +
                     "\"remotePorts\": \"$ports\"}}"
             }
-            if (masks.isNotEmpty())
-                parts += "\"finalmask\": {\"udp\": [" +
-                    masks.joinToString(",") + "]}"
+            // Declared bandwidth (up/down, upmbps/downmbps in
+            // links) switches QUIC congestion to Brutal at
+            // that rate: the whole point of Hysteria2 on
+            // lossy/throttled links. Dropping it left the
+            // default congestion control and much lower speed.
+            val brutalUp = mbps(p.nb("up") ?: p.nb("upmbps"))
+            val brutalDown = mbps(p.nb("down")
+                ?: p.nb("downmbps"))
+            val quicJson = if (brutalUp != null ||
+                    brutalDown != null) {
+                val fields = mutableListOf(
+                    "\"congestion\": \"brutal\"")
+                brutalUp?.let {
+                    fields += "\"brutalUp\": \"$it mbps\"" }
+                brutalDown?.let {
+                    fields += "\"brutalDown\": \"$it mbps\"" }
+                "\"quicParams\": {" +
+                    fields.joinToString(",") + "}"
+            } else null
+            val fmParts = mutableListOf<String>()
+            if (masks.isNotEmpty()) fmParts += "\"udp\": [" +
+                masks.joinToString(",") + "]"
+            quicJson?.let { fmParts += it }
+            if (fmParts.isNotEmpty())
+                parts += "\"finalmask\": {" +
+                    fmParts.joinToString(",") + "}"
+        } else {
+            // fm = finalmask JSON from the share link
+            // (TCP/UDP camouflage layers). Embed verbatim
+            // only when it really is a JSON object.
+            p.nb("fm")?.takeIf { isJsonObject(it) }?.let {
+                parts += "\"finalmask\": ${it.trim()}"
+            }
         }
         if (dialerTag != null)
             parts += """"sockopt": {"dialerProxy": "$dialerTag"}"""
@@ -354,24 +626,35 @@ object XrayConfigBuilder {
                              dialerTag: String? = null,
                              allowRelay: Boolean = true): String {
         val p = c.params
-        val muxJson = if (mux) """, "mux": {"enabled": true, "concurrency": 8}""" else ""
+        // packetEncoding=xudp/packetaddr from the link decides
+        // how UDP is carried; dropping it changed UDP
+        // behaviour (games/QUIC) vs every reference client.
+        val pktEnc = p.nb("packetEncoding")?.lowercase()
+            ?.takeIf { it == "xudp" || it == "packetaddr" }
+        val pktJson = if (pktEnc != null)
+            ", \"packetEncoding\": \"$pktEnc\"" else ""
+        val muxJson = if (mux && muxApplies(c))
+            """, "mux": {"enabled": true, "concurrency": 8}"""
+            else ""
         return when (c.protocol) {
             Protocol.VLESS -> """{"tag": "proxy", "protocol": "vless",
                 "settings": {"vnext": [{"address": "${esc(c.host)}", "port": ${c.port},
                   "users": [{"id": "${esc(p.nb("userinfo") ?: p.nb("id") ?: "")}",
                     "encryption": "${esc(p.nb("encryption") ?: "none")}"${
                         if (p["flow"].isNullOrBlank()) ""
-                        else ", \"flow\": \"${esc(p["flow"]!!)}\""}}]}]},
+                        else ", \"flow\": \"${esc(p["flow"]!!)}\""}}]}]$pktJson},
                 "streamSettings": ${streamSettings(c, dialerTag)}$muxJson}"""
             Protocol.VMESS -> """{"tag": "proxy", "protocol": "vmess",
                 "settings": {"vnext": [{"address": "${esc(c.host)}", "port": ${c.port},
                   "users": [{"id": "${esc(p["id"] ?: "")}",
                     "alterId": ${p["aid"]?.toIntOrNull() ?: 0},
-                    "security": "${esc(p.nb("scy") ?: "auto")}"}]}]},
+                    "security": "${esc(p.nb("scy") ?: "auto")}"}]}]$pktJson},
                 "streamSettings": ${streamSettings(c, dialerTag)}$muxJson}"""
             Protocol.TROJAN -> """{"tag": "proxy", "protocol": "trojan",
                 "settings": {"servers": [{"address": "${esc(c.host)}", "port": ${c.port},
-                  "password": "${esc(p.nb("userinfo") ?: p.nb("password") ?: "")}"}]},
+                  "password": "${esc(p.nb("userinfo") ?: p.nb("password") ?: "")}"${
+                        if (p["flow"].isNullOrBlank()) ""
+                        else ", \"flow\": \"${esc(p["flow"]!!)}\""}}]$pktJson},
                 "streamSettings": ${streamSettings(c, dialerTag)}$muxJson}"""
             // SIP003 plugin: mapped onto core transports / the
             // obfs-tls loopback relay by SsPlugin (interop
@@ -379,9 +662,13 @@ object XrayConfigBuilder {
             // connect/test fail honestly instead of dialing the
             // server without the plugin it requires.
             Protocol.SHADOWSOCKS -> {
+                // Legacy cipher / empty password / bad 2022
+                // key: fail here with a Persian reason instead
+                // of the core refusing the whole config with a
+                // raw English error (that prints the key).
+                SsCheck.reasonFa(c)?.let {
+                    throw IllegalArgumentException(it) }
                 val plan = SsPlugin.plan(c)
-                if (plan is SsPlugin.Plan.Unsupported)
-                    throw IllegalArgumentException(plan.reasonFa)
                 if (plan is SsPlugin.Plan.RelayTls && !allowRelay)
                     throw IllegalArgumentException(
                         "سرور زنجیره با پلاگین obfs-tls " +
@@ -390,7 +677,10 @@ object XrayConfigBuilder {
                 val address = if (relay) "127.0.0.1" else c.host
                 val port = if (relay) SsPlugin.RELAY_PORT
                     else c.port
-                val effectiveMux = mux ||
+                // User mux setting must NOT turn mux.cool on
+                // over plain SS (non-Xray SS servers drop it);
+                // only a v2ray-plugin that asks for mux gets it.
+                val effectiveMux =
                     (plan as? SsPlugin.Plan.Native)?.forceMux == true
                 val ssMuxJson = if (effectiveMux)
                     """, "mux": {"enabled": true, "concurrency": 8}"""
@@ -407,7 +697,8 @@ object XrayConfigBuilder {
                 }
                 """{"tag": "proxy", "protocol": "shadowsocks",
                 "settings": {"servers": [{"address": "${esc(address)}", "port": $port,
-                  "method": "${esc(p.nb("method") ?: "aes-256-gcm")}",
+                  "method": "${esc(SsCheck.canonicalMethod(
+                      p.nb("method")))}",
                   "password": "${esc(p["password"] ?: "")}"}]}$ssMuxJson$streamJson}"""
             }
             Protocol.SOCKS -> """{"tag": "proxy", "protocol": "socks",

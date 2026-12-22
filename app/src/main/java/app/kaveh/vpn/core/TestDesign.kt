@@ -32,16 +32,35 @@ import javax.net.ssl.SSLSocketFactory
  *       handshake response with matching receiver index required.
  *   OpenVPN UDP/TCP : control-channel hard-reset, server
  *       hard-reset opcode required (any-UDP/any-TCP is not proof).
- *   SSTP : TLS (SNI like connect) + SSTP_DUPLEX_POST, 200 required.
- *   L2TP/IPsec : the connect engine's own msg1 bytes, UDP 500
- *       then 4500+marker like connect; SA payload required,
- *       Notify refusal reported as refusal.
- *   OpenConnect : TLS + HTTPS GET. Stage-1 only: proves an HTTPS
- *       gateway answers, NOT that auth/tunnel works; detail says so.
- *   SOCKS5 : greeting; no-auth method then a real CONNECT;
- *       auth method = alive but credentials untested (never send
- *       credentials in test-all: lockout risk).
- *   HTTP proxy : CONNECT without login; 200/407 = alive.
+ *   SSTP / L2TP/IPsec : FULL connection with the real connect
+ *       engine and real credentials, until IPCP is up, then
+ *       disconnect (Tunnelix Tester pattern). ms is the full
+ *       connect time and is reported ONLY on success; failure
+ *       is an honest stage message with no number. The old
+ *       L2TP "ping" timed only the first IKE reply (Saeid:
+ *       «پینگ واقعیت که کلا الکیه عملا نمادینه») and said alive
+ *       while connect failed. L2TP first runs a cheap IKE
+ *       msg1 reachability gate (PattNG TCPing-before-real-delay
+ *       / MLM probe-then-verify pattern): no answer = no login
+ *       attempt at all, which saves time/battery and avoids
+ *       pointless auth attempts against dead servers. The gate
+ *       result is never shown as a ping. Full-connect tests
+ *       run at most 4 at a time (account-lockout guard) and
+ *       are never retried by the sweep.
+ *   OpenConnect : FULL auth via the real native engine
+ *       (obtainCookie, no TUN), same form filling as connect,
+ *       at most 4 at a time, never retried. Only when the
+ *       native lib/CA bundle is unavailable does it fall back
+ *       to the stage-1 HTTPS probe, and the detail says auth
+ *       was not tested. The old stage-1-only test said alive
+ *       for any HTTPS server with wrong credentials.
+ *   SOCKS5/HTTP : in the UI these ride Xray real-delay
+ *       (measureDelay through the outbound, credentials and
+ *       all). The probes here are the fallback path and also
+ *       authenticate for real: RFC1929 + CONNECT for SOCKS5,
+ *       Proxy-Authorization CONNECT (TLS-wrapped for https://
+ *       proxies) for HTTP. 407 after sending credentials is
+ *       an auth failure, never "alive".
  * Level-2 (full tunnel + speed) stays separate.
  */
 data class HandshakeResult(val ok: Boolean, val ms: Long?,
@@ -61,6 +80,28 @@ object HandshakeTester {
     @Volatile var protectTcp: ((Socket) -> Unit)? = null
     @Volatile var protectUdp: ((DatagramSocket) -> Unit)? = null
 
+    /** Full-connect tests log in with real credentials: cap
+     *  parallelism at 4 whatever the sweep width is, so a
+     *  section test cannot hammer one account with a dozen
+     *  simultaneous logins (lockout / session-limit risk). */
+    private val fullConnectGate =
+        java.util.concurrent.Semaphore(4)
+
+    fun isFullConnectProtocol(p: Protocol): Boolean =
+        p == Protocol.L2TP || p == Protocol.SSTP ||
+            p == Protocol.OPENCONNECT
+
+    /** CA bundle path for the OpenConnect auth test, set by
+     *  the service/UI once cacert.pem is extracted. Without
+     *  it the native engine cannot verify the gateway cert
+     *  and the test falls back to stage-1 (honest detail). */
+    @Volatile var openConnectCaFile: String? = null
+
+    /** Full-connect budget: the sweep's short phase timeouts
+     *  (1.5s/3s) cannot contain DH + auth + IPCP. */
+    internal fun fullConnectTimeoutMs(timeoutMs: Int): Int =
+        maxOf(timeoutMs, 12_000).coerceAtMost(20_000)
+
     /** Persian label; OpenVPN UDP/TCP tests differ, label so. */
     fun testLabelFa(c: ServerConfig): String =
         if (c.protocol == Protocol.OPENVPN)
@@ -75,9 +116,9 @@ object HandshakeTester {
         Protocol.WIREGUARD -> "پینگ WireGuard"
         Protocol.AMNEZIAWG -> "پینگ AmneziaWG"
         Protocol.OPENVPN -> "پینگ OpenVPN"
-        Protocol.SSTP -> "پینگ SSTP"
-        Protocol.L2TP -> "پینگ L2TP"
-        Protocol.OPENCONNECT -> "پینگ OpenConnect"
+        Protocol.SSTP -> "اتصال کامل SSTP"
+        Protocol.L2TP -> "اتصال کامل L2TP"
+        Protocol.OPENCONNECT -> "اتصال کامل OpenConnect"
         Protocol.SOCKS -> "پینگ SOCKS5"
         Protocol.HTTP -> "پینگ HTTP"
         Protocol.UNKNOWN -> "تست نامشخص"
@@ -85,15 +126,11 @@ object HandshakeTester {
 
     fun test(config: ServerConfig, timeoutMs: Int = 4000):
             HandshakeResult = when (config.protocol) {
-        Protocol.L2TP -> ikeProbe(config.host, timeoutMs)
-        Protocol.OPENVPN ->
-            if (config.params["transport"] == "tcp")
-                openVpnTcpProbe(config.host, config.port, timeoutMs)
-            else openVpnUdpProbe(config.host, config.port, timeoutMs)
-        Protocol.SSTP -> sstpProbe(config.host,
-            if (config.port == 0) 443 else config.port, timeoutMs)
-        Protocol.OPENCONNECT -> openConnectProbe(config.host,
-            if (config.port == 0) 443 else config.port, timeoutMs)
+        Protocol.L2TP -> l2tpFullConnect(config, timeoutMs)
+        Protocol.OPENVPN -> openVpnProbe(config, timeoutMs)
+        Protocol.SSTP -> sstpFullConnect(config, timeoutMs)
+        Protocol.OPENCONNECT -> openConnectFullAuth(config,
+            timeoutMs)
         Protocol.WIREGUARD, Protocol.AMNEZIAWG ->
             wireGuardProbe(config, timeoutMs)
         Protocol.SOCKS -> socks5Probe(config, timeoutMs)
@@ -368,34 +405,54 @@ object HandshakeTester {
         return pkt
     }
 
-    // ---- SSTP: TLS + SSTP_DUPLEX_POST ----
-    fun sstpProbe(host: String, port: Int, timeoutMs: Int):
-            HandshakeResult {
-        val start = System.nanoTime()
-        val deadline = deadlineFrom(timeoutMs)
-        return try {
-            tlsSocket(host, port, remainingMs(deadline)).use { sock ->
-                val uuid = "{" + java.util.UUID.randomUUID()
-                    .toString().uppercase() + "}"
-                val req = "SSTP_DUPLEX_POST " +
-                    "/sra_{BA195980-CD49-458b-9E23-C84EE0ADCD75}/ " +
-                    "HTTP/1.1\r\nHost: $host\r\n" +
-                    "Content-Length: 18446744073709551615\r\n" +
-                    "SSTPCORRELATIONID: $uuid\r\n\r\n"
-                sock.outputStream.write(
-                    req.toByteArray(Charsets.US_ASCII))
-                sock.outputStream.flush()
-                val status = readStatusLine(sock, deadline)
-                if (httpStatusCode(status) == 200)
-                    HandshakeResult(true,
-                    (System.nanoTime() - start) / 1_000_000,
-                    "پینگ SSTP جواب داد")
-                else HandshakeResult(false, null,
-                    "سرور SSTP اتصال را رد کرد")
+    // ---- SSTP: full connection test (real engine + login) ----
+    fun sstpFullConnect(config: ServerConfig,
+                        timeoutMs: Int): HandshakeResult {
+        val user = config.params["username"] ?: ""
+        val pass = config.params["password"] ?: ""
+        if (user.isBlank() || pass.isBlank())
+            return HandshakeResult(false, null,
+                "نام کاربری یا رمز SSTP تو کانفیگ نیست؛ " +
+                    "کانفیگ ناقصه", infraError = true)
+        // Cheap TCP reachability gate first (no login attempt
+        // against a dead server), outside the login semaphore.
+        val sstpPort = if (config.port == 0) 443 else config.port
+        try {
+            Socket().use { sock ->
+                protectTcp?.invoke(sock)
+                sock.connect(
+                    InetSocketAddress(config.host, sstpPort), 1_500)
             }
         } catch (e: Exception) {
+            return HandshakeResult(false, null,
+                "سرور SSTP جواب نداد؛ لاگین امتحان نشد")
+        }
+        fullConnectGate.acquire()
+        val start = System.nanoTime()
+        var client: app.kaveh.vpn.core.ppp.SstpClient? = null
+        return try {
+            val c = app.kaveh.vpn.core.ppp.SstpClient(
+                host = config.host,
+                port = if (config.port == 0) 443 else config.port,
+                username = user, password = pass,
+                protect = { sock -> protectTcp?.invoke(sock) },
+                log = { },
+                onIpConfig = { },
+                onIpPacket = { },
+                onClosed = { },
+            )
+            client = c
+            c.connect(fullConnectTimeoutMs(timeoutMs))
+            HandshakeResult(true,
+                (System.nanoTime() - start) / 1_000_000,
+                "اتصال کامل SSTP برقرار شد (لاگین و IP گرفتن " +
+                    "موفق بود)")
+        } catch (e: Exception) {
             HandshakeResult(false, null,
-                "SSTP جواب نداد")
+                e.message ?: "اتصال SSTP برقرار نشد")
+        } finally {
+            try { client?.close() } catch (ignored: Exception) { }
+            fullConnectGate.release()
         }
     }
 
@@ -425,6 +482,155 @@ object HandshakeTester {
                 "OpenConnect جواب نداد")
         }
     }
+
+    /** OpenVPN test entry: a profile with tls-auth/tls-crypt
+     *  (or a static key) drops unauthenticated hard-resets by
+     *  design, so the probe would report a healthy server
+     *  dead. Say so honestly (infraError: never mark dead)
+     *  instead of a fake verdict. Without a static key the
+     *  validated hard-reset proves the control channel
+     *  answers; credentials are NOT tested (the OpenVPN3
+     *  library only connects with a TUN), and the detail
+     *  says that. */
+    fun openVpnProbe(config: ServerConfig,
+                     timeoutMs: Int): HandshakeResult {
+        val raw = config.raw.lowercase()
+        if (Regex("(?im)^\\s*(tls-auth|tls-crypt|tls-crypt-v2|secret)\\b")
+                .containsMatchIn(raw) ||
+            "<tls-auth>" in raw || "<tls-crypt>" in raw)
+            return HandshakeResult(false, null,
+                "این پروفایل OpenVPN کلید tls-auth/tls-crypt " +
+                    "داره؛ تست بدون اتصال کامل ممکن نیست و " +
+                    "سرور مرده حساب نمی‌شه",
+                infraError = true)
+        val r = if (config.params["transport"] == "tcp")
+            openVpnTcpProbe(config.host, config.port, timeoutMs)
+        else openVpnUdpProbe(config.host, config.port, timeoutMs)
+        return if (r.ok) r.copy(detail = r.detail +
+            "؛ ورود به حساب در تست بررسی نشد") else r
+    }
+
+    // ---- OpenConnect: full auth (real native engine) ----
+    fun openConnectFullAuth(config: ServerConfig,
+                            timeoutMs: Int): HandshakeResult {
+        val user = config.params["username"] ?: ""
+        val pass = config.params["password"] ?: ""
+        val port = if (config.port == 0) 443 else config.port
+        if (user.isBlank() || pass.isBlank())
+            return HandshakeResult(false, null,
+                "نام کاربری یا رمز OpenConnect تو کانفیگ نیست؛ " +
+                    "کانفیگ ناقصه", infraError = true)
+        val ca = openConnectCaFile
+        if (ca.isNullOrBlank() ||
+            !java.io.File(ca).exists()) {
+            // No CA bundle yet (never connected): stage-1
+            // only, and the detail must not claim auth.
+            return openConnectProbe(config.host, port,
+                timeoutMs)
+        }
+        fullConnectGate.acquire()
+        val start = System.nanoTime()
+        var conn: org.infradead.libopenconnect
+            .LibOpenConnect? = null
+        return try {
+            System.loadLibrary("openconnect")
+            val otp = config.params["otp"] ?: ""
+            val authGroup = config.params["authGroup"]
+                ?: config.params["group"] ?: ""
+            var certRejected = false
+            val c = object : org.infradead.libopenconnect
+                .LibOpenConnect("Kaveh") {
+                override fun onProcessAuthForm(
+                    authForm: AuthForm): Int {
+                    // Same filling rules as connect: first
+                    // field of each kind only, auth group by
+                    // name when the config carries one.
+                    var filledText = false
+                    var filledPass = false
+                    var filledToken = false
+                    for (opt in authForm.opts) {
+                        when (opt.type) {
+                            OC_FORM_OPT_TEXT ->
+                                if (!filledText) {
+                                    opt.value = user
+                                    filledText = true }
+                            OC_FORM_OPT_PASSWORD ->
+                                if (!filledPass) {
+                                    opt.value = pass
+                                    filledPass = true }
+                            OC_FORM_OPT_TOKEN ->
+                                if (!filledToken) {
+                                    opt.value = otp
+                                    filledToken = true }
+                        }
+                    }
+                    val groupOpt = authForm.authgroupOpt
+                    if (groupOpt != null &&
+                        authGroup.isNotBlank()) {
+                        val idx = groupOpt.choices
+                            .indexOfFirst {
+                                it.name == authGroup ||
+                                    it.label == authGroup }
+                        if (idx >= 0)
+                            authForm.authgroupSelection = idx
+                    }
+                    return OC_FORM_RESULT_OK
+                }
+                override fun onProgress(level: Int,
+                                        msg: String?) { }
+                override fun onValidatePeerCert(
+                    msg: String?): Int {
+                    certRejected = true
+                    return -1
+                }
+                override fun onProtectSocket(fd: Int) {
+                    // No TUN in a test, but while another
+                    // tunnel is up the auth socket must
+                    // bypass it exactly like connect does.
+                    // protectTcp works on Socket objects;
+                    // the fd variant needs the service.
+                    protectFd?.invoke(fd)
+                }
+            }
+            conn = c
+            c.setCAFile(ca)
+            config.params["ocProtocol"]?.takeIf {
+                it.isNotBlank() }?.let { c.setProtocol(it) }
+            val urlHost = if (config.host.contains(':') &&
+                !config.host.startsWith("["))
+                "[${config.host}]" else config.host
+            val url = if (port == 443) "https://$urlHost"
+                else "https://$urlHost:$port"
+            var rc = c.parseURL(url)
+            if (rc != 0) return HandshakeResult(false, null,
+                "آدرس OpenConnect درست نیست (rc=$rc)")
+            rc = c.obtainCookie()
+            when {
+                certRejected -> HandshakeResult(false, null,
+                    "گواهی سرور OpenConnect تأیید نشد")
+                rc == 0 -> HandshakeResult(true,
+                    (System.nanoTime() - start) / 1_000_000,
+                    "ورود OpenConnect موفق بود (احراز هویت " +
+                        "واقعی، بدون ساخت تونل)")
+                else -> HandshakeResult(false, null,
+                    "ورود OpenConnect رد شد؛ نام کاربری/رمز " +
+                        "یا گروه ورود رو چک کن (rc=$rc)")
+            }
+        } catch (e: UnsatisfiedLinkError) {
+            openConnectProbe(config.host, port, timeoutMs)
+        } catch (e: Exception) {
+            HandshakeResult(false, null,
+                "تست OpenConnect نشد: " +
+                    (e.message ?: e.javaClass.simpleName))
+        } finally {
+            try { conn?.destroy() } catch (ignored: Exception) { }
+            fullConnectGate.release()
+        }
+    }
+
+    /** fd-level protect for native engines (OpenConnect),
+     *  set by KavehVpnService alongside protectTcp/Udp. */
+    @Volatile var protectFd: ((Int) -> Unit)? = null
 
     private fun tlsSocket(host: String, port: Int, timeoutMs: Int):
             SSLSocket {
@@ -497,9 +703,69 @@ object HandshakeTester {
         return sb.toString().trim()
     }
 
-    // ---- L2TP/IPsec: connect engine's own msg1, connect's path ----
-    fun ikeProbe(host: String, timeoutMs: Int): HandshakeResult {
-        val start = System.nanoTime()
+    // ---- L2TP/IPsec: full connection test (real engine) ----
+    /**
+     * Two stages, PattNG/MLM style: (1) cheap IKE msg1
+     * reachability gate with the connect engine's own bytes —
+     * no answer means no login attempt and an honest
+     * «جواب نداد» with no number; (2) verify by actually
+     * connecting with the real L2tpClient + credentials until
+     * IPCP is up, then disconnect. ms = stage-2 connect time,
+     * reported only when the connection really succeeded.
+     */
+    fun l2tpFullConnect(config: ServerConfig,
+                        timeoutMs: Int): HandshakeResult {
+        val user = config.params["username"] ?: ""
+        val pass = config.params["password"] ?: ""
+        val psk = config.params["psk"] ?: ""
+        if (user.isBlank() || pass.isBlank() || psk.isBlank())
+            return HandshakeResult(false, null,
+                "نام کاربری، رمز یا کلید اشتراکی L2TP تو " +
+                    "کانفیگ نیست؛ کانفیگ ناقصه",
+                infraError = true)
+        // Cheap gate runs OUTSIDE the login semaphore: probes
+        // can go as wide as the sweep (12), logins stay <= 4.
+        val gate = ikeReachabilityGate(config.host)
+        if (gate != null) return gate
+        fullConnectGate.acquire()
+        var client: L2tpClient? = null
+        return try {
+            val start = System.nanoTime()
+            val c = L2tpClient(
+                host = config.host, username = user,
+                password = pass, psk = psk,
+                protect = { sock -> protectUdp?.invoke(sock) },
+                log = { line ->
+                    if (line.startsWith("L2TP diag"))
+                        AppLog.add(line)
+                },
+                onIpConfig = { },
+                onIpPacket = { },
+                onClosed = { },
+            )
+            client = c
+            c.connect(fullConnectTimeoutMs(timeoutMs))
+            HandshakeResult(true,
+                (System.nanoTime() - start) / 1_000_000,
+                "اتصال کامل L2TP برقرار شد (لاگین و IP گرفتن " +
+                    "موفق بود)")
+        } catch (e: Exception) {
+            HandshakeResult(false, null,
+                e.message ?: "اتصال L2TP برقرار نشد")
+        } finally {
+            try { client?.close() } catch (ignored: Exception) { }
+            fullConnectGate.release()
+        }
+    }
+
+    /**
+     * Stage 1 gate: IKE msg1 (connect's exact bytes) on UDP
+     * 500, then 4500+marker. Returns null when an SA reply
+     * proves reachability (proceed to full connect), or the
+     * honest failure result. Never returns a ping number.
+     */
+    private fun ikeReachabilityGate(host: String):
+            HandshakeResult? {
         val addr = try {
             L2tpClient.resolveIpv4First(host)
         } catch (e: Exception) {
@@ -508,22 +774,11 @@ object HandshakeTester {
         }
         val ckyI = ByteArray(8).also { SecureRandom().nextBytes(it) }
         val (msg1, _) = L2tpClient.buildMainModeMsg1(ckyI)
-        // Same order as L2tpClient.exchangeMsg1: UDP 500 first,
-        // then UDP 4500 with the NAT-T non-ESP marker. (The old
-        // probe sent plain IKE to 4500 without the marker, which
-        // NAT-T servers read as ESP and drop, and counted ANY UDP
-        // reply as success.)
-        val ports = listOf(500, 4500)
-        for ((index, port) in ports.withIndex()) {
-            val elapsed = (System.nanoTime() - start) / 1_000_000
-            val remaining = timeoutMs - elapsed
-            if (remaining <= 0) break
-            val budget = if (index == 0)
-                maxOf(remaining * 55 / 100, 1) else remaining
+        for (port in listOf(500, 4500)) {
             var notify: Int? = null
             val packet = if (port == 4500) ByteArray(4) + msg1
                 else msg1
-            val ok = udpExchange(addr, port, budget.toInt(),
+            val ok = udpExchange(addr, port, 1_500,
                 attempts = 2, sendPacket = packet,
                 validate = { resp ->
                     val body = if (port == 4500 &&
@@ -533,20 +788,20 @@ object HandshakeTester {
                     when (ikeMsg1Verdict(body, ckyI)) {
                         IkeVerdict.SA -> true
                         IkeVerdict.NOTIFY -> {
-                            notify = L2tpClient.notifyTypeOf(body)
-                            true // stop waiting; refusal is final
+                            notify = L2tpClient
+                                .errorNotifyTypeOf(body)
+                            true // refusal is final
                         }
                         IkeVerdict.IGNORE -> false
                     }
                 })
-            if (notify != null) return HandshakeResult(false, null,
-                "سرور L2TP اتصال را رد کرد")
-            if (ok) return HandshakeResult(true,
-                (System.nanoTime() - start) / 1_000_000,
-                "پینگ L2TP جواب داد")
+            if (notify != null) return HandshakeResult(false,
+                null, L2tpClient.IkeRefusedException(notify!!)
+                    .message ?: "سرور L2TP اتصال را رد کرد")
+            if (ok) return null
         }
         return HandshakeResult(false, null,
-            "سرور L2TP جواب نداد")
+            "سرور L2TP جواب نداد؛ لاگین امتحان نشد")
     }
 
     internal enum class IkeVerdict { SA, NOTIFY, IGNORE }
@@ -578,17 +833,27 @@ object HandshakeTester {
         return L2tpClient.buildMainModeMsg1(ckyI).first
     }
 
-    // ---- SOCKS5 ----
+    // ---- SOCKS5: real auth + CONNECT (fallback path; the
+    // UI normally real-delay tests SOCKS through Xray) ----
     fun socks5Probe(config: ServerConfig, timeoutMs: Int):
             HandshakeResult {
         val start = System.nanoTime()
-        val deadline = deadlineFrom(timeoutMs)
+        val deadline = deadlineFrom(
+            timeoutMs.coerceIn(1000, 8000))
+        val user = config.params["username"]
+            ?: config.params["userinfo"]
+                ?.substringBefore(':') ?: ""
+        val pass = config.params["password"]
+            ?: config.params["userinfo"]
+                ?.substringAfter(':', "") ?: ""
         return try {
             Socket().use { sock ->
                 protectTcp?.invoke(sock)
                 sock.soTimeout = remainingMs(deadline)
                 sock.connect(InetSocketAddress(config.host,
                     config.port), remainingMs(deadline))
+                // Offer no-auth + user/pass like the Xray
+                // socks outbound; the server picks.
                 sock.outputStream.write(byteArrayOf(5, 2, 0, 2))
                 sock.outputStream.flush()
                 val resp = readFully(sock, 2, deadline)
@@ -596,28 +861,38 @@ object HandshakeTester {
                     return HandshakeResult(false, null,
                         "SOCKS5 جواب درست نداد")
                 when (resp[1].toInt() and 0xff) {
-                    2 -> HandshakeResult(true,
-                        (System.nanoTime() - start) / 1_000_000,
-                        "SOCKS5 زنده است؛ احراز هویت لازم است و " +
-                            "در تست بدون لاگین بررسی نشد")
-                    0 -> {
-                        // No-auth selected: prove a real CONNECT,
-                        // like the Xray socks outbound would do.
-                        val target = "www.gstatic.com".toByteArray()
-                        val req = byteArrayOf(5, 1, 0, 3,
-                            target.size.toByte()) + target +
-                            byteArrayOf(0x01, 0xbb.toByte()) // 443
-                        sock.outputStream.write(req)
+                    2 -> {
+                        // RFC1929 auth with the real
+                        // credentials: one attempt only.
+                        if (user.isBlank())
+                            return HandshakeResult(false, null,
+                                "SOCKS5 احراز هویت می‌خواد ولی " +
+                                    "نام کاربری تو کانفیگ نیست",
+                                infraError = true)
+                        val u = user.toByteArray(
+                            Charsets.UTF_8)
+                        val pw = pass.toByteArray(
+                            Charsets.UTF_8)
+                        if (u.size > 255 || pw.size > 255)
+                            return HandshakeResult(false, null,
+                                "نام کاربری/رمز SOCKS5 زیادی " +
+                                    "بلنده", infraError = true)
+                        sock.outputStream.write(
+                            byteArrayOf(1, u.size.toByte()) + u +
+                                byteArrayOf(pw.size.toByte()) +
+                                pw)
                         sock.outputStream.flush()
-                        val head = readFully(sock, 4, deadline)
-                        if (head != null && head[0].toInt() == 5 &&
-                            head[1].toInt() == 0)
-                            HandshakeResult(true,
-                                (System.nanoTime() - start) / 1_000_000,
-                                "SOCKS5 اتصال واقعی برقرار کرد")
-                        else HandshakeResult(false, null,
-                            "SOCKS5 اتصال را رد کرد")
+                        val auth = readFully(sock, 2, deadline)
+                        if (auth == null ||
+                            auth[1].toInt() != 0)
+                            return HandshakeResult(false, null,
+                                "ورود SOCKS5 رد شد؛ نام " +
+                                    "کاربری یا رمز اشتباهه")
+                        socksConnect(sock, deadline, start,
+                            "ورود SOCKS5 و اتصال واقعی موفق بود")
                     }
+                    0 -> socksConnect(sock, deadline, start,
+                        "SOCKS5 اتصال واقعی برقرار کرد")
                     else -> HandshakeResult(false, null,
                         "SOCKS5 روش احراز هویت قابل قبول ندارد")
                 }
@@ -626,6 +901,44 @@ object HandshakeTester {
             HandshakeResult(false, null,
                 "SOCKS5 جواب نداد")
         }
+    }
+
+    /** SOCKS5 CONNECT to a real target + full reply parse
+     *  (bound address length depends on ATYP; leaving it
+     *  unread was fine for closing, but a truncated reply
+     *  must not count as success). */
+    private fun socksConnect(sock: Socket, deadline: Long,
+                             start: Long,
+                             okDetail: String):
+            HandshakeResult {
+        val target = "www.gstatic.com".toByteArray()
+        val req = byteArrayOf(5, 1, 0, 3,
+            target.size.toByte()) + target +
+            byteArrayOf(0x01, 0xbb.toByte()) // 443
+        sock.outputStream.write(req)
+        sock.outputStream.flush()
+        val head = readFully(sock, 4, deadline)
+            ?: return HandshakeResult(false, null,
+                "SOCKS5 اتصال را رد کرد")
+        if (head[0].toInt() != 5 || head[1].toInt() != 0)
+            return HandshakeResult(false, null,
+                "SOCKS5 اتصال را رد کرد " +
+                    "(کد ${head[1].toInt() and 0xff})")
+        val addrLen = when (head[3].toInt() and 0xff) {
+            1 -> 4
+            4 -> 16
+            3 -> (readFully(sock, 1, deadline)
+                ?.get(0)?.toInt()?.and(0xff))
+                ?: return HandshakeResult(false, null,
+                    "جواب SOCKS5 ناقص بود")
+            else -> return HandshakeResult(false, null,
+                "جواب SOCKS5 ناقص بود")
+        }
+        if (readFully(sock, addrLen + 2, deadline) == null)
+            return HandshakeResult(false, null,
+                "جواب SOCKS5 ناقص بود")
+        return HandshakeResult(true,
+            (System.nanoTime() - start) / 1_000_000, okDetail)
     }
 
     private fun readFully(sock: Socket, n: Int,
@@ -641,35 +954,72 @@ object HandshakeTester {
         return buf
     }
 
-    // ---- HTTP proxy CONNECT ----
+    // ---- HTTP proxy: real CONNECT with credentials ----
     fun httpConnectProbe(config: ServerConfig, timeoutMs: Int):
             HandshakeResult {
         val start = System.nanoTime()
-        val deadline = deadlineFrom(timeoutMs)
+        val deadline = deadlineFrom(
+            timeoutMs.coerceIn(1000, 8000))
+        val user = config.params["username"]
+            ?: config.params["userinfo"]
+                ?.substringBefore(':') ?: ""
+        val pass = config.params["password"]
+            ?: config.params["userinfo"]
+                ?.substringAfter(':', "") ?: ""
         return try {
-            Socket().use { sock ->
-                protectTcp?.invoke(sock)
-                sock.soTimeout = remainingMs(deadline)
-                sock.connect(InetSocketAddress(config.host,
-                    config.port), remainingMs(deadline))
-                // Stage-1 test WITHOUT login: never send
-                // credentials in test-all, so repeated tests cannot
-                // lock the account. 407 = proxy alive and asking
-                // for auth = pass for stage 1.
-                val req = "CONNECT www.gstatic.com:443 HTTP/1.1\r\n" +
-                    "Host: www.gstatic.com:443\r\n\r\n"
-                sock.outputStream.write(req.toByteArray())
-                sock.outputStream.flush()
-                val status = readStatusLine(sock, deadline)
-                val code = httpStatusCode(status)
-                if (code == 200 || code == 407)
-                    HandshakeResult(true,
-                    (System.nanoTime() - start) / 1_000_000,
-                    "پروکسی HTTP جواب داد" +
-                        if (code == 407)
-                            " (احراز هویت در تست بررسی نشد)" else "")
-                else HandshakeResult(false, null,
-                    "پروکسی HTTP اتصال را رد کرد")
+            // https:// proxy links are HTTP-over-TLS; the
+            // connect path wraps TLS (streamSettings), so the
+            // probe must too, with hostname verification.
+            val sock: Socket =
+                if (config.params["security"]
+                        ?.lowercase() == "tls")
+                    tlsSocket(config.host, config.port,
+                        remainingMs(deadline))
+                else Socket().also {
+                    protectTcp?.invoke(it)
+                    it.soTimeout = remainingMs(deadline)
+                    it.connect(InetSocketAddress(config.host,
+                        config.port), remainingMs(deadline))
+                }
+            sock.use {
+                val authHeader = if (user.isNotBlank()) {
+                    val token = Base64.getEncoder()
+                        .encodeToString(
+                            "$user:$pass".toByteArray(
+                                Charsets.UTF_8))
+                    "Proxy-Authorization: Basic $token\r\n"
+                } else ""
+                val req = "CONNECT www.gstatic.com:443 " +
+                    "HTTP/1.1\r\n" +
+                    "Host: www.gstatic.com:443\r\n" +
+                    authHeader + "\r\n"
+                it.outputStream.write(req.toByteArray())
+                it.outputStream.flush()
+                val status = readStatusLine(it, deadline)
+                when (httpStatusCode(status)) {
+                    200 -> HandshakeResult(true,
+                        (System.nanoTime() - start) /
+                            1_000_000,
+                        if (user.isNotBlank())
+                            "ورود پروکسی HTTP و اتصال واقعی " +
+                                "موفق بود"
+                        else "پروکسی HTTP اتصال واقعی " +
+                            "برقرار کرد")
+                    // 407 after sending credentials = wrong
+                    // credentials, never "alive". Without
+                    // credentials in the config it only
+                    // proves the proxy answers.
+                    407 -> if (user.isNotBlank())
+                        HandshakeResult(false, null,
+                            "ورود پروکسی HTTP رد شد؛ نام " +
+                                "کاربری یا رمز اشتباهه")
+                    else HandshakeResult(false, null,
+                        "پروکسی HTTP احراز هویت می‌خواد ولی " +
+                            "نام کاربری تو کانفیگ نیست",
+                        infraError = true)
+                    else -> HandshakeResult(false, null,
+                        "پروکسی HTTP اتصال را رد کرد")
+                }
             }
         } catch (e: Exception) {
             HandshakeResult(false, null,

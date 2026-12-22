@@ -336,7 +336,7 @@ object ResilientFetch {
             // outlive the overall deadline.
             conn.readTimeout = t
             conn.instanceFollowRedirects = false
-            conn.setRequestProperty("User-Agent", "Kaveh/0.1")
+            conn.setRequestProperty("User-Agent", "Kaveh/0.2")
             conn.setRequestProperty("Accept-Encoding", "gzip")
             sanitizeHeaders(headers).forEach { (k, v) ->
                 conn.setRequestProperty(k, v) }
@@ -449,7 +449,7 @@ object ResilientFetch {
                     val sb = StringBuilder()
                     sb.append("$method $path HTTP/1.1\r\n" +
                         "Host: $host\r\n")
-                    sb.append("User-Agent: Kaveh/0.1\r\n")
+                    sb.append("User-Agent: Kaveh/0.2\r\n")
                     sb.append("Accept-Encoding: gzip\r\n")
                     sanitizeHeaders(headers).forEach { (k, v) ->
                         sb.append("$k: $v\r\n") }

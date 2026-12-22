@@ -343,6 +343,16 @@ class AmneziaWgClient(
         if (keepaliveSec > 0 && transport != null &&
             now - lastSendMs >= keepaliveSec * 1000L)
             sendKeepalive()
+        // WireGuard keepalive timeout: data arrived but
+        // nothing was sent back for 10s -> send a keepalive
+        // so the peer/NAT mapping does not go stale
+        // (wireguard-go timers; without it receive-only
+        // flows die behind NAT).
+        if (transport != null && !awaitingResponse &&
+            lastReceiveMs > lastSendMs &&
+            now - lastReceiveMs >= 10_000 &&
+            now - lastSendMs >= 10_000)
+            sendKeepalive()
     }
 
     // ---------- config ----------

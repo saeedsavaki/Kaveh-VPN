@@ -197,7 +197,7 @@ object VpnGate {
                     id = "vpngate-sstp-${r.hostName}",
                     name = r.hostName, protocol = Protocol.SSTP,
                     host = "${r.hostName}.opengw.net", port = 443,
-                    group = "VPN Gate SSTP", city = r.hostName,
+                    group = "VPN Gate", city = r.hostName,
                     countryCode = r.countryCode,
                     params = mapOf("username" to "vpn",
                         "password" to "vpn") + snap(r),
@@ -209,7 +209,7 @@ object VpnGate {
                     id = "vpngate-l2tp-${r.hostName}",
                     name = r.hostName, protocol = Protocol.L2TP,
                     host = "${r.hostName}.opengw.net", port = 1701,
-                    group = "VPN Gate L2TP", city = r.hostName,
+                    group = "VPN Gate", city = r.hostName,
                     countryCode = r.countryCode,
                     params = mapOf("username" to "vpn",
                         "password" to "vpn", "psk" to "vpn") + snap(r),
@@ -220,7 +220,7 @@ object VpnGate {
                 val wantTcp = tab.endsWith("TCP")
                 sorted.mapNotNull { r ->
                     val parsed = ConfigParser.parseOvpn(
-                        r.openVpnConfig, "VPN Gate $tab", r.hostName)
+                        r.openVpnConfig, "VPN Gate", r.hostName)
                         ?: return@mapNotNull null
                     val isTcp = parsed.params["transport"] == "tcp"
                     if (isTcp != wantTcp) return@mapNotNull null

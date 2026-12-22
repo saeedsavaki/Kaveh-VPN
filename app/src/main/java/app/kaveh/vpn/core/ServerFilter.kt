@@ -45,6 +45,43 @@ object ServerFilters {
             List<ServerConfig> = configs.filter { f.matches(it) }
 }
 
+/**
+ * Server-list sections (Saeid 2026-12-22: «کل بخش بندیت مسخرس»).
+ * ONE level only: sections are by SOURCE (PrivateVPN, subscription
+ * name, Manual, VPN Gate, ...). Protocol chips are filters, never
+ * sections — there is no "All (84)" or "L2TP (83)" header. A
+ * section's count and its test button cover exactly the cards
+ * under it after filter + search.
+ */
+object ServerSections {
+    data class Section(val name: String,
+                       val configs: List<ServerConfig>) {
+        val count: Int get() = configs.size
+    }
+
+    /** Source name for a config. Legacy VPN Gate imports carried
+     *  the protocol in the group ("VPN Gate L2TP"); the source is
+     *  VPN Gate, the protocol is the chip's job. */
+    fun sourceOf(c: ServerConfig): String {
+        val g = c.group.trim()
+        return when {
+            g.isEmpty() -> "Manual"
+            g == "VPN Gate" || g.startsWith("VPN Gate ") -> "VPN Gate"
+            else -> g
+        }
+    }
+
+    fun sections(configs: List<ServerConfig>, filter: ServerFilter,
+                 search: String,
+                 sortByPing: Boolean = false): List<Section> {
+        val shown = ServerSearch.apply(
+            ServerFilters.apply(configs, filter), search)
+        return shown.groupBy { sourceOf(it) }
+            .map { (name, list) -> Section(name,
+                if (sortByPing) ConfigTools.sortByPing(list) else list) }
+    }
+}
+
 /** Live search in the server lists (Saeid: «یه قسمت سرچ هم باشه»).
  *  Matches name, city, country code, protocol, group and host,
  *  case-insensitive; every word in the query must match somewhere. */
