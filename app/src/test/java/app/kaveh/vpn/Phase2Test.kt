@@ -123,10 +123,10 @@ class ProviderImportTest {
     }
     @Test fun surfsharkManual() {
         val c = ProviderImport.surfsharkManual(
-            "at-vie.prod.surfshark.com", "manual-u", "manual-p")!!
+            "at-vie.prod.surfshark.com", "manual-u", "manual-p").first()
         assertEquals("Vienna", c.city)
         assertEquals("AT", c.countryCode)
-        assertNull(ProviderImport.surfsharkManual("example.com", "u", "p"))
+        assertTrue(ProviderImport.surfsharkManual("example.com", "u", "p").isEmpty())
     }
 }
 

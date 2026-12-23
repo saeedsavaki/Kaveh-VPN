@@ -57,7 +57,7 @@ class BugfixRound4UiTest {
             cfg("dead", params = mapOf("test_error" to "Timeout")),
             cfg("stale", ping = 10,
                 params = mapOf("test_error" to "Failed")))
-        assertEquals(setOf("ok"), initiallyChecked(list))
+        assertEquals(setOf(list[0].key), initiallyChecked(list))
     }
 
     // 7) Account switch by provider_id, legacy group fallback.
@@ -197,7 +197,7 @@ class BugfixRound4UiTest {
         assertTrue(pv.any { it.id ==
             "privatevpn-openvpn-udp-de-ber.pvdata.host-1194" })
         val ss = ProviderImport.surfsharkManual(
-            "at-vie.prod.surfshark.com", "u", "p")!!
+            "at-vie.prod.surfshark.com", "u", "p").first()
         assertEquals(
             "surfshark-openvpn-udp-at-vie.prod.surfshark.com-1194",
             ss.id)

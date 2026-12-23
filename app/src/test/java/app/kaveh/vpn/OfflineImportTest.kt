@@ -42,15 +42,12 @@ class OfflineImportTest {
     @Test fun privateVpnBundledOffline() {
         val all = ProviderImport.bundledConfigs(
             "privatevpn", "PrivateVPN", "user1", "pass1")
-        // 83 hosts x (OpenVPN udp+tcp, SOCKS, HTTP) + L2TP extra.
-        // Catalog extras also generate SOCKS/HTTP, but those are
-        // duplicates of the import ones and must be deduped.
-        // OpenConnect list is gone from the official page, so
-        // 0 — never fabricated.
-        assertEquals(83 * 5, all.size)
+        // 83 hosts x (OpenVPN udp+tcp, SOCKS, HTTP) + L2TP
+        // extra + 34 official OpenConnect hosts.
+        assertEquals(83 * 5 + 34, all.size)
         assertEquals(83, all.count { it.protocol == Protocol.SOCKS })
         assertEquals(83, all.count { it.protocol == Protocol.HTTP })
-        assertEquals(0, all.count {
+        assertEquals(34, all.count {
             it.protocol == Protocol.OPENCONNECT })
         assertEquals(83, all.count { it.protocol == Protocol.L2TP })
         assertTrue(all.filter { it.protocol == Protocol.L2TP }
@@ -170,9 +167,9 @@ class OfflineImportTest {
             "surfshark", "Surfshark", "u", "p").isEmpty())
         assertTrue(ProviderImport.bundledConfigs(
             "windscribe", "Windscribe", "u", "p").isEmpty())
-        assertNotNull(ProviderImport.surfsharkManual(
-            "at-vie.prod.surfshark.com", "u", "p"))
-        assertEquals(2, ProviderImport.windscribeManual(
+        assertTrue(ProviderImport.surfsharkManual(
+            "at-vie.prod.surfshark.com", "u", "p").isNotEmpty())
+        assertEquals(3, ProviderImport.windscribeManual(
             "fra-123.windscribe.com", "u", "p").size)
     }
 

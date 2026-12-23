@@ -42,9 +42,9 @@ object Providers {
             credentialKind = CredentialKind.ACCOUNT,
             serverListSource = "Bundled catalog 2026-12-21 (83 hosts); refresh: https://privatevpn.com/serverlist/",
             hostPatternNote = "*.pvdata.host OpenVPN 1194 UDP/443 TCP, L2TP/IPsec, " +
-                "SOCKS5 1080, HTTP 8080. OpenConnect *.ipdatafone.net list is " +
-                "not on the official page anymore (checked 2026-12-21), so " +
-                "OpenConnect currently imports 0.",
+                "SOCKS5 1080, HTTP 8080. OpenConnect: official AnyConnect " +
+                "list, 34 *.ipdatafone.net hosts (help.privatevpn.com, " +
+                "rechecked 2026-12-23).",
             protocols = listOf(Protocol.OPENVPN, Protocol.OPENCONNECT,
                 Protocol.L2TP, Protocol.SOCKS, Protocol.HTTP),
             enabledByDefault = true

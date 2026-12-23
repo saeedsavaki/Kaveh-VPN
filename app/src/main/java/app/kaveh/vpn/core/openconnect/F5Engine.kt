@@ -315,7 +315,7 @@ class F5Engine(
     // ---------------- auth + config ----------------
 
     private fun newHttp(): OcHttpConnection = OcHttpConnection(
-        host = host,
+        hostIn = host,
         port = port,
         protect = { socket ->
             val ok = try { cb.protectSocket(socket) }
@@ -481,6 +481,7 @@ class F5Engine(
             stopWhenAuthComplete = true, deadline = deadline)
         val seenSignatures = HashMap<String, Int>()
         var formsSubmitted = 0
+        var passwordSubmissions = 0
         var firstForm = true
         while (!authCompletionAccepted()) {
             checkAlive(gen)
@@ -515,6 +516,20 @@ class F5Engine(
             val allowed = if (form.id == "hidden_form") 2 else 1
             if (seen > allowed) throw OcAuthException(
                 "سرور F5 دوباره همان فرم را نشان داد؛ نام کاربری، رمز یا کد یکبارمصرف اشتباه است")
+            // Global password cap: slightly different forms
+            // used to each re-send the password (lockout).
+            if (form.fields.any { it.type == "password" }) {
+                if (++passwordSubmissions > 2)
+                    throw OcAuthException(
+                        "رمز عبور پذیرفته نشد؛ برای جلوگیری " +
+                            "از قفل شدن حساب متوقف شد")
+            }
+            if (form.method.equals("get", true) &&
+                form.fields.any {
+                    it.type == "password" || isOtpField(it) })
+                throw OcException(
+                    "فرم ورود F5 رمز را با GET می‌فرستد؛ " +
+                        "برای امنیت متوقف شد")
             val values = fillForm(form)
             authFormSubmitted = true
             cb.log("F5: submitting form '${form.id}' " +
@@ -648,9 +663,8 @@ class F5Engine(
 
     private fun isOtpField(f: F5Field): Boolean {
         if (f.type == "token") return true
-        val text = "${f.name} ${f.label ?: ""}".lowercase()
-        return Regex("otp|2fa|mfa|passcode|one[- ]?time|token|secondary")
-            .containsMatchIn(text)
+        return OcOtpField.isOtpText(
+            "${f.name} ${f.label ?: ""}")
     }
 
     private fun isUsernameField(f: F5Field): Boolean {
@@ -776,8 +790,17 @@ class F5Engine(
     ): OcIpConfig {
         val addr = (session.localIp4 ?: headerIp4)
             ?.takeIf { OcUtil.isIpv4(it) && it != "0.0.0.0" }
-        val addr6 = (headerIp6 ?: session.localIp6LinkLocal)
-            ?.takeIf { OcUtil.isIpv6(it) }
+        // Link-local fe80:: is NOT a tunnel address: using
+        // it as the TUN address with a ::/0 route broke
+        // v6. Without a global v6 the service captures
+        // ::/0 onto a ULA placeholder (capture+drop, no
+        // leak) instead.
+        val addr6 = headerIp6
+            ?.takeIf { OcUtil.isIpv6(it) &&
+                !it.lowercase().startsWith("fe8") &&
+                !it.lowercase().startsWith("fe9") &&
+                !it.lowercase().startsWith("fea") &&
+                !it.lowercase().startsWith("feb") }
         if (cfg.ipv4Enabled && addr == null) throw OcException(
             "سرور F5 آدرس IPv4 نداد")
         if (addr == null && addr6 == null) throw OcException(
@@ -1316,12 +1339,16 @@ internal object F5ConfigParser {
         val nbns = indexed(Regex("WINS(\\d+)"))
             .filter { isIpLiteral(it) }.distinct()
         val suffixes = indexed(Regex("DNSSuffix(\\d+)")).distinct()
-        val includes = (indexed(Regex("LAN(\\d+)")) +
+        fun checked(raw: List<String>): List<String> =
+            raw.map { normaliseRoute(it) ?: throw OcException(
+                "سرور F5 مسیر split نامعتبر فرستاد ($it)؛ " +
+                    "برای جلوگیری از نشت ترافیک اتصال " +
+                    "متوقف شد") }.distinct()
+        val includes = checked(indexed(Regex("LAN(\\d+)")) +
             indexed(Regex("LAN6_(\\d+)")))
-            .mapNotNull { normaliseRoute(it) }.distinct()
-        val excludes = (indexed(Regex("ExcludeSubnets(\\d+)")) +
+        val excludes = checked(
+            indexed(Regex("ExcludeSubnets(\\d+)")) +
             indexed(Regex("ExcludeSubnets6_(\\d+)")))
-            .mapNotNull { normaliseRoute(it) }.distinct()
         return F5XmlConfig(
             urZ = urZ,
             sessionId = sessionId,
@@ -1355,8 +1382,14 @@ internal object F5ConfigParser {
         if (!isIpLiteral(addr)) return null
         val v6 = ':' in addr
         if ('/' !in s) return s + if (v6) "/128" else "/32"
-        val prefix = s.substringAfter('/').toIntOrNull()
+        val suffix = s.substringAfter('/')
+        // Netmask form 10.0.0.0/255.0.0.0 is common from
+        // F5; it used to parse as invalid and vanish.
+        val prefix = suffix.toIntOrNull()
+            ?: OcUtil.netmaskToPrefix(suffix)
             ?: return null
+        if (suffix.contains('.'))
+            return addr + "/" + prefix
         if (prefix !in 0..(if (v6) 128 else 32)) return null
         return s
     }

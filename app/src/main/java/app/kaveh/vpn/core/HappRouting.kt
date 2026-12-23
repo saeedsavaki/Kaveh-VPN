@@ -419,7 +419,7 @@ object HappRouting {
                             else ips.getValue(group) += v
                         }
                         else -> {
-                            val v = cleanDomainEntry(e)
+                            val v = cleanDomainEntry(e, group)
                             if (v == null) warnings +=
                                 "$key entry dropped (bad domain): $e"
                             else sites.getValue(group) += v
@@ -680,7 +680,47 @@ object HappRouting {
         return "$kind:$cat"
     }
 
-    private fun cleanDomainEntry(e: String): String? {
+    /** Broad direct/block entries are a catch-all in
+     *  disguise: keyword:e / keyword:com / domain:com /
+     *  regexp:[a-z] direct or block nearly everything.
+     *  Proxy-group breadth is harmless (proxy is the
+     *  default anyway). Country TLDs (domain:ir) stay:
+     *  that is a deliberate, bounded choice. */
+    private val GENERIC_TLDS = setOf(
+        "com", "net", "org", "io", "co", "me", "info",
+        "biz", "xyz", "online", "site", "top", "app",
+        "dev", "gg", "tv", "cc", "pro", "live", "world")
+    private fun isBroadEntry(kind: String, value: String):
+            Boolean = when (kind) {
+        "keyword" -> value.length < 4 ||
+            value in GENERIC_TLDS ||
+            value in setOf("www", "http", "https", "cdn",
+                "api", "mail", "web", "site", "online")
+        "domain", "plain" ->
+            ('.' !in value && value in GENERIC_TLDS) ||
+                value.length < 2
+        "regexp" -> {
+            // Literal letters outside classes/escapes:
+            // [a-z], .*\..* carry none and match all.
+            var lit = 0; var inClass = false; var i = 0
+            while (i < value.length) {
+                val c = value[i]
+                when {
+                    c == '\\' -> i++
+                    c == '[' -> inClass = true
+                    c == ']' -> inClass = false
+                    !inClass && c.isLetterOrDigit() -> lit++
+                }
+                i++
+            }
+            lit < 3
+        }
+        else -> false
+    }
+
+    private fun cleanDomainEntry(e: String,
+                                 group: HappGroup): String? {
+        val guarded = group != HappGroup.PROXY
         if (e.length > MAX_REGEXP_CHARS) return null
         val lower = e.lowercase()
         return when {
@@ -694,6 +734,7 @@ object HappRouting {
                 // and lowercase the prefix (REGEXP: was kept
                 // verbatim and Xray does not recognise it).
                 if (pat.isEmpty() || isCatchAllRegexp(pat) ||
+                    (guarded && isBroadEntry("regexp", pat)) ||
                     !isRe2Compatible(pat)) null
                 else try {
                     // Java syntax check only; (?P<name> is
@@ -706,11 +747,14 @@ object HappRouting {
             lower.startsWith("keyword:") -> {
                 val kw = e.substring(8).trim().lowercase()
                 if (kw.isEmpty() || kw.length > MAX_ENTRY_CHARS ||
+                    (guarded && isBroadEntry("keyword", kw)) ||
                     kw.any { it.isWhitespace() || it == '"' }) null
                 else "keyword:$kw"
             }
             lower.startsWith("domain:") ->
-                cleanHost(e.substring(7))?.let { "domain:$it" }
+                cleanHost(e.substring(7))?.takeIf {
+                    !guarded || !isBroadEntry("domain", it)
+                }?.let { "domain:$it" }
             lower.startsWith("full:") ->
                 cleanHost(e.substring(5))?.let { "full:$it" }
             // Unknown prefix (foo:bar) is not Xray domain syntax.
@@ -718,7 +762,8 @@ object HappRouting {
             // No prefix: Xray treats it as a domain substring
             // (keyword) match. Keep Happ/Xray semantics as-is;
             // do not silently rewrite to domain:.
-            else -> cleanHost(e)
+            else -> cleanHost(e)?.takeIf {
+                !guarded || !isBroadEntry("plain", it) }
         }
     }
 

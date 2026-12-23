@@ -87,7 +87,8 @@ object TestPlan {
         // keeps the win over a barely-faster fresh answer
         // (LxBox urltest tolerance, see BestPicker).
         BestPicker.pickBestSticky(
-            tested.filter { it.id in freshOkIds }, currentId)
+            tested.filter { it.key in freshOkIds ||
+                it.id in freshOkIds }, currentId)
 
     /** Global cap across every concurrent sweep/picker/single
      *  test: section test (12) + Xray real stage (8) + picker

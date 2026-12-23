@@ -229,9 +229,14 @@ object DeltaUpdateLogic {
         // seen offered (persisted by the Android layer):
         // showing 300 then offering 250 is a rollback
         // even though 250 > installed.
-        if (manifest.versionCode <= installed.versionCode)
+        // Per-ABI versionCodes: base*10+abiCode. Manifest
+        // carries one vc; compare BASES so armv7/universal
+        // installs are not rejected against the arm64 vc.
+        if (manifest.versionCode / 10 <=
+                installed.versionCode / 10)
             return UpdatePlan.NoUpdate
-        if (manifest.versionCode < highestSeenVersionCode)
+        if (manifest.versionCode / 10 <
+                highestSeenVersionCode / 10)
             return reject(RejectReason.MALFORMED_MANIFEST,
                 "versionCode below highest seen")
 
@@ -297,8 +302,8 @@ object DeltaUpdateLogic {
                 (candidateVersionCode >
                     installed.versionCode &&
                     (manifestVersionCode < 0 ||
-                        candidateVersionCode ==
-                            manifestVersionCode)))
+                        candidateVersionCode / 10 ==
+                            manifestVersionCode / 10)))
 
     private fun reject(r: RejectReason, d: String) = UpdatePlan.Reject(r, d)
 

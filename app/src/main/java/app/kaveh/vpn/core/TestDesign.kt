@@ -111,7 +111,7 @@ object HandshakeTester {
      *  current server and can say alive while direct connect
      *  would fail. Null when no tunnel: direct anyway. */
     @Volatile var protectTcp: ((Socket) -> Boolean)? = null
-    @Volatile var protectUdp: ((DatagramSocket) -> Unit)? = null
+    @Volatile var protectUdp: ((DatagramSocket) -> Boolean)? = null
 
     /** Full-connect tests log in with real credentials: cap
      *  parallelism at 4 whatever the sweep width is, so a
@@ -637,7 +637,10 @@ object HandshakeTester {
             onClosed = { },
         )
         return try {
-            client.probe(budgetMs)
+            val elapsedMs = (System.nanoTime() - start) /
+                1_000_000
+            client.probe((budgetMs - elapsedMs)
+                .coerceAtLeast(1).toInt())
             HandshakeResult(true,
                 (System.nanoTime() - start) / 1_000_000,
                 "پینگ SSTP جواب داد؛ ورود به حساب در پینگ تست نشد")
@@ -722,11 +725,11 @@ object HandshakeTester {
         val protector = object :
             app.kaveh.vpn.core.openvpn.TunnelixSocketProtector {
             override fun protect(sock: java.net.Socket): Boolean {
-                protectTcp?.invoke(sock); return true
+                return protectTcp?.invoke(sock) ?: true
             }
             override fun protect(
                 sock: java.net.DatagramSocket): Boolean {
-                protectUdp?.invoke(sock); return true
+                return protectUdp?.invoke(sock) ?: true
             }
         }
         val deadline = deadlineFrom(timeoutMs)
@@ -835,13 +838,11 @@ object HandshakeTester {
                     socket: Socket): Boolean {
                     // While another tunnel is up the auth
                     // socket must bypass it, like connect.
-                    protectTcp?.invoke(socket)
-                    return true
+return protectTcp?.invoke(socket) ?: true
                 }
                 override fun protectDatagram(
                     socket: DatagramSocket): Boolean {
-                    protectUdp?.invoke(socket)
-                    return true
+return protectUdp?.invoke(socket) ?: true
                 }
                 override fun log(message: String) { }
                 override fun onIpConfig(
@@ -1061,11 +1062,13 @@ object HandshakeTester {
     private fun ikeReachabilityGate(host: String,
                                     timeoutMs: Int = 4_000):
             HandshakeResult {
+        // ONE deadline for DNS + both ports: budgets used
+        // to stack to 1.5x the caller's timeout.
+        val deadline = deadlineFrom(timeoutMs)
         val addr = try {
-            // Same resolution as connect (IPv6-only is an
-            // explicit error), under a deadline + cache.
             resolveCached(host,
-                budgetMs = minOf(timeoutMs / 2, 2_000),
+                budgetMs = minOf(remainingMs(deadline) / 2,
+                    2_000),
                 ipv4Only = true)
         } catch (e: IllegalStateException) {
             return HandshakeResult(false, null,
@@ -1083,8 +1086,9 @@ object HandshakeTester {
             // Per-port budget from the caller's timeout: a
             // fixed 600ms gate declared slow-but-alive
             // servers dead while connect (2.5s waits) worked.
-            val portBudgetMs =
-                (timeoutMs / 2).coerceIn(600, 2_500)
+            val portsLeft = if (port == 500) 2 else 1
+            val portBudgetMs = (remainingMs(deadline) /
+                portsLeft).coerceIn(1, 2_500)
             val rttMs = udpExchangeTimed(addr, port,
                 portBudgetMs,
                 attempts = l2tpPingAttempts(portBudgetMs),
@@ -1130,7 +1134,8 @@ object HandshakeTester {
         if ((resp[18].toInt() and 0xff) != 2)
             return IkeVerdict.IGNORE
         return when (resp[16].toInt() and 0xff) {
-            1 -> IkeVerdict.SA
+            1 -> if (L2tpClient.isValidMsg2Sa(resp))
+                    IkeVerdict.SA else IkeVerdict.IGNORE
             // Only ERROR notifies (<16384) are a refusal; status
             // notifies (INITIAL-CONTACT, DPD, ...) are ignored
             // and the probe keeps waiting for the SA reply.
@@ -1448,7 +1453,7 @@ object HandshakeTester {
         if (timeoutMs <= 0) return null
         val deadline = System.currentTimeMillis() + timeoutMs
         DatagramSocket().use { sock ->
-            protectUdp?.invoke(sock)
+            if (protectUdp?.invoke(sock) == false) return null
             sock.connect(addr, port)
             for (attempt in 0 until attempts) {
                 val remaining = deadline - System.currentTimeMillis()

@@ -87,7 +87,7 @@ class UiBugfixTest {
     @Test fun pickerInitialTicksAndFailureUnticks() {
         val list = listOf(cfg("ok", ping = 50), cfg("new"),
             cfg("dead", error = "Timeout"))
-        assertEquals(setOf("ok"), initiallyChecked(list))
+        assertEquals(setOf(list[0].key), initiallyChecked(list))
         val fail = HandshakeResult(false, null, "timed out")
         assertEquals(emptySet<String>(),
             checkedAfterResult(setOf("ok"), "ok", fail))
@@ -153,7 +153,7 @@ class UiBugfixTest {
     }
 
     @Test fun providerOpenConnectLabelAndEmptySelection() {
-        assertEquals("OpenConnect (فعلاً سروری نیست)",
+        assertEquals("OpenConnect",
             ProviderProtocolSelection.labelFor(
                 "privatevpn", ProviderProtocolChoice.OPENCONNECT))
         assertEquals("OpenConnect",

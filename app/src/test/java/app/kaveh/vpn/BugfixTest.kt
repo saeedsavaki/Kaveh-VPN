@@ -249,7 +249,7 @@ class BugfixTest {
             group = "PrivateVPN"))
         val extra = ProviderCatalog.extraConfigs(
             "privatevpn", base, "u", "p")
-        assertEquals(3, extra.size)
+        assertEquals(37, extra.size)
         assertTrue(extra.any {
             it.protocol == Protocol.L2TP &&
                 it.params["psk"] == "privatvpn" })
@@ -257,8 +257,8 @@ class BugfixTest {
             it.port == 1080 })
         assertTrue(extra.any { it.protocol == Protocol.HTTP &&
             it.port == 8080 })
-        // No fabricated AnyConnect hosts by domain swap.
-        assertTrue(extra.none { it.host.contains("ipdatafone") })
+        assertEquals(34, extra.count {
+            it.protocol == Protocol.OPENCONNECT })
         // PIA SOCKS needs separate generated proxy credentials;
         // account creds must not fabricate a broken config.
         val pia = ProviderCatalog.extraConfigs("pia", emptyList(),

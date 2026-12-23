@@ -85,7 +85,8 @@ object AppLog {
             "auth[_-]?token|token|secret[_-]?key|secret|" +
             "api[_-]?key|apikey|x-api-key|private[_-]?key|" +
             "preshared[_-]?key|client[_-]?secret|otp|uuid|" +
-            "username|user|cnonce|response"
+            "username|user|cnonce|response|auth|credential|" +
+            "credentials"
         // Quoted secret values (may contain spaces).
         out = out.replace(
             Regex("(?i)\"?\\b($keys)\\b\"?\\s*[:=]\\s*" +

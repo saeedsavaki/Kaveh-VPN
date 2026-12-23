@@ -185,6 +185,10 @@ class AmneziaWgClient(
             sock.connect(addr, config.port)
             socket = sock
         }
+        log("AmneziaWG diag endpoint=${config.host}:" +
+            "${config.port} jc=${awg.jc} s1=${awg.s1} " +
+            "s2=${awg.s2} h1=${awg.h1} h2=${awg.h2} " +
+            "psk=${preshared.size == 32}")
         sendHandshake()
         while (!closed && transport == null) {
             val remaining = deadline - System.currentTimeMillis()

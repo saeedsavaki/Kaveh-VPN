@@ -62,10 +62,10 @@ object BestPicker {
     fun pickBestSticky(configs: List<ServerConfig>,
                        currentId: String?): ServerConfig? {
         val best = pickBest(configs) ?: return null
-        if (currentId == null || currentId == best.id)
+        if (currentId == null || best.matchesRef(currentId))
             return best
         val current = configs.firstOrNull {
-            it.id == currentId &&
+            it.matchesRef(currentId) &&
                 (it.pingMs ?: -1) >= 0 &&
                 it.params["test_error"] == null
         } ?: return best
@@ -331,7 +331,8 @@ object DeadCleanup {
             List<ServerConfig> =
         // excludeIds: infra-error configs (our core failed, not
         // the server) must never be offered for deletion.
-        tested.filter { it.pingMs == null && it.id !in excludeIds }
+        tested.filter { it.pingMs == null &&
+            it.key !in excludeIds && it.id !in excludeIds }
 }
 
 // 9) Game mode -------------------------------------------------------------

@@ -788,7 +788,8 @@ class L2tpClient(
 
     private fun quickMode(deadline: Long) {
         val newInSpi = newSpi()
-        val msgId = random.nextInt()
+        var msgId = random.nextInt()
+        if (msgId == 0) msgId = 1
         val ni = ByteArray(32).also { random.nextBytes(it) }
         val offered = offeredEsp()
         val msg1 = buildQm1(msgId, ni, newInSpi, offered)
@@ -904,7 +905,8 @@ class L2tpClient(
                 0xefffffffL
         if (now < due && !seqNearWrap) return
         // Start initiator rekey.
-        val msgId = random.nextInt()
+        var msgId = random.nextInt()
+        if (msgId == 0) msgId = 1
         val ni = ByteArray(32).also { random.nextBytes(it) }
         val newInSpi = newSpi()
         val offered = offeredEsp()
@@ -1191,7 +1193,8 @@ class L2tpClient(
      *  one payload, encrypted under the IKE SA. */
     private fun sendInformational(payloadType: Int,
                                   payloadBody: ByteArray) {
-        val msgId = random.nextInt()
+        var msgId = random.nextInt()
+        if (msgId == 0) msgId = 1
         val body = payload(0, payloadBody)
         val hash = prf(skeyidA, u32(msgId) + body)
         val plain = payload(payloadType, hash) + body
@@ -1537,6 +1540,14 @@ class L2tpClient(
         val payload = espUdpPayload(plain) ?: return null
         sa.replay.mark(seq)
         lastValidReceiveMs = System.currentTimeMillis()
+        if (sa === pendingInboundSa) {
+            // Peer already sends on the new SA, so its QM3
+            // (or our receipt of it) is moot: switch
+            // outbound now instead of blackholing egress
+            // on the deleted old SPI until dead-peer.
+            rekeyResponder = null
+            installNewSa(sa, "responder-esp")
+        }
         return payload // L2TP packet
     }
 
@@ -2058,7 +2069,12 @@ class L2tpClient(
 
     private fun prf(key: ByteArray, data: ByteArray): ByteArray {
         val mac = Mac.getInstance(prfName())
-        mac.init(SecretKeySpec(key, prfName()))
+        // Empty PSK is a real server config; HMAC pads a
+        // short key with zeros, so one zero byte is the
+        // same key — SecretKeySpec just rejects empty.
+        mac.init(SecretKeySpec(
+            if (key.isEmpty()) byteArrayOf(0) else key,
+            prfName()))
         return mac.doFinal(data)
     }
 
@@ -2142,6 +2158,53 @@ class L2tpClient(
          *  Rekey starts at 0xefffffff (tickRekey); this is
          *  the last-resort bound when rekey never lands. */
         internal const val ESP_SEQ_HARD_LIMIT = 0xffff0000L
+
+        /** Ping gate verdict helper: a msg2 SA counts only
+         *  when its chosen transform actually parses as a
+         *  combination connect can run. Dead/half servers
+         *  that answered msg1 with garbage SA passed the
+         *  old opcode-only gate (Saeid, 2026-12-23). */
+        internal fun isValidMsg2Sa(resp: ByteArray): Boolean {
+            if (resp.size < 28 + 4) return false
+            // ISAKMP header: version 1.0, no encryption/commit/
+            // auth-only flags, msgId 0 (phase 1), nonzero
+            // responder cookie. A garbage/dead responder that
+            // echoes anything must not pass ping.
+            if ((resp[17].toInt() and 0xff) != 0x10) return false
+            if ((resp[19].toInt() and 0xff) != 0) return false
+            if (resp.copyOfRange(20, 24).any { it != 0.toByte() })
+                return false
+            if (resp.copyOfRange(8, 16).all { it == 0.toByte() })
+                return false
+            // Walk payload chain: SA may not be first; NAT-T
+            // vendor ID (RFC 3947 or draft) is required
+            // because connect forces UDP encapsulation.
+            var next = resp[16].toInt() and 0xff
+            var off = 28
+            var saOk = false
+            var natT = false
+            // Same four NAT-T VIDs connect accepts; ping
+            // must not call a draft-03-only server dead
+            // while connect would succeed.
+            val natVids = listOf(VID_RFC3947, VID_DRAFT03,
+                VID_DRAFT02N, VID_DRAFT02).map { hexBytes(it) }
+            while (next != 0 && off + 4 <= resp.size) {
+                val len = ((resp[off + 2].toInt() and 0xff) shl 8) or
+                    (resp[off + 3].toInt() and 0xff)
+                if (len < 4 || off + len > resp.size) return false
+                val body = resp.copyOfRange(off + 4, off + len)
+                when (next) {
+                    1 -> saOk = try {
+                        parseChosenPhase1Transform(body); true
+                    } catch (e: Exception) { false }
+                    13 -> if (natVids.any {
+                        body.contentEquals(it) }) natT = true
+                }
+                next = resp[off].toInt() and 0xff
+                off += len
+            }
+            return saOk && natT
+        }
 
         internal fun espSeqExhausted(seqOut: Int): Boolean =
             (seqOut.toLong() and 0xffffffffL) >=
@@ -2414,9 +2477,10 @@ class L2tpClient(
             }
             val keyBits = keyBitsAttr
                 ?: if (transformId == 12) 128 else 192
+            // Responders may renumber chosen transform to 1
+            // (seen live phase-1); match attributes only.
             val match = offered.firstOrNull {
-                it.num == num &&
-                    it.transformId == transformId &&
+                it.transformId == transformId &&
                     it.keyBits == keyBits &&
                     it.authAlg == auth
             } ?: bad("transform انتخابی جزو پیشنهادها نبود " +
@@ -2666,29 +2730,39 @@ class L2tpClient(
                 bad("transform باید دقیقاً یکی باشه")
             val t = transforms[0]
             val num = t[4].toInt() and 0xff
+            // Some responders renumber their chosen transform
+            // to 1 and state the real choice only in the
+            // attributes (seen live 2026-12-23: attribute
+            // type 2 hash did not match our transform 1, and
+            // the strict check killed a valid negotiation).
+            // Attributes present are authoritative when the
+            // combination is one we can actually run; the
+            // offered tuple only fills omitted attributes.
             val offered = offeredPhase1[num]
-                ?: bad("transform شماره $num جزو پیشنهادها نبود")
+                ?: Phase1Choice(7, 128, 2, 2)
             if ((t[5].toInt() and 0xff) != 1)
                 bad("transform از نوع KEY_IKE نیست")
             var aOff = 8
             var lifeType: Int? = null
             var lifeDuration: Long? = null
+            var attrEncr: Int? = null
+            var attrHash: Int? = null
+            var attrGroup: Int? = null
+            var attrKeyBits: Int? = null
             while (aOff + 4 <= t.size) {
                 val typeRaw = u16At(t, aOff)
                 val type = typeRaw and 0x7fff
                 if (typeRaw and 0x8000 != 0) {
                     val value = u16At(t, aOff + 2)
-                    val ok = when (type) {
-                        1 -> value == offered.encrAlg
-                        2 -> value == offered.hashAlg
-                        3 -> value == 1 // PSK auth
-                        4 -> value == offered.dhGroup
-                        14 -> value == offered.keyLenBits
-                        else -> true // life type etc.
+                    when (type) {
+                        1 -> attrEncr = value
+                        2 -> attrHash = value
+                        3 -> if (value != 1) bad(
+                            "روش احراز IKE پشتیبانی نمی‌شه " +
+                                "(attribute نوع 3 = $value)")
+                        4 -> attrGroup = value
+                        14 -> attrKeyBits = value
                     }
-                    if (!ok) bad(
-                        "attribute نوع $type با transform " +
-                            "$num نمی‌خونه")
                     if (type == 11) lifeType = value
                     if (type == 12) lifeDuration = value.toLong()
                     aOff += 4
@@ -2720,7 +2794,21 @@ class L2tpClient(
                     lifeDuration > 30 * 24 * 3600 -> null
                 else -> lifeDuration.toInt()
             }
-            return offered.copy(lifetimeSec = lifetimeSec)
+            val encr = attrEncr ?: offered.encrAlg
+            val hash = attrHash ?: offered.hashAlg
+            val group = attrGroup ?: offered.dhGroup
+            val keyBits = attrKeyBits ?: offered.keyLenBits
+            val supported = (encr == 7 &&
+                    keyBits in listOf(128, 192, 256) ||
+                encr == 5 && keyBits == 192) &&
+                hash in listOf(1, 2, 4) &&
+                group in listOf(2, 5, 14)
+            if (!supported) bad(
+                "ترکیب انتخابی پشتیبانی نمی‌شه " +
+                    "(encr=$encr bits=$keyBits hash=$hash " +
+                    "group=$group)")
+            return Phase1Choice(encr, keyBits, hash, group,
+                lifetimeSec)
         }
 
         /**

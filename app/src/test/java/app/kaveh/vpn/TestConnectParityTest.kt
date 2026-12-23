@@ -83,11 +83,36 @@ class TestConnectParityTest {
         val ckyI = ByteArray(8) { 7 }
         fun reply(firstPayload: Int, exchange: Int = 2,
                   cookie: ByteArray = ckyI): ByteArray {
-            val r = ByteArray(60)
+            // Valid msg2: SA (AES128/SHA1/g14) + NAT-T VID,
+            // nonzero responder cookie. Bare SA no longer
+            // passes ping (dead servers faked it).
+            fun u16(v: Int) = byteArrayOf(
+                (v shr 8).toByte(), v.toByte())
+            fun payload(next: Int, body: ByteArray) =
+                byteArrayOf(next.toByte(), 0) +
+                    u16(4 + body.size) + body
+            fun attr(t: Int, v: Int) = u16(0x8000 or t) + u16(v)
+            val transform = byteArrayOf(2, 1, 0, 0) +
+                attr(1, 7) + attr(2, 2) + attr(3, 1) +
+                attr(4, 14)
+            val proposal = byteArrayOf(1, 1, 0, 1) +
+                payload(0, transform)
+            val saBody = byteArrayOf(0, 0, 0, 1, 0, 0, 0, 1) +
+                payload(0, proposal)
+            val vid = byteArrayOf(0x4a, 0x13, 0x1c,
+                0x81.toByte(), 0x07, 0x03, 0x58, 0x45, 0x5c,
+                0x57, 0x28, 0xf2.toByte(), 0x0e,
+                0x95.toByte(), 0x45, 0x2f)
+            val body = if (firstPayload == 1)
+                payload(13, saBody) + payload(0, vid)
+            else payload(0, ByteArray(20))
+            val r = ByteArray(28 + body.size)
             cookie.copyInto(r, 0)
+            ByteArray(8) { 3 }.copyInto(r, 8)
             r[16] = firstPayload.toByte()
             r[17] = 0x10
             r[18] = exchange.toByte()
+            body.copyInto(r, 28)
             return r
         }
         assertEquals(HandshakeTester.IkeVerdict.SA,

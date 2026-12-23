@@ -408,7 +408,16 @@ class GpEngine(
             if (challenge != null) {
                 if (challenge.isError) {
                     // One retry with password+OTP concatenated (RADIUS style).
-                    if (!concatTriedShared && creds.otp.isNotEmpty() && !otpUsedShared &&
+                    // Only when the server actually hints at
+                    // a second factor: a plain wrong-password
+                    // error used to burn the OTP on a
+                    // password+OTP retry and add a failed
+                    // attempt toward account lockout.
+                    val otpHint = Regex(
+                        "(?i)otp|token|passcode|one[- ]?time|" +
+                            "second|2fa|mfa|challenge|verification")
+                        .containsMatchIn(challenge.message)
+                    if (otpHint && !concatTriedShared && creds.otp.isNotEmpty() && !otpUsedShared &&
                         form["inputStr"].isNullOrEmpty() && form["passwd"] == creds.password
                     ) {
                         guardOtpSubmission()
@@ -1311,9 +1320,14 @@ internal object GpProto {
         return try {
             val f = DocumentBuilderFactory.newInstance()
             f.isNamespaceAware = false
-            f.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
-            f.setFeature("http://xml.org/sax/features/external-general-entities", false)
-            f.setFeature("http://xml.org/sax/features/external-parameter-entities", false)
+            // Each feature guarded: an Android parser
+            // missing one feature used to break ALL of GP.
+            for ((feature, value) in listOf(
+                "http://apache.org/xml/features/disallow-doctype-decl" to true,
+                "http://xml.org/sax/features/external-general-entities" to false,
+                "http://xml.org/sax/features/external-parameter-entities" to false,
+            )) try { f.setFeature(feature, value) }
+            catch (_: Exception) { }
             f.isExpandEntityReferences = false
             f.newDocumentBuilder().parse(ByteArrayInputStream(trimmed.toByteArray(Charsets.UTF_8)))
         } catch (_: Exception) {
@@ -1497,6 +1511,26 @@ internal object GpProto {
         )
     }
 
+    /** Invalid split route = explicit failure. Silently
+     *  filtering it turned a split tunnel into a leak
+     *  while the UI said connected. */
+    private fun checkedRoutes(routes: List<String>):
+            List<String> = routes.map { raw ->
+        // Netmask form 10.0.0.0/255.0.0.0 -> /8.
+        val s = raw.trim()
+        val suffix = s.substringAfter('/', "")
+        val normalised = if (suffix.contains('.'))
+            OcUtil.netmaskToPrefix(suffix)?.let {
+                s.substringBefore('/') + "/" + it } ?: s
+        else s
+        if (!OcUtil.isValidRoute(normalised))
+            throw OcException(
+                "GlobalProtect: مسیر split نامعتبر از " +
+                    "سرور اومد ($raw)؛ برای جلوگیری از " +
+                    "نشت ترافیک اتصال متوقف شد")
+        normalised
+    }
+
     // ---- gateway getconfig ----
 
     fun parseGetConfig(text: String): GpConfig? {
@@ -1543,8 +1577,8 @@ internal object GpProto {
             mtu = 1400, // server sends 0; engine overrides per tunnel type
             splitDns = suffixes.filter {
                 it.none { c -> c.isWhitespace() || c.code < 0x20 } },
-            splitIncludes = includes.filter { OcUtil.isValidRoute(it) },
-            splitExcludes = excludes.filter { OcUtil.isValidRoute(it) },
+            splitIncludes = checkedRoutes(includes),
+            splitExcludes = checkedRoutes(excludes),
         )
         return GpConfig(
             ip = ip,

@@ -433,7 +433,7 @@ class DeepFixStoreTest {
                 .candidateReadyToInstall(tmp, art,
                     "b".repeat(64), installed,
                     candidatePackageName = "app.kaveh.vpn",
-                    candidateVersionCode = 161,
+                    candidateVersionCode = 151,
                     manifestVersionCode = 162))
         } finally { tmp.delete() }
     }

@@ -15,7 +15,7 @@ object UpdateCheck {
     // newest). parseLatest picks the maximum version.
     const val LATEST_URL =
         "https://api.github.com/repos/saeedsavaki/Kaveh-VPN/releases?per_page=30"
-    const val CURRENT = "0.3-beta"
+    const val CURRENT = "0.4-beta"
 
     data class Release(val tag: String, val url: String)
 

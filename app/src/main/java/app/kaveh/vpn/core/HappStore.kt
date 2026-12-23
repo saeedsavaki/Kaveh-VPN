@@ -29,6 +29,8 @@ object HappStore {
         val k = key(group)
         return when (result) {
             is HappResult.Profile -> {
+                result.warnings.take(10).forEach {
+                    AppLog.add("Happ: $it") }
                 val enable = routingEnable
                     ?: (result.action == HappAction.ON_ADD)
                 prefs.edit()
@@ -37,6 +39,7 @@ object HappStore {
                     .putBoolean(k + "_on", enable)
                     .putString(k + "_name",
                         result.profile.name)
+                    .putString(k + "_group", group)
                     .apply()
                 if (enable)
                     "مسیریابی Happ «${result.profile.name}» فعال شد"
@@ -71,6 +74,32 @@ object HappStore {
             Context.MODE_PRIVATE)
             .getBoolean(key(group) + "_on", false)
 
+    data class ProfileInfo(val group: String,
+        val name: String, val enabled: Boolean)
+
+    /** Every stored profile, for Settings. Profiles were
+     *  keyed by hash of the real subscription group, but
+     *  Settings only ever read the fixed "My Subscription"
+     *  group, so a real subscription's Happ row never
+     *  appeared and could not be turned off. */
+    fun profiles(context: Context): List<ProfileInfo> {
+        val prefs = context.getSharedPreferences("kaveh",
+            Context.MODE_PRIVATE)
+        return prefs.all.keys
+            .filter { it.startsWith("happ_routing_") &&
+                it.endsWith("_name") }
+            .mapNotNull { nameKey ->
+                val base = nameKey.removeSuffix("_name")
+                val name = prefs.getString(nameKey, null)
+                    ?: return@mapNotNull null
+                val group = prefs.getString(
+                    base + "_group", null)
+                    ?: "My Subscription"
+                ProfileInfo(group, name,
+                    prefs.getBoolean(base + "_on", false))
+            }.sortedBy { it.group }
+    }
+
     fun setEnabled(context: Context, group: String,
                    on: Boolean) {
         context.getSharedPreferences("kaveh",
@@ -97,8 +126,9 @@ object HappStore {
         val geosite = File(dir, "geosite.dat")
         val cacheKey = listOf(geoip, geosite).joinToString("|") {
             "${it.length()}:${it.lastModified()}" }
-        geoCache?.let {
-            if (geoCacheKey == cacheKey) return it }
+        val cached = geoCache
+        if (cached != null && geoCacheKey == cacheKey)
+            return cached
         // Unreadable/malformed geo -> EMPTY allowlists, so
         // compile() drops every geo entry with a warning
         // instead of passing an unknown category to the
@@ -110,8 +140,10 @@ object HappStore {
             else emptySet()
         } catch (e: Exception) { emptySet() }
         val result = categories(geosite) to categories(geoip)
-        geoCacheKey = cacheKey
+        // Publish value before key: a concurrent reader
+        // must never see the new key with the old value.
         geoCache = result
+        geoCacheKey = cacheKey
         return result
     }
 
@@ -122,7 +154,18 @@ object HappStore {
                  geoAvailable: Boolean): HappCompiled? {
         val prefs = context.getSharedPreferences(
             "kaveh", Context.MODE_PRIVATE)
-        val k = key(group)
+        var k = key(group)
+        if (prefs.getString(k, null) == null &&
+            group != "My Subscription") {
+            // A pasted happ:// profile is stored under the
+            // global group; apply it to configs whose own
+            // group has no profile instead of silently
+            // never applying anywhere. A group profile
+            // that exists but is off still wins (no
+            // fallback), so turning a subscription's Happ
+            // off really turns it off.
+            k = key("My Subscription")
+        }
         if (!prefs.getBoolean(k + "_on", false)) return null
         val json = prefs.getString(k, null) ?: return null
         val parsed = HappRouting.parseJson(json)
@@ -131,10 +174,13 @@ object HappStore {
         val (knownGeosite, knownGeoip) =
             if (geoAvailable) geoAllowlists(context)
             else emptySet<String>() to emptySet()
-        return HappRouting.compile(profile,
+        val compiled = HappRouting.compile(profile,
             HappCompileOptions(
                 geoAvailable = geoAvailable,
                 knownGeosite = knownGeosite,
                 knownGeoip = knownGeoip))
+        compiled.warnings.take(10).forEach {
+            AppLog.add("Happ: $it") }
+        return compiled
     }
 }

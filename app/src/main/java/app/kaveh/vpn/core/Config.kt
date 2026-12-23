@@ -47,6 +47,23 @@ data class ServerConfig(
     val avgSpeedMbps: Double? = null,
     val sessions: Int = 0,
 ) {
+    /** Composite identity: same link (same id) in two
+     *  sections is TWO configs (different credentials can
+     *  ride each copy). Every UI/service reference —
+     *  selected, connected, test results, dead set, chain,
+     *  usage — must use this key, never id alone, or the
+     *  first copy silently wins everywhere. Base64url
+     *  group: no comma/space, safe for ChainCodec/prefs. */
+    val key: String get() =
+        java.util.Base64.getUrlEncoder().withoutPadding()
+            .encodeToString(group.toByteArray(Charsets.UTF_8)) +
+            "~" + id
+
+    /** Match a stored reference: composite key, or a
+     *  legacy bare id from before composite identity. */
+    fun matchesRef(ref: String?): Boolean =
+        ref != null && (key == ref || id == ref)
+
     /** City only in UI (Saeid: country names do not appear). */
     val displayLocation: String get() = city.ifBlank { name }
 
@@ -409,10 +426,16 @@ object ConfigParser {
             "address" to listOfNotNull(cfg.addressV4,
                 cfg.addressV6).joinToString(","),
             "allowedIPs" to "0.0.0.0/0,::/0",
-            "dns" to "1.1.1.1",
             "mtu" to cfg.mtu.toString(),
             "profile" to cfg.profile,
             "vhttp" to cfg.vhttp.name.lowercase(),
+            // path/authority/dns used to be dropped here,
+            // so the builder's loud rejection of a custom
+            // path never fired and the node connected with
+            // defaults silently.
+            "masque_path" to cfg.path,
+            "masque_authority" to cfg.authority,
+            "dns" to cfg.dns.joinToString(","),
         )
         cfg.sni?.takeIf { it.isNotBlank() }
             ?.let { params["sni"] = it }
@@ -885,7 +908,8 @@ object ConfigParser {
         val trimmed = body.trim().trimStart('\uFEFF')
         if (trimmed.isEmpty()) return emptyList()
         parseStructured(trimmed, group)?.let { return it }
-        if (trimmed.contains("://")) return parseMany(trimmed, group)
+        if (trimmed.contains("://")) return parseManyDepth(
+            trimmed, group, depth, allowBareHttp = false)
         val decoded = b64DecodeBytes(
             trimmed.replace(Regex("\\s"), "")) ?: return emptyList()
         if (decoded.size > MAX_SUB_BYTES) return emptyList()
@@ -2097,7 +2121,9 @@ object ConfigParser {
             List<ServerConfig> = parseManyDepth(text, group, 0)
 
     private fun parseManyDepth(text: String, group: String,
-                               depth: Int): List<ServerConfig> {
+                               depth: Int,
+                               allowBareHttp: Boolean = true):
+            List<ServerConfig> {
         if (depth > MAX_WRAP_DEPTH ||
             text.length > MAX_SUB_BYTES) return emptyList()
         val t = text.trim()
@@ -2106,7 +2132,8 @@ object ConfigParser {
         if (t.length >= 2 && t[0].code == 0x1f && t[1].code == 0x8b) {
             gunzipOrNull(t.toByteArray(Charsets.ISO_8859_1))?.let {
                 return parseManyDepth(
-                    String(it, Charsets.UTF_8), group, depth + 1) }
+                    String(it, Charsets.UTF_8), group,
+                    depth + 1, allowBareHttp) }
             return emptyList()
         }
         parseWireGuardConfs(t, group).takeIf { it.isNotEmpty() }
@@ -2124,11 +2151,12 @@ object ConfigParser {
                 gunzipOrNull(decoded)?.let {
                     return parseManyDepth(
                         String(it, Charsets.UTF_8), group,
-                        depth + 1) }
+                        depth + 1, allowBareHttp) }
                 val text2 = String(decoded, Charsets.UTF_8)
                 if (text2.contains("://") ||
                     parseStructured(text2, group) != null)
-                    return parseManyDepth(text2, group, depth + 1)
+                    return parseManyDepth(text2, group,
+                        depth + 1, allowBareHttp)
             }
             return emptyList()
         }
@@ -2194,6 +2222,21 @@ object ConfigParser {
                 .substringBefore('\n').substringBefore('\r')
                 .trim().trimEnd(',', ';')
             if (chunk.isEmpty()) continue
+            // A bare http(s):// URL with no credentials is
+            // only a proxy link when it is the WHOLE input
+            // the user pasted. Inside a subscription body /
+            // announcement / HTML block page it is just a
+            // link in text; turning it into a fake HTTP
+            // proxy card replaced the whole healthy group.
+            val lowChunk = chunk.lowercase()
+            if ((lowChunk.startsWith("http://") ||
+                    lowChunk.startsWith("https://")) &&
+                '@' !in chunk.substringAfter("://")
+                    .substringBefore('/')
+                    .substringBefore('?')
+                    .substringBefore('#') &&
+                (!allowBareHttp || sorted.size > 1))
+                continue
             val cfg = parseLink(chunk, group) ?: continue
             if (seen.add(cfg.raw)) out += cfg
         }

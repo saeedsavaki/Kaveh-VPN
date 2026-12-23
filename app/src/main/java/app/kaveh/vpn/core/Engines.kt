@@ -212,9 +212,31 @@ object OpenVpnProfile {
                 ?.let { "-----BEGIN CERTIFICATE-----\n$it\n" +
                     "-----END CERTIFICATE-----" }
                 ?: ""
-        val withCa = if (ca.isNotEmpty() &&
+        var withCa = if (ca.isNotEmpty() &&
                 !base.contains("BEGIN CERTIFICATE"))
             base.trimEnd() + "\n<ca>\n$ca\n</ca>\n" else base
+        // Provider tls-auth static key (Surfshark/Windscribe
+        // manual configs): without it the server silently
+        // drops the handshake. Hex lines only, key-direction 1.
+        val tlsAuth = config.params["tls_auth"].orEmpty()
+            .lineSequence().map { it.trim() }
+            .filter { it.contains("OpenVPN Static key") ||
+                it.matches(Regex("[0-9a-fA-F]{32}")) }
+            .joinToString("\n")
+        if (tlsAuth.contains("BEGIN OpenVPN Static key") &&
+                !withCa.contains("tls-auth"))
+            withCa = withCa.trimEnd() +
+                "\nkey-direction 1\n<tls-auth>\n$tlsAuth\n" +
+                "</tls-auth>\n"
+        // Provider-pinned HMAC (SHA512 for Surfshark/
+        // Windscribe): whitelist only, never raw params.
+        val ovpnAuth = config.params["ovpn_auth"]
+            ?.uppercase()?.takeIf {
+                it in listOf("SHA1", "SHA256", "SHA512", "MD5") }
+        if (ovpnAuth != null &&
+                !Regex("(?im)^\\s*-{0,2}auth\\s")
+                    .containsMatchIn(withCa))
+            withCa = withCa.trimEnd() + "\nauth $ovpnAuth\n"
         // Raw profiles: same full-tunnel guarantee as the
         // generated profile. Append redirect-gateway only
         // when the profile neither sets it nor explicitly

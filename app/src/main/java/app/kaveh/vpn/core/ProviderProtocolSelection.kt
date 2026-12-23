@@ -45,9 +45,8 @@ object ProviderProtocolSelection {
     /** Protocols the import generates for each provider. */
     fun choicesFor(providerId: String): List<ProviderProtocolChoice> =
         when (providerId) {
-            // OpenConnect shown (Saeid: «بخش اوپن کانکت نیست»);
-            // official list publishes no ipdatafone hosts now,
-            // so count may be 0 — manual add stays available.
+            // OpenConnect: official 34-host AnyConnect list
+            // (help.privatevpn.com) in ProviderCatalog.
             "privatevpn" -> listOf(
                 ProviderProtocolChoice.OPENVPN_UDP,
                 ProviderProtocolChoice.OPENVPN_TCP,
@@ -106,16 +105,12 @@ object ProviderProtocolSelection {
                     it.raw.hashCode()
             }
 
-    /** Checkbox label. PrivateVPN OpenConnect stays listed
-     *  (manual add works) but must say plainly that the
-     *  official list currently publishes no such server, so
-     *  ticking it imports zero of them — not a silent gap. */
+    /** Checkbox label. PrivateVPN OpenConnect imports the
+     *  official 34-host AnyConnect list (ProviderCatalog),
+     *  so it is a plain label like every other choice. */
     fun labelFor(providerId: String,
                  choice: ProviderProtocolChoice): String =
-        if (providerId == "privatevpn" &&
-            choice == ProviderProtocolChoice.OPENCONNECT)
-            "OpenConnect (فعلاً سروری نیست)"
-        else choice.label
+        choice.label
 
     /** Count per choice, for the preview line in the UI. */
     fun counts(configs: List<ServerConfig>,

@@ -80,7 +80,9 @@ class PulseEngine(
         const val DEFAULT_USER_AGENT = "Pulse-Secure/22.2.1.1295"
         private const val MAX_AUTH_ROUNDS = 24
         private const val MAX_PASSWORD_SUBMISSIONS = 2
-        private const val MAX_GTC_SUBMISSIONS = 2
+        // OTP is single-use across secondary-password AND
+        // GTC prompts combined.
+        private const val MAX_GTC_SUBMISSIONS = 1
         private const val MAX_IDENTITY_SUBMISSIONS = 3
     }
 
@@ -540,6 +542,10 @@ class PulseEngine(
             if (creds.otp.isEmpty()) {
                 throw OcAuthException(OcMsg.OTP_REQUIRED)
             }
+            if (gtcSubmissions >= MAX_GTC_SUBMISSIONS) {
+                throw OcAuthException("کد یکبارمصرف پذیرفته نشد؛ برای جلوگیری از قفل شدن حساب متوقف شد")
+            }
+            gtcSubmissions++
         }
         if (passwordSubmissions >= MAX_PASSWORD_SUBMISSIONS) {
             throw OcAuthException("رمز عبور پذیرفته نشد؛ برای جلوگیری از قفل شدن حساب متوقف شد")
@@ -618,6 +624,11 @@ class PulseEngine(
 
         // Existing session: auto-select first for closure (no UI callback exists).
         find(PulseWire.AVP_EXISTING_SESSION).firstOrNull()?.let { entry ->
+            // Ping (authOnly) must never close the user's
+            // live session just to prove reachability.
+            if (authOnly) throw OcException(
+                "Pulse: نشست فعال روی سرور هست؛ تست برای " +
+                    "نبستن اون متوقف شد")
             actionable = true
             val nested = runCatching { PulseWire.parseAvps(entry.value, 0, entry.value.size) }
                 .getOrDefault(emptyList())

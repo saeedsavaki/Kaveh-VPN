@@ -94,10 +94,17 @@ class NcEngine(
                 mtu = mtu,
                 splitDns = all("x-cstp-split-dns")
                     .filter { it.none { c -> c.isWhitespace() || c.code < 0x20 } },
-                splitIncludes = all("x-cstp-split-include")
-                    .filter { validRoute(it) },
-                splitExcludes = all("x-cstp-split-exclude")
-                    .filter { validRoute(it) },
+                // IPv6 split headers were ignored entirely:
+                // v4 split + v6 split meant v6 traffic went
+                // direct while the UI said connected. An
+                // invalid split entry now fails the connect
+                // instead of silently leaking that network.
+                splitIncludes = checkedRoutes(
+                    all("x-cstp-split-include") +
+                        all("x-cstp-split-include-ip6")),
+                splitExcludes = checkedRoutes(
+                    all("x-cstp-split-exclude") +
+                        all("x-cstp-split-exclude-ip6")),
             )
             return TunnelParams(
                 config = config,
@@ -112,6 +119,22 @@ class NcEngine(
                 dtlsCipher = first("x-dtls-ciphersuite"),
                 banner = first("x-cstp-banner"),
             )
+        }
+
+        private fun checkedRoutes(
+                routes: List<String>): List<String> {
+            for (r in routes)
+                if (!validRoute(r) && !validRoute6(r))
+                    throw OcException(
+                        "مسیر split نامعتبر از سرور اومد: $r")
+            return routes
+        }
+
+        private fun validRoute6(s: String): Boolean {
+            val ip = s.substringBefore('/')
+            val mask = s.substringAfter('/', "")
+            return OcUtil.isIpv6(ip) &&
+                (mask.toIntOrNull() ?: -1) in 0..128
         }
 
         private fun validRoute(s: String): Boolean {
@@ -186,6 +209,10 @@ class NcEngine(
 
     override fun runLoop() {
         var reconnects = 0
+        // Window cap: reconnects used to reset after every
+        // success, so a flapping server looped forever
+        // (death -> reconnect -> death) draining battery.
+        val reconnectTimes = ArrayDeque<Long>()
         while (!closed) {
             val death = cstpLoop()
             if (closed || death == null) return
@@ -199,6 +226,18 @@ class NcEngine(
                 notifyClosedOnce(OcMsg.TUNNEL_DEAD)
                 return
             }
+            val nowMs = System.currentTimeMillis()
+            while (reconnectTimes.isNotEmpty() &&
+                nowMs - reconnectTimes.first() > 300_000)
+                reconnectTimes.removeFirst()
+            if (reconnectTimes.size >= 6) {
+                closeInternal(sendDisconnect = false)
+                notifyClosedOnce(
+                    "اتصال AnyConnect مدام قطع و وصل می‌شه؛ " +
+                        "برای جلوگیری از حلقه متوقف شد")
+                return
+            }
+            reconnectTimes.addLast(nowMs)
             reconnects++
             log("nc: cstp dead, reconnect attempt $reconnects")
             val backoffMs = when (reconnects) {
@@ -273,7 +312,7 @@ class NcEngine(
 
     private fun newHttp(h: String, p: Int): OcHttpConnection {
         val conn = OcHttpConnection(
-            host = h, port = p,
+            hostIn = h, port = p,
             protect = { cb.protectSocket(it) },
             userAgent = USER_AGENT,
             log = { log(it) },
@@ -321,6 +360,7 @@ class NcEngine(
         var conn = newHttp(currentHost, currentPort)
         var filler = OcFormFiller(creds, authOnly)
         var redirects = 0
+        var submittedCreds = false
         var body = initXml()
         var path = currentPath
 
@@ -358,6 +398,11 @@ class NcEngine(
                 }
                 if (newPort !in 1..65535) throw OcException(OcMsg.BAD_HOST)
                 val sameHost = newHost.equals(currentHost, true)
+                // After credentials were submitted, a
+                // cross-host redirect would re-send
+                // password/OTP to a server-chosen host.
+                if (!sameHost && submittedCreds)
+                    throw OcException(OcMsg.BAD_HOST)
                 val savedCookies = if (sameHost) conn.cookies()
                     else emptyMap()
                 conn.close()
@@ -370,7 +415,8 @@ class NcEngine(
                 checkAlive(gen)
                 conn = newHttp(currentHost, currentPort)
                 savedCookies.forEach { (k, v) -> conn.setCookie(k, v) }
-                filler = OcFormFiller(creds, authOnly)
+                // Keep the same filler: its submission caps
+                // must not reset per redirect.
                 body = initXml()
                 path = currentPath
                 continue
@@ -434,6 +480,7 @@ class NcEngine(
             val fields = parseForm(form)
             val error = serverError(authEl)
             val values = filler.fill(fields.map { it.opt }, error)
+            submittedCreds = true
             val opaque = with(OcUtil) {
                 root.firstChildElement("opaque")
             }?.let { OcUtil.serializeNode(it) } ?: ""
@@ -510,13 +557,8 @@ class NcEngine(
         return out
     }
 
-    private fun isOtpFieldName(name: String, label: String?): Boolean {
-        val text = (name + " " + (label ?: "")).lowercase()
-        return "secondary" in text || "otp" in text ||
-            "passcode" in text || "one-time" in text ||
-            "one time" in text || "2fa" in text || "mfa" in text ||
-            "token" in text
-    }
+    private fun isOtpFieldName(name: String, label: String?): Boolean =
+        OcOtpField.isOtpText(name + " " + (label ?: ""))
 
     private fun authReplyXml(
         opaqueXml: String,
@@ -534,6 +576,14 @@ class NcEngine(
         sb.append(opaqueXml)
         sb.append("<auth>")
         fields.forEachIndexed { i, field ->
+            // Field name is written raw as an XML tag: a
+            // hostile/compromised gateway could inject
+            // arbitrary XML into our auth reply.
+            if (!field.name.matches(
+                    Regex("[A-Za-z_][A-Za-z0-9_.-]*")))
+                throw OcException(
+                    "نام فیلد فرم ورود AnyConnect نامعتبره؛ " +
+                        "اتصال متوقف شد")
             val value = values.getOrNull(i) ?: field.hiddenValue
             if (value != null) {
                 sb.append('<').append(field.name).append('>')
@@ -820,7 +870,7 @@ class NcEngine(
         val myGen = synchronized(stateLock) { ++dtlsGen }
         Thread({
             val client = OcDtlsClient(
-                host = currentHost,
+                hostIn = currentHost,
                 port = dtlsPort,
                 sessionId = sid,
                 masterSecret = secret,

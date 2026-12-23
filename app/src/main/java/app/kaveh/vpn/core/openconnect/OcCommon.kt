@@ -21,6 +21,26 @@ import org.w3c.dom.Node
  * Credentials/cookies/tokens are never logged anywhere here.
  */
 
+/**
+ * ONE OTP-field recognizer shared by the form filler and
+ * every authOnly (ping) guard. The guard used to know fewer
+ * names than the filler, so a "verification_code" field was
+ * filled with the OTP during ping and burned it. Strong
+ * names always count; weak names (token/second/
+ * verification/challenge) count unless the field calls
+ * itself a password.
+ */
+object OcOtpField {
+    private val strong = Regex(
+        "(?i)otp|2fa|mfa|passcode|one[- ]?time")
+    private val weak = Regex(
+        "(?i)token|secondary|second|verification|challenge")
+    fun isOtpText(text: String): Boolean =
+        strong.containsMatchIn(text) ||
+            (weak.containsMatchIn(text) &&
+                !text.contains("password", ignoreCase = true))
+}
+
 data class OcIpConfig(
     val addr: String? = null,
     val netmask: String? = null,
@@ -450,9 +470,7 @@ class OcFormFiller(
                 opt.type == OpenConnectAuthForm.TYPE_PASSWORD &&
                     ++passwordSeen > 1
             val isOtp = opt.type == OpenConnectAuthForm.TYPE_TOKEN ||
-                isSecondPassword ||
-                Regex("otp|2fa|mfa|passcode|one[- ]?time|secondary")
-                    .containsMatchIn(text)
+                isSecondPassword || OcOtpField.isOtpText(text)
             if (isOtp) {
                 if (authOnly || creds.otp.isBlank()) {
                     throw OcAuthException(OcMsg.OTP_REQUIRED)

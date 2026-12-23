@@ -55,10 +55,15 @@ class PppSession(
         const val PROTO_MPPE = 0x00fd
         private const val MAX_MPPE_NESTING = 2
         /** MRU we advertise and the TUN MTU cap: the service
-         *  builds the PPP TUN with MTU at most 1400, so
+         *  builds the PPP TUN with MTU at most 1280, so
          *  advertising 1500 let the peer send 1500-byte IP
          *  packets that then died on the TUN write. */
-        const val MRU = 1400
+        // 1200, not 1280: L2TP/ESP/UDP/IP overhead on top
+        // of a 1280 packet fragments on 1280-1350 MTU
+        // paths (mobile/DS-Lite) and fragment-dropping
+        // NATs then blackhole large packets while small
+        // pings pass. 1200+overhead fits a 1280 path.
+        const val MRU = 1200
 
         /** Largest inbound PPP frame accepted: MRU plus
          *  framing overhead (FF03, protocol field, MPPE
@@ -69,7 +74,7 @@ class PppSession(
          *  to be echoed back in a Configure-Reject whose
          *  length wrapped the ESP/UDP length fields and
          *  killed the L2TP session. */
-        const val MAX_INBOUND_FRAME = MRU + 128
+        const val MAX_INBOUND_FRAME = 1500 + 128
 
         /** Cap on control-packet data we emit (Reject
          *  echoes included): the u16 length field and the
@@ -358,7 +363,9 @@ class PppSession(
                             "retransmits; settling without " +
                             "MPPE send")
                         ccpSendSettled = true
+                        ccpDone = true
                         pending.remove("ccp")
+                        maybeStartIpcp()
                         continue
                     }
                 }
@@ -1127,6 +1134,17 @@ class PppSession(
         }
         when (code) {
             1 -> { // peer Configure-Request: governs RECEIVE
+                if (!wantMppe) {
+                    // L2TP: IPsec already encrypts; we never
+                    // send MPPE. Acking the peer's CCP would
+                    // make it expect MPPE from us while we
+                    // send plaintext IP it then drops
+                    // ("connected, no internet"). Reject the
+                    // whole request: peer continues plaintext
+                    // or closes honestly.
+                    sendControl(PROTO_CCP, 4, id, data)
+                    return
+                }
                 val requestOptions = parseOptionsChecked(data)
                 if (requestOptions == null) {
                     log("CCP Configure-Request with malformed " +
@@ -1559,7 +1577,7 @@ class PppSession(
                 // packets larger than the peer's MRU are
                 // IPv4-fragmented in sendIpPacket instead
                 // of dying on a shrunken TUN.
-                mtu = MRU,
+                mtu = minOf(MRU, peerMru.coerceIn(576, MRU)),
             )
             ipConfig = cfg
             log("IPCP up: local=${cfg.localIp} remote=${cfg.remoteIp} " +

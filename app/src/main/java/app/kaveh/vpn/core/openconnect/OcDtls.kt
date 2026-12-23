@@ -44,7 +44,7 @@ import javax.crypto.spec.SecretKeySpec
  * carrying traffic. Never log keys/secrets.
  */
 class OcDtlsClient(
-    private val host: String,
+    hostIn: String,
     private val port: Int,
     private val sessionId: ByteArray,
     private val masterSecret: ByteArray,
@@ -55,6 +55,8 @@ class OcDtlsClient(
     private val datagramFactory: (() -> DatagramSocket)? = null,
     private val random: SecureRandom = SecureRandom(),
 ) {
+    private val host: String = hostIn.trim()
+        .removePrefix("[").removeSuffix("]")
     enum class CipherSuite(val wireName: String, val code: Int, val keyLen: Int) {
         AES128_SHA("AES128-SHA", 0x002F, 16),
         AES256_SHA("AES256-SHA", 0x0035, 32);
@@ -204,6 +206,10 @@ class OcDtlsClient(
                                 try {
                                     verifyServerFinished(msg.body)
                                 } catch (_: OcException) { continue }
+                                // Mark Finished in replay
+                                // window: its seq must not
+                                // be reusable by app data.
+                                replay.checkAndMark(rec.seq)
                                 hashBodies += msg.body
                                 sendClientFlight()
                                 up = true
@@ -554,6 +560,13 @@ class OcDtlsClient(
             val len = ((data[p + 11].toInt() and 0xff) shl 8) or
                 (data[p + 12].toInt() and 0xff)
             if (p + 13 + len > data.size) break
+            // Record version: legacy Cisco {1,0} or
+            // DTLS 1.0 {254,255}; anything else is not
+            // our peer's record layer.
+            val v0 = data[p + 1].toInt() and 0xff
+            val v1 = data[p + 2].toInt() and 0xff
+            if (!((v0 == 1 && v1 == 0) ||
+                    (v0 == 254 && v1 == 255))) break
             out += Record(type, epoch, seq,
                 data.copyOfRange(p + 13, p + 13 + len))
             p += 13 + len

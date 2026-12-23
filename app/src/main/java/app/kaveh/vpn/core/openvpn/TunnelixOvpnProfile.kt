@@ -111,7 +111,10 @@ class TunnelixOvpnProfile(
             var defTcp = false
             data class R(val host: String, val port: Int?, val tcp: Boolean?)
             val rs = ArrayList<R>()
-            var cipher = "BF-CBC"
+            // Modern NCP-only profiles carry no cipher
+            // line; OpenVPN 2.5+ defaults to AES-256-GCM,
+            // not the ancient BF-CBC that used to throw.
+            var cipher = "AES-256-GCM"
             var dataCiphers = emptyList<String>()
             var auth = "SHA1"
             var keyDir: Int? = null
@@ -196,9 +199,17 @@ class TunnelixOvpnProfile(
                     "cipher" -> if (v != null) { cipher = v.uppercase(); cipherExplicit = true }
                     "data-ciphers", "ncp-ciphers" -> if (v != null) dataCiphers = v.split(':').map { it.trim().trimEnd('?').uppercase() }.filter { it.isNotEmpty() }
                     "auth" -> if (v != null) auth = v.uppercase()
-                    "key-direction" -> keyDir = v?.toIntOrNull()
+                    "key-direction" -> {
+                        val kd = v?.toIntOrNull()
+                        if (kd != 0 && kd != 1)
+                            throw IllegalArgumentException(
+                                "Invalid key-direction: $v")
+                        keyDir = kd
+                    }
                     "auth-user-pass" -> aup = true
-                    "comp-lzo" -> comp = "lzo"
+                    "comp-lzo" -> comp =
+                        if (v?.lowercase() == "no") null
+                        else "lzo"
                     "compress" -> comp = when (v?.lowercase()) { null, "" -> "stub"; "stub", "stub-v2", "lz4", "lz4-v2", "lzo" -> v.lowercase(); else -> "stub" }
                     "tun-mtu" -> tunMtu = v?.toIntOrNull()
                     "tls-version-min" -> tlsMin = v
@@ -233,7 +244,13 @@ class TunnelixOvpnProfile(
                         warnings += "'remote-cert-tls $v' ignored – server certificate identity check stays on"
                     "ns-cert-type" -> if (v?.lowercase() != "server")
                         warnings += "'ns-cert-type $v' ignored – server certificate identity check stays on"
-                    "verify-x509-name" -> { verifyName = v; verifyType = a.getOrNull(2) }
+                    "verify-x509-name" -> {
+                        // Nord shape: CN=de978.nordvpn.com
+                        if (v != null && v.startsWith("CN=", true)) {
+                            verifyName = v.substring(3)
+                            verifyType = a.getOrNull(2) ?: "name"
+                        } else { verifyName = v; verifyType = a.getOrNull(2) }
+                    }
                     "tls-remote" -> { verifyName = v; verifyType = "name" }
                     "static-challenge" -> staticChallenge = true
                     "block-ipv6" -> blockIpv6 = true
@@ -248,6 +265,37 @@ class TunnelixOvpnProfile(
                     "http-proxy", "socks-proxy" -> warnings += "'${a[0]}' in the profile is ignored – use the app's upstream proxy setting"
                 }
             }
+            // <connection> blocks carry remote/proto/port;
+            // they used to be swallowed as a generic block
+            // and the profile died with "No remote".
+            blocks["connection"]?.lines()?.forEach { rawLine ->
+                val a = splitArgs(rawLine.trim())
+                if (a.isEmpty()) return@forEach
+                val v = a.getOrNull(1)
+                when (a[0].lowercase()) {
+                    "remote" -> if (v != null) {
+                        val p2 = a.getOrNull(2)
+                        val p3 = a.getOrNull(3)
+                        when {
+                            p2 == null -> rs += R(v, null, null)
+                            p2.lowercase().startsWith("tcp") ||
+                                p2.lowercase().startsWith("udp") ->
+                                rs += R(v, null, protoTcp(p2))
+                            else -> rs += R(v,
+                                validPort(p2, "remote"),
+                                p3?.let { protoTcp(it) })
+                        }
+                    }
+                    "proto" -> if (v != null) defTcp = protoTcp(v)
+                    "port", "rport" ->
+                        validPort(v, a[0].lowercase())
+                            ?.let { defPort = it }
+                }
+            }
+            if (blocks.containsKey("tls-auth") &&
+                blocks.containsKey("tls-crypt"))
+                throw IllegalArgumentException(
+                    "Profile has both tls-auth and tls-crypt")
             if (rs.isEmpty()) throw IllegalArgumentException("No 'remote' line in the profile")
             if (blocks.containsKey("tls-crypt-v2")) throw IllegalArgumentException("tls-crypt-v2 is not supported")
             // External key/cert files cannot be read here.
@@ -306,7 +354,7 @@ class TunnelixOvpnProfile(
         /** Parses an "OpenVPN Static key V1" block (hex) into its 256 bytes. */
         fun staticKey(block: String): ByteArray {
             val hex = block.lines().map { it.trim() }.filter { it.isNotEmpty() && !it.startsWith("-----") && !it.startsWith("#") }.joinToString("")
-            if (hex.length < 512 || !hex.all { it.isDigit() || it.lowercaseChar() in 'a'..'f' }) throw IllegalArgumentException("Invalid OpenVPN static key")
+            if (hex.length != 512 || !hex.all { it.isDigit() || it.lowercaseChar() in 'a'..'f' }) throw IllegalArgumentException("Invalid OpenVPN static key")
             return ByteArray(256) { i -> hex.substring(i * 2, i * 2 + 2).toInt(16).toByte() }
         }
 

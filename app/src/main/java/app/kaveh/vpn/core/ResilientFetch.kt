@@ -42,7 +42,9 @@ object ResilientFetch {
 
     data class Result(val bytes: ByteArray?, val httpCode: Int = 0,
                       val fail: FailKind? = null,
-                      val detail: String = "") {
+                      val detail: String = "",
+                      val headers: Map<String, String> =
+                          emptyMap()) {
         val ok: Boolean get() = bytes != null && httpCode in 200..299
         fun text(): String? = bytes?.toString(Charsets.UTF_8)
         fun messageFa(): String = when {
@@ -531,6 +533,7 @@ object ResilientFetch {
         // that is the filtered-network lifeline.
         val numericIp = parseNumericIpv4(u.host)
         val isV6Literal = ':' in u.host
+        var pinnedIps: List<String>? = null
         if (numericIp != null || isV6Literal) {
             val public = if (numericIp != null)
                 isPublicIpv4(numericIp)
@@ -554,8 +557,30 @@ object ResilientFetch {
             if (addrs.any { !isPublicAddress(it) })
                 return Result(null, fail = FailKind.CONNECT,
                     detail = "private address blocked")
+            pinnedIps = addrs.map { it.hostAddress }
         }
-        // 1) Normal path.
+        // 1) Normal path, PINNED to the validated
+        // addresses: HttpURLConnection re-resolved the
+        // hostname unchecked (DNS-rebinding TOCTOU: TTL-0
+        // second answer 192.168.x.x reached the LAN).
+        // Raw socket to a validated public IP, SNI/Host =
+        // real hostname, cert verified against it.
+        if (pinnedIps != null) {
+            val direct = fetchViaDohIp(method, u, headers,
+                body, timeoutMs,
+                allowCleartextIpFallback = true,
+                deadline, maxBytes,
+                pinnedIps = pinnedIps)
+            if (direct != null &&
+                (direct.ok || direct.httpCode != 0))
+                return direct
+            // Direct pinned failed: DoH-IP fallback.
+            return fetchViaDohIp(method, u, headers, body,
+                timeoutMs, allowCleartextIpFallback,
+                deadline, maxBytes)
+                ?: direct
+                ?: Result(null, fail = FailKind.CONNECT)
+        }
         try {
             val conn = u.openConnection() as HttpURLConnection
             // Direct attempt gets at most 2/3 of the
@@ -649,7 +674,8 @@ object ResilientFetch {
                               timeoutMs: Int,
                               allowCleartextIpFallback: Boolean,
                               deadline: Long,
-                              maxBytes: Int = MAX_BYTES):
+                              maxBytes: Int = MAX_BYTES,
+                              pinnedIps: List<String>? = null):
             Result? {
         val https = u.protocol == "https"
         if (!https && !(u.protocol == "http" &&
@@ -664,8 +690,8 @@ object ResilientFetch {
         // when another resolver would answer differently.
         val triedIps = mutableSetOf<String>()
         for (round in 0..1) {
-        val ips = resolveViaDoh(host,
-            budgetMs = minOf(6000L, remainingMs(deadline)))
+        val ips = (pinnedIps ?: resolveViaDoh(host,
+            budgetMs = minOf(6000L, remainingMs(deadline))))
             .filter { it !in triedIps }
         if (ips.isEmpty()) break
         for (ip in ips.take(3)) {
@@ -958,7 +984,8 @@ object ResilientFetch {
                 Result(maybeGunzip(body,
                     headers["content-encoding"] ?: "",
                     maxBytes), code,
-                    if (code in 200..299) null else FailKind.HTTP)
+                    if (code in 200..299) null else FailKind.HTTP,
+                    headers = headers)
             } catch (e: TooLargeException) {
                 Result(null, code, FailKind.HTTP,
                     detail = "response too large")

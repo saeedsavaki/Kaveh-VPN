@@ -354,18 +354,20 @@ class EngineAuditFixTest {
         assertEquals(128, choice.keyLenBits)
         assertEquals(2, choice.hashAlg)
         assertEquals(14, choice.dhGroup)
-        // Unoffered transform number.
+        // Live 2026-12-23: a responder renumbered its choice
+        // to transform 1 but stated AES-128/SHA1 in the
+        // attributes (type 2 hash != our transform 1). The
+        // attributes are authoritative for a supported combo.
+        val renumbered = L2tpClient.parseChosenPhase1Transform(
+            saBody(1, attr(1, 7) + attr(2, 2) + attr(3, 1) +
+                attr(4, 14) + attr(14, 128)))
+        assertEquals(128, renumbered.keyLenBits)
+        assertEquals(2, renumbered.hashAlg)
+        // Unsupported combination still throws.
         try {
             L2tpClient.parseChosenPhase1Transform(
-                saBody(9, attr(1, 7) + attr(2, 2) + attr(4, 14)))
-            fail("unoffered transform must throw")
-        } catch (e: IllegalStateException) { }
-        // Attribute disagreeing with the transform number.
-        try {
-            L2tpClient.parseChosenPhase1Transform(
-                saBody(2, attr(1, 7) + attr(2, 2) + attr(4, 14) +
-                    attr(14, 256)))
-            fail("mismatched key length must throw")
+                saBody(9, attr(1, 2) + attr(2, 2) + attr(4, 14)))
+            fail("unsupported combo must throw")
         } catch (e: IllegalStateException) { }
         // Malformed SA.
         try {
@@ -507,6 +509,6 @@ class EngineAuditFixTest {
         val mru = ((req[8].toInt() and 0xff) shl 8) or
             (req[9].toInt() and 0xff)
         assertEquals(PppSession.MRU, mru)
-        assertEquals(1400, mru)
+        assertEquals(1200, mru)
     }
 }

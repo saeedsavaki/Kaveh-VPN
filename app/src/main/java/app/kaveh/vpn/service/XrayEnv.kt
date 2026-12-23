@@ -33,8 +33,10 @@ object XrayEnv {
     // call this concurrently; two extractions interleaving
     // tmp/rename/tag writes could leave a tag claiming files
     // the other thread had half-replaced.
-    @Synchronized
-    fun ensureGeo(context: Context): File {
+    fun ensureGeo(context: Context): File =
+        synchronized(GeoUpdater.geoLock) { ensureGeoLocked(context) }
+
+    private fun ensureGeoLocked(context: Context): File {
         val dir = File(context.filesDir, "geo").apply { mkdirs() }
         val tagFile = File(dir, "tag.txt")
         val sizesFile = File(dir, "sizes.txt")

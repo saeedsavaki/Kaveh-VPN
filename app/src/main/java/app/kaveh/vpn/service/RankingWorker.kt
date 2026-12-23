@@ -46,9 +46,9 @@ internal fun mergeStoredTestFields(
         ui: List<ServerConfig>,
         stored: List<ServerConfig>): List<ServerConfig> {
     if (stored.isEmpty() || ui.isEmpty()) return ui
-    val byId = stored.associateBy { it.id }
+    val byId = stored.associateBy { it.key }
     return ui.map { cfg ->
-        val s = byId[cfg.id] ?: return@map cfg
+        val s = byId[cfg.key] ?: return@map cfg
         val storedAt = s.params["last_tested_ms"]
             ?.toLongOrNull() ?: 0L
         val uiAt = cfg.params["last_tested_ms"]
@@ -100,7 +100,7 @@ class RankingWorker(context: Context, params: WorkerParameters) :
                 c.protocol ==
                     app.kaveh.vpn.core.Protocol.AMNEZIAWG &&
                     VpnState.connected &&
-                    VpnState.connectedConfigId == c.id
+                    VpnState.connectedConfigId == c.key
             val toTest = configs
                 .filter {
                     !app.kaveh.vpn.core.RealDelay
@@ -129,7 +129,7 @@ class RankingWorker(context: Context, params: WorkerParameters) :
                         // user may have connected this Amnezia
                         // peer while the run was in flight.
                         if (isConnectedAmnezia(cfg))
-                            cfg.id to app.kaveh.vpn.core
+                            cfg.key to app.kaveh.vpn.core
                                 .HandshakeResult(false, null,
                                     "connected", infraError = true)
                         else {
@@ -137,7 +137,7 @@ class RankingWorker(context: Context, params: WorkerParameters) :
                             app.kaveh.vpn.core.TestPlan
                                 .globalTestSemaphore.acquire()
                             try {
-                                cfg.id to HandshakeTester.test(
+                                cfg.key to HandshakeTester.test(
                                     cfg, timeoutMs = 3000)
                             } finally {
                                 app.kaveh.vpn.core.TestPlan
@@ -161,7 +161,7 @@ class RankingWorker(context: Context, params: WorkerParameters) :
                 // write nothing, never resurrect the snapshot.
                 if (current.isNotEmpty()) {
                     val merged = current.map { cfg ->
-                        results[cfg.id]?.let {
+                        results[cfg.key]?.let {
                             RankingMerge.merge(cfg, it) } ?: cfg }
                     SecureConfigStore.writeConfigs(
                         applicationContext, merged)

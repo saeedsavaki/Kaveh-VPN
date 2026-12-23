@@ -79,7 +79,11 @@ object GeoUpdater {
      */
     // One update at a time: auto-update at startup and the
     // Settings toggle used to race on the same tmp files.
-    private val updateLock = Any()
+    // Shared with XrayEnv.ensureGeo: updater and bundled
+    // extraction write the same tmp files, so they must
+    // hold the SAME lock, not one each.
+    val geoLock = Any()
+    private val updateLock = geoLock
 
     fun checkAndUpdate(geoDir: File, currentTag: String):
             UpdateResult = synchronized(updateLock) {

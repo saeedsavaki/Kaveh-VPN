@@ -16,11 +16,11 @@ android {
         minSdk = 26
         targetSdk = 34
         // Base versionCode; per-ABI splits override it below as
-        // base * 10 + abiCode. Base 20 (2026-12-23 deep bug-fix
-        // round over base-19 GP HIP async + YPtun selective):
-        // armv7=201, arm64=202, universal=200.
-        versionCode = 20
-        versionName = "0.3-beta"
+        // base * 10 + abiCode. Base 23 (2026-12-23 deep
+        // code-by-code bug hunt): armv7=231, arm64=232,
+        // universal=230.
+        versionCode = 23
+        versionName = "0.4-beta"
         // Only these two ABIs ship; keeps x86/x86_64 native libs (from the
         // Xray/OpenVPN AARs) out of the universal APK.
         ndk { abiFilters += listOf("armeabi-v7a", "arm64-v8a") }
@@ -93,8 +93,8 @@ android {
     }
 }
 
-// Distinct versionCode per output: base (20) * 10 + abiCode.
-// Universal (no ABI filter) gets 200, lower than splits (201/202) so a
+// Distinct versionCode per output: base (23) * 10 + abiCode.
+// Universal (no ABI filter) gets 230, lower than splits (231/232) so a
 // split APK update always wins over the universal one.
 val abiVersionCodes = mapOf("armeabi-v7a" to 1, "arm64-v8a" to 2)
 androidComponents {
@@ -103,7 +103,7 @@ androidComponents {
             val abi = output.filters
                 .firstOrNull { it.filterType.name == "ABI" }?.identifier
             val abiCode = abiVersionCodes[abi] ?: 0
-            output.versionCode.set(20 * 10 + abiCode)
+            output.versionCode.set(23 * 10 + abiCode)
         }
     }
 }

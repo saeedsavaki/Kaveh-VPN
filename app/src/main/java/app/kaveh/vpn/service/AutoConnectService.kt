@@ -160,6 +160,17 @@ class AutoConnectService : Service() {
                     "auto_connect_packages", emptySet()) ?: emptySet()
                 val now = System.currentTimeMillis()
                 reconcilePending(now)
+                // Screen off: no foreground app can appear;
+                // polling UsageStats every 2s all night is
+                // pure battery. Sleep longer, still honour
+                // the leave-disconnect below via lastCheck
+                // staying put (events accumulate).
+                val pm = getSystemService(
+                    android.os.PowerManager::class.java)
+                if (pm != null && !pm.isInteractive) {
+                    Thread.sleep(15_000)
+                    continue
+                }
                 val events = usm.queryEvents(lastCheck, now)
                 lastCheck = now
                 val event = UsageEvents.Event()
@@ -244,7 +255,7 @@ class AutoConnectService : Service() {
         if (android.net.VpnService.prepare(this) != null) return
         // Pending, not connectedByUs: only a real CONNECTED
         // (reconcilePending) makes the tunnel ours.
-        pendingConfigId = best.id
+        pendingConfigId = best.key
         pendingSinceMs = System.currentTimeMillis()
         try {
             val started = if (best.protocol == Protocol.OPENVPN) {

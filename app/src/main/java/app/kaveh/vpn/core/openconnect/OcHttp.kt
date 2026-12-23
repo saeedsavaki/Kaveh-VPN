@@ -46,13 +46,17 @@ class OcHttpResponse(
  * HTTPS hostname verification, platform trust only.
  */
 class OcHttpConnection(
-    val host: String,
+    hostIn: String,
     val port: Int,
     private val protect: (Socket) -> Boolean,
     private val userAgent: String,
     private val log: (String) -> Unit = {},
     private val socketFactory: ((String, Int) -> Socket)? = null,
 ) {
+    /** Bracketed IPv6 literal ([::1]) accepted by host
+     *  validation; sockets/SNI need it bare. */
+    val host: String = hostIn.trim()
+        .removePrefix("[").removeSuffix("]")
     var connectTimeoutMs: Int = 10_000
     var readTimeoutMs: Int = 30_000
         set(value) {
@@ -185,7 +189,7 @@ class OcHttpConnection(
             tunnelMode = true
             return resp
         }
-        val fullBody = readBody(resp.headers)
+        val fullBody = readBody(resp.headers, resp.status)
         return OcHttpResponse(resp.status, resp.headers, fullBody, resp.reason)
     }
 
@@ -217,7 +221,7 @@ class OcHttpConnection(
         val resp = readHead()
         harvestCookies(resp.headers)
         if (headOnly) return resp
-        val respBody = readBody(resp.headers)
+        val respBody = readBody(resp.headers, resp.status)
         val conn = resp.header("connection")?.lowercase()
         if (conn != null && "close" in conn) closeQuietly()
         return OcHttpResponse(resp.status, resp.headers, respBody, resp.reason)
@@ -263,7 +267,8 @@ class OcHttpConnection(
                 .append("\r\n")
         }
         for ((k, v) in headers) {
-            require('\r' !in k && '\n' !in k && '\r' !in v && '\n' !in v) {
+            require(k.matches(Regex("[!#$%&'*+.^_`|~0-9A-Za-z-]+")) &&
+                noCtl(v)) {
                 "bad header"
             }
             sb.append(k).append(": ").append(v).append("\r\n")
@@ -352,7 +357,12 @@ class OcHttpConnection(
         }
     }
 
-    private fun readBody(headers: Map<String, List<String>>): ByteArray {
+    private fun readBody(headers: Map<String, List<String>>,
+                         status: Int = 200): ByteArray {
+        // 1xx/204/304 never carry a body; reading the
+        // declared Content-Length desynced the stream.
+        if (status in 100..199 || status == 204 ||
+            status == 304) return ByteArray(0)
         val inp = input!!
         val te = headers["transfer-encoding"]?.joinToString(",")?.lowercase()
         val raw: ByteArray = when {

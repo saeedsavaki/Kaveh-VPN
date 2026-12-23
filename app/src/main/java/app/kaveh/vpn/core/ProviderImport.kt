@@ -533,6 +533,117 @@ Yvux4/hgnPLuT8E/46EKkATabVnpNa3/CgSqiJLEd4m6ZUiykqI7Hq3juKkK6DrT
 ilw/
 -----END CERTIFICATE-----"""
 
+
+    /** Surfshark official CA + tls-auth static key (support
+     *  DD-WRT guide, rechecked 2026-12-23). Manual configs
+     *  carried neither, so OpenVPN could never start: the
+     *  "incomplete provider configs" Saeid reported. */
+    const val SURFSHARK_CA = """-----BEGIN CERTIFICATE-----
+MIIFTTCCAzWgAwIBAgIJAMs9S3fqwv+mMA0GCSqGSIb3DQEBCwUAMD0xCzAJBgNV
+BAYTAlZHMRIwEAYDVQQKDAlTdXJmc2hhcmsxGjAYBgNVBAMMEVN1cmZzaGFyayBS
+b290IENBMB4XDTE4MDMxNDA4NTkyM1oXDTI4MDMxMTA4NTkyM1owPTELMAkGA1UE
+BhMCVkcxEjAQBgNVBAoMCVN1cmZzaGFyazEaMBgGA1UEAwwRU3VyZnNoYXJrIFJv
+b3QgQ0EwggIiMA0GCSqGSIb3DQEBAQUAA4ICDwAwggIKAoICAQDEGMNj0aisM63o
+SkmVJyZPaYX7aPsZtzsxo6m6p5Wta3MGASoryRsBuRaH6VVa0fwbI1nw5ubyxkua
+Na4v3zHVwuSq6F1p8S811+1YP1av+jqDcMyojH0ujZSHIcb/i5LtaHNXBQ3qN48C
+c7sqBnTIIFpmb5HthQ/4pW+a82b1guM5dZHsh7q+LKQDIGmvtMtO1+NEnmj81BAp
+FayiaD1ggvwDI4x7o/Y3ksfWSCHnqXGyqzSFLh8QuQrTmWUm84YHGFxoI1/8AKdI
+yVoB6BjcaMKtKs/pbctk6vkzmYf0XmGovDKPQF6MwUekchLjB5gSBNnptSQ9kNgn
+TLqi0OpSwI6ixX52Ksva6UM8P01ZIhWZ6ua/T/tArgODy5JZMW+pQ1A6L0b7egIe
+ghpwKnPRG+5CzgO0J5UE6gv000mqbmC3CbiS8xi2xuNgruAyY2hUOoV9/BuBev8t
+tE5ZCsJH3YlG6NtbZ9hPc61GiBSx8NJnX5QHyCnfic/X87eST/amZsZCAOJ5v4EP
+SaKrItt+HrEFWZQIq4fJmHJNNbYvWzCE08AL+5/6Z+lxb/Bm3dapx2zdit3x2e+m
+iGHekuiE8lQWD0rXD4+T+nDRi3X+kyt8Ex/8qRiUfrisrSHFzVMRungIMGdO9O/z
+CINFrb7wahm4PqU2f12Z9TRCOTXciQIDAQABo1AwTjAdBgNVHQ4EFgQUYRpbQwyD
+ahLMN3F2ony3+UqOYOgwHwYDVR0jBBgwFoAUYRpbQwyDahLMN3F2ony3+UqOYOgw
+DAYDVR0TBAUwAwEB/zANBgkqhkiG9w0BAQsFAAOCAgEAn9zV7F/XVnFNZhHFrt0Z
+S1Yqz+qM9CojLmiyblMFh0p7t+Hh+VKVgMwrz0LwDH4UsOosXA28eJPmech6/bjf
+ymkoXISy/NUSTFpUChGO9RabGGxJsT4dugOw9MPaIVZffny4qYOc/rXDXDSfF2b+
+303lLPI43y9qoe0oyZ1vtk/UKG75FkWfFUogGNbpOkuz+et5Y0aIEiyg0yh6/l5Q
+5h8+yom0HZnREHhqieGbkaGKLkyu7zQ4D4tRK/mBhd8nv+09GtPEG+D5LPbabFVx
+KjBMP4Vp24WuSUOqcGSsURHevawPVBfgmsxf1UCjelaIwngdh6WfNCRXa5QQPQTK
+ubQvkvXONCDdhmdXQccnRX1nJWhPYi0onffvjsWUfztRypsKzX4dvM9k7xnIcGSG
+EnCC4RCgt1UiZIj7frcCMssbA6vJ9naM0s7JF7N3VKeHJtqe1OCRHMYnWUZt9vrq
+X6IoIHlZCoLlv39wFW9QNxelcAOCVbD+19MZ0ZXt7LitjIqe7yF5WxDQN4xru087
+FzQ4Hfj7eH1SNLLyKZkA1eecjmRoi/OoqAt7afSnwtQLtMUc2bQDg6rHt5C0e4dC
+LqP/9PGZTSJiwmtRHJ/N5qYWIh9ju83APvLm/AGBTR2pXmj9G3KdVOkpIC7L35dI
+623cSEC3Q3UZutsEm/UplsM=
+-----END CERTIFICATE-----"""
+    const val SURFSHARK_TLS_AUTH = """-----BEGIN OpenVPN Static key V1-----
+b02cb1d7c6fee5d4f89b8de72b51a8d0
+c7b282631d6fc19be1df6ebae9e2779e
+6d9f097058a31c97f57f0c35526a44ae
+09a01d1284b50b954d9246725a1ead1f
+f224a102ed9ab3da0152a15525643b2e
+ee226c37041dc55539d475183b889a10
+e18bb94f079a4a49888da566b9978346
+0ece01daaf93548beea6c827d9674897
+e7279ff1a19cb092659e8c1860fbad0d
+b4ad0ad5732f1af4655dbd66214e552f
+04ed8fd0104e1d4bf99c249ac229ce16
+9d9ba22068c6c0ab742424760911d463
+6aafb4b85f0c952a9ce4275bc821391a
+a65fcd0d2394f006e3fba0fd34c4bc4a
+b260f4b45dec3285875589c97d3087c9
+134d3a3aa2f904512e85aa2dc2202498
+-----END OpenVPN Static key V1-----"""
+
+    /** Windscribe Node CA + tls-auth static key from the
+     *  generated .ovpn shape (valid to 2040; re-verify on a
+     *  real account). Manual configs carried neither. */
+    const val WINDSCRIBE_CA = """-----BEGIN CERTIFICATE-----
+MIIF3DCCA8SgAwIBAgIJAMsOivWTmu9fMA0GCSqGSIb3DQEBCwUAMHsxCzAJBgNV
+BAYTAkNBMQswCQYDVQQIDAJPTjEQMA4GA1UEBwwHVG9yb250bzEbMBkGA1UECgwS
+V2luZHNjcmliZSBMaW1pdGVkMRMwEQYDVQQLDApPcGVyYXRpb25zMRswGQYDVQQD
+DBJXaW5kc2NyaWJlIE5vZGUgQ0EwHhcNMTYwMzA5MDMyNjIwWhcNNDAxMDI5MDMy
+NjIwWjB7MQswCQYDVQQGEwJDQTELMAkGA1UECAwCT04xEDAOBgNVBAcMB1Rvcm9u
+dG8xGzAZBgNVBAoMEldpbmRzY3JpYmUgTGltaXRlZDETMBEGA1UECwwKT3BlcmF0
+aW9uczEbMBkGA1UEAwwSV2luZHNjcmliZSBOb2RlIENBMIICIjANBgkqhkiG9w0B
+AQEFAAOCAg8AMIICCgKCAgEAruBtLR1Vufd71LeQEqChgHS4AQJ0fSRner0gmZPE
+r2TL5uWboOEWXFFoEUTthF+P/N8yy3xRZ8HhG/zKlmJ1xw+7KZRbTADD6shJPj3/
+uvTIO80sU+9LmsyKSWuPhQ1NkgNA7rrMTfz9eHJ2MVDs4XCpYWyX9iuAQrHSY6aP
+q+4TpCbUgprkM3Gwjh9RSt9IoDoc4CF2bWSaVepUcL9yz/SXLPzFx2OT9rFrDhL3
+ryHRzJQ/tA+VD8A7lo8bhOcDqiXgEFmVOZNMLw+r167Qq1Ck7X86yr2mnW/6HK2g
+JOvY0/SPKukfGJAiYZKdG+fe4ekyYcAVhDfPJg7rF9wUqPwUzejJyAs1K18JwX94
+Y8fnD6vQobjpC3qfHtwQP7Uj2AcI6QC8ytWDegV6UIkHXAMXBQSX5suSQoE11deG
+32cy7nyp5vhgy31rTyNoopqlcCAhPm6k0jVVQbvXhLcpTSL8iCCoMdrP28i/xsfv
+ktBAkl5giHMdK6hxqWgPI+Bx9uPIhRp3fJ2z8AgFm8g1ARB2ZzQ+OZZ2RUIkJuUK
+hi2kUhgKSAQ+eF89aoqDjp/J1miZqGRzt4DovSZfQOeL01RkKHEibAPYCfgHG2ZS
+woLoeaxE2vNZiX4dpXiOQYTOIXOwEPZzPvfTQf9T4Kxvx3jzQnt3PzjlMCqKk3Ai
+pm8CAwEAAaNjMGEwHQYDVR0OBBYEFEH2v9F2z938Ebngsj9RkVSSgs45MB8GA1Ud
+IwQYMBaAFEH2v9F2z938Ebngsj9RkVSSgs45MA8GA1UdEwEB/wQFMAMBAf8wDgYD
+VR0PAQH/BAQDAgGGMA0GCSqGSIb3DQEBCwUAA4ICAQAgI6NgYkVo5rB6yKStgHjj
+ZsINsgEvoMuHwkM0YaV22XtKNiHdsiOmY/PGCRemFobTEHk5XHcvcOTWv/D1qVf8
+fI21WAoNQVH7h8KEsr4uMGKCB6Lu8l6xALXRMjo1xb6JKBWXwIAzUu691rUD2exT
+1E+A5t+xw+gzqV8rWTMIoUaH7O1EKjN6ryGW71Khiik8/ETrP3YT32ZbS2P902iM
+Kw9rpmuS0wWhnO5k/iO/6YNA1ZMV5JG5oZvZQYEDk7enLD9HvqazofMuy/Sz/n62
+ZCDdQsnabzxl04wwv5Y3JZbV/6bOM520GgdJEoDxviY05ax2Mz05otyBzrAVjFw9
+RZt/Ls8ATifu9BusZ2ootvscdIuE3x+ZCl5lvANcFEnvgGw0qpCeASLpsfxwq1dR
+gIn7BOiTauFv4eoeFAQvCD+l+EKGWKu3M2y19DgYX94N2+Xs2bwChroaO5e4iFem
+MLMuWKZvYgnqS9OAtRSYWbNX/wliiPz7u13yj+qSWgMfu8WPYNQlMZJXuGWUvKLE
+XCUExlu7/o8D4HpsVs30E0pUdaqN0vExB1KegxPWWrmLcYnPG3knXpkC3ZBZ5P/e
+l/2eyhZRy9ydiITF8gM3L08E8aeqvzZMw2FDSmousydIzlXgeS5VuEf+lUFA2h8o
+ZYGQgrLt+ot8MbLhJlkp4Q==
+-----END CERTIFICATE-----"""
+    const val WINDSCRIBE_TLS_AUTH = """-----BEGIN OpenVPN Static key V1-----
+5801926a57ac2ce27e3dfd1dd6ef8204
+2d82bd4f3f0021296f57734f6f1ea714
+a6623845541c4b0c3dea0a050fe6746c
+b66dfab14cda27e5ae09d7c155aa554f
+399fa4a863f0e8c1af787e5c602a801d
+3a2ec41e395a978d56729457fe6102d7
+d9e9119aa83643210b33c678f9d4109e
+3154ac9c759e490cb309b319cf708cae
+83ddadc3060a7a26564d1a24411cd552
+fe6620ea16b755697a4fc5e6e9d0cfc0
+c5c4a1874685429046a424c026db672e
+4c2c492898052ba59128d46200b40f88
+0027a8b6610a4d559bdc9346d33a0a6b
+08e75c7fd43192b162bfd0aef0c716b3
+1584827693f676f9a5047123466f0654
+eade34972586b31c6ce7e395f4b478cb
+-----END OpenVPN Static key V1-----"""
+
     /** PrivateVPN: parse *.pvdata.host (+ *.ipdatafone.net) from the
      *  public serverlist page; build OpenVPN UDP/TCP, SOCKS, HTTP and
      *  OpenConnect configs per analyzer domain+port rules. */
@@ -545,7 +656,7 @@ ilw/
             .findAll(page).map { it.value to (it.groupValues[1] to
                 it.groupValues[2]) }.distinctBy { it.first }
             .take(500).toList()
-        val oc = Regex("""([a-z]{2})-([a-z]{3})\.ipdatafone\.net""")
+        val oc = Regex("""([a-z]{2})-([a-z]{3}[0-9]?)\.ipdatafone\.net""")
             .findAll(page).map { it.value to (it.groupValues[1] to
                 it.groupValues[2]) }.distinctBy { it.first }
             .take(500).toList()
@@ -564,7 +675,8 @@ ilw/
                         "username" to username.trim(),
                         "password" to password, "transport" to transport) +
                         if (proto == Protocol.OPENVPN)
-                            mapOf("ca" to PRIVATEVPN_CA)
+                            mapOf("ca" to PRIVATEVPN_CA,
+                                "ovpn_auth" to "SHA256")
                         else emptyMap())
             out += cfg(Protocol.OPENVPN, 1194, "udp")
             out += cfg(Protocol.OPENVPN, 443, "tcp")
@@ -573,7 +685,7 @@ ilw/
         }
         for ((host, ccCity) in oc) {
             val (cc, cityCode) = ccCity
-            val city = cityName(cc, cityCode)
+            val city = cityName(cc, cityCode.trimEnd { it.isDigit() })
             out += ServerConfig(
                 id = "privatevpn-openconnect-tcp-$host-443",
                 name = city,
@@ -634,19 +746,24 @@ ilw/
      *  so bulk fetch is honestly impossible; user enters one host like
      *  at-vie.prod.surfshark.com with MANUAL credentials. */
     fun surfsharkManual(host: String, username: String,
-                        password: String): ServerConfig? {
+password: String): List<ServerConfig> {
         val h = host.trim().lowercase()
         val m = Regex("""^([a-z]{2})-([a-z]{3})\.prod\.surfshark\.com$""")
-            .matchEntire(h) ?: return null
+            .matchEntire(h) ?: return emptyList()
         val city = cityName(m.groupValues[1], m.groupValues[2])
-        return ServerConfig(
-            id = "surfshark-openvpn-udp-$h-1194", name = city,
-            protocol = Protocol.OPENVPN,
-            host = h, port = 1194, group = "Surfshark", city = city,
+        fun cfg(port: Int, transport: String) = ServerConfig(
+            id = "surfshark-openvpn-$transport-$h-$port",
+            name = city, protocol = Protocol.OPENVPN,
+            host = h, port = port, group = "Surfshark",
+            city = city,
             countryCode = normalizeCountryCode(m.groupValues[1]),
             params = mapOf("provider_id" to "surfshark",
                 "username" to username.trim(),
-                "password" to password, "transport" to "udp"))
+                "password" to password, "transport" to transport,
+                "ca" to SURFSHARK_CA,
+                "tls_auth" to SURFSHARK_TLS_AUTH,
+                "ovpn_auth" to "SHA512"))
+        return listOf(cfg(1194, "udp"), cfg(1443, "tcp"))
     }
 
     /** Windscribe: config generator is behind account login, so
@@ -655,7 +772,7 @@ ilw/
     fun windscribeManual(host: String, username: String,
                          password: String): List<ServerConfig> {
         val h = host.trim().lowercase()
-        if (Regex("""^[a-z0-9-]+\.windscribe\.com$""")
+        if (Regex("""^[a-z0-9-]+\.(windscribe\.com|whiskergalaxy\.com)$""")
                 .matchEntire(h) == null) return emptyList()
         val label = h.substringBefore('.')
         fun cfg(port: Int, transport: String) = ServerConfig(
@@ -665,8 +782,12 @@ ilw/
             group = "Windscribe", city = label,
             params = mapOf("provider_id" to "windscribe",
                 "username" to username.trim(),
-                "password" to password, "transport" to transport))
-        return listOf(cfg(1194, "udp"), cfg(443, "tcp"))
+                "password" to password, "transport" to transport,
+                "ca" to WINDSCRIBE_CA,
+                "tls_auth" to WINDSCRIBE_TLS_AUTH,
+                "ovpn_auth" to "SHA512"))
+        return listOf(cfg(1194, "udp"), cfg(443, "udp"),
+            cfg(443, "tcp"))
     }
 
     /** City name for a cc-code host prefix. Ambiguous codes

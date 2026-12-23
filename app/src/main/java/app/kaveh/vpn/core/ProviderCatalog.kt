@@ -28,9 +28,10 @@ import java.util.zip.ZipOutputStream
  * A static snapshot of every public provider list, taken from
  * the official sources on [BUNDLED_DATE], ships inside the APK:
  *  - PrivateVPN: 83 *.pvdata.host from privatevpn.com/serverlist/
- *    (that page no longer lists any *.ipdatafone.net OpenConnect
- *    hosts — verified 2026-12-21 — so OpenConnect yields 0 until
- *    the provider republishes them; nothing is fabricated).
+ *    plus the separate official AnyConnect/OpenConnect list
+ *    (help.privatevpn.com, 34 *.ipdatafone.net hosts, rechecked
+ *    2026-12-23; the earlier zero-server claim only looked at
+ *    the serverlist page and missed the help-centre list).
  *  - PIA: 166 hosts, OpenVPN UDP 1198 + TCP 502 (official
  *    openvpn.zip / openvpn-tcp.zip, one shared .ovpn template).
  *  - IPVanish: 3619 hosts, OpenVPN UDP 443 (official configs.zip;
@@ -156,13 +157,66 @@ object ProviderCatalog {
     // SOCKS5:1080 and HTTP proxy:8080. AnyConnect/OpenConnect is a
     // SEPARATE shorter list on *.ipdatafone.net — never derive it
     // by domain-swapping (would fabricate locations).
+    // Official AnyConnect/OpenConnect list, help.privatevpn.com
+    // article 302434 (page dated 2026-03-24, rechecked
+    // 2026-12-23): 34 hosts. City/country from that page.
+    internal val PRIVATEVPN_OPENCONNECT: List<Triple<String, String, String>> =
+        listOf(
+            Triple("au-bri.ipdatafone.net", "Brisbane", "AU"),
+            Triple("au-mel.ipdatafone.net", "Melbourne", "AU"),
+            Triple("au-per.ipdatafone.net", "Perth", "AU"),
+            Triple("au-syd.ipdatafone.net", "Sydney", "AU"),
+            Triple("br-sao.ipdatafone.net", "Sao Paulo", "BR"),
+            Triple("ca-mon.ipdatafone.net", "Montreal", "CA"),
+            Triple("ca-tor.ipdatafone.net", "Toronto", "CA"),
+            Triple("ca-van.ipdatafone.net", "Vancouver", "CA"),
+            Triple("ee-tal.ipdatafone.net", "Tallinn", "EE"),
+            Triple("fr-par.ipdatafone.net", "Paris", "FR"),
+            Triple("de-ber.ipdatafone.net", "Berlin", "DE"),
+            Triple("hk-hon.ipdatafone.net", "Hong Kong", "HK"),
+            Triple("it-mil.ipdatafone.net", "Milan", "IT"),
+            Triple("jp-tok.ipdatafone.net", "Tokyo", "JP"),
+            Triple("lt-sia.ipdatafone.net", "Siauliai", "LT"),
+            Triple("mx-mex.ipdatafone.net", "Mexico City", "MX"),
+            Triple("pl-tor.ipdatafone.net", "Torun", "PL"),
+            Triple("pt-lis.ipdatafone.net", "Lisbon", "PT"),
+            Triple("rs-bel.ipdatafone.net", "Belgrade", "RS"),
+            Triple("es-mad.ipdatafone.net", "Madrid", "ES"),
+            Triple("se-sto.ipdatafone.net", "Stockholm", "SE"),
+            Triple("kr-seo.ipdatafone.net", "Seoul", "KR"),
+            Triple("tw-tai2.ipdatafone.net", "Taipei", "TW"),
+            Triple("th-ban.ipdatafone.net", "Bangkok", "TH"),
+            Triple("tr-ist.ipdatafone.net", "Istanbul", "TR"),
+            Triple("ae-dub.ipdatafone.net", "Dubai", "AE"),
+            Triple("us-atl.ipdatafone.net", "Atlanta", "US"),
+            Triple("us-buf.ipdatafone.net", "Buffalo", "US"),
+            Triple("us-chi.ipdatafone.net", "Chicago", "US"),
+            Triple("us-den.ipdatafone.net", "Denver", "US"),
+            Triple("us-mia.ipdatafone.net", "Miami", "US"),
+            Triple("us-nyc.ipdatafone.net", "New York", "US"),
+            Triple("us-sea.ipdatafone.net", "Seattle", "US"),
+            Triple("uk-lon.ipdatafone.net", "London", "GB"),
+        )
+
     private fun privateVpnExtra(base: List<ServerConfig>,
                                 username: String,
                                 password: String): List<ServerConfig> {
         val hosts = base.map { it.host }
             .filter { it.endsWith(".pvdata.host") }.distinct()
         val byHost = base.associateBy { it.host }
-        return hosts.flatMap { host ->
+        val openConnect = PRIVATEVPN_OPENCONNECT.map {
+                (host, city, cc) ->
+            ServerConfig(
+                id = "privatevpn-openconnect-tcp-$host-443",
+                name = city,
+                protocol = Protocol.OPENCONNECT, host = host,
+                port = 443, group = "PrivateVPN",
+                city = city, countryCode = cc,
+                params = mapOf("provider_id" to "privatevpn",
+                    "username" to username,
+                    "password" to password))
+        }
+        return openConnect + hosts.flatMap { host ->
             val label = host.removeSuffix(".pvdata.host")
             val cc = byHost[host]?.countryCode ?: ""
             val city = byHost[host]?.city ?: label

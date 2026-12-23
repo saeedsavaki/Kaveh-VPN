@@ -82,6 +82,10 @@ class TunnelixOpenVpnClient(
         // 5x per remote — account-lockout fuel.
         var authFailures = 0
         var credentialSubmissions = 0
+        // An OTP is single-use: one submission total across
+        // every remote/timeout/retry, or it burns.
+        val otpSingleUse = profile.staticChallenge &&
+            cfg.otp.isNotBlank()
         var toggled = false
         remotes@ for (r in profile.remotes) {
             var attempt = 1
@@ -95,6 +99,8 @@ class TunnelixOpenVpnClient(
                 // is not capped.
                 if (sendCredentials && authFailures > 0 &&
                     credentialSubmissions >= MAX_AUTH_SUBMISSIONS)
+                    break@remotes
+                if (otpSingleUse && credentialSubmissions >= 1)
                     break@remotes
                 if (sendCredentials) credentialSubmissions++
                 val s = Session(r)
@@ -339,6 +345,36 @@ class TunnelixOpenVpnClient(
         private val outHmac: ByteArray, private val inHmac: ByteArray, private val outKey: ByteArray?, private val inKey: ByteArray?,
     ) {
         private var pid = 0
+        // Inbound anti-replay window over packet-id:
+        // tls-auth/crypt promise it, but pid/timestamp
+        // were read and never checked, so a captured
+        // control packet could be replayed to reset the
+        // session. Retransmits get fresh pids (wrap is
+        // called per send), so a window is safe.
+        private var inPidHighest = 0L
+        private var inPidBitmap = 0L
+        @Synchronized private fun pidAcceptable(
+                inPid: Long): Boolean {
+            if (inPid <= 0) return false
+            if (inPid > inPidHighest) {
+                val shift = inPid - inPidHighest
+                inPidBitmap = if (shift >= 64) 1L
+                    else (inPidBitmap shl shift.toInt()) or 1L
+                inPidHighest = inPid
+                return true
+            }
+            val back = inPidHighest - inPid
+            if (back >= 64) return false
+            val bit = 1L shl back.toInt()
+            if (inPidBitmap and bit != 0L) return false
+            inPidBitmap = inPidBitmap or bit
+            return true
+        }
+        private fun pidOf(pt: ByteArray): Long =
+            ((pt[0].toLong() and 0xff) shl 24) or
+                ((pt[1].toLong() and 0xff) shl 16) or
+                ((pt[2].toLong() and 0xff) shl 8) or
+                (pt[3].toLong() and 0xff)
         private fun mac(key: ByteArray, vararg parts: ByteArray): ByteArray {
             val m = Mac.getInstance(alg); m.init(SecretKeySpec(key, alg)); parts.forEach { m.update(it) }; return m.doFinal()
         }
@@ -368,11 +404,15 @@ class TunnelixOpenVpnClient(
                 val hdr = p.copyOfRange(0, 9)
                 return if (!crypt) {
                     val h = p.copyOfRange(9, 9 + hlen); val pt = p.copyOfRange(9 + hlen, 17 + hlen); val rest = p.copyOfRange(17 + hlen, p.size)
-                    if (!MessageDigest.isEqual(h, mac(inHmac, pt, hdr, rest))) null else hdr + rest
+                    if (!MessageDigest.isEqual(h, mac(inHmac, pt, hdr, rest))) null
+                    else if (!pidAcceptable(pidOf(pt))) null
+                    else hdr + rest
                 } else {
                     val pt = p.copyOfRange(9, 17); val tag = p.copyOfRange(17, 49); val ct = p.copyOfRange(49, p.size)
                     val rest = ctr(inKey!!, tag, ct)
-                    if (!MessageDigest.isEqual(tag, mac(inHmac, hdr, pt, rest))) null else hdr + rest
+                    if (!MessageDigest.isEqual(tag, mac(inHmac, hdr, pt, rest))) null
+                    else if (!pidAcceptable(pidOf(pt))) null
+                    else hdr + rest
                 }
             } catch (_: Exception) { return null }
         }
@@ -630,15 +670,28 @@ class TunnelixOpenVpnClient(
         /** Ciphers this session may use: the profile's explicit
          *  data-ciphers list when restricted, else everything
          *  supported (NCP negotiation as before). */
-        private fun advertisedCiphers(): List<String> =
+        private fun advertisedCiphers(): List<String> {
             if (profile.dataCiphersRestricted)
-                profile.dataCiphers.filter { it in ciphersAvailable() }
-            else (profile.dataCiphers + ciphersAvailable())
-                .distinct().filter { it in ciphersAvailable() }
+                return profile.dataCiphers
+                    .filter { it in ciphersAvailable() }
+            // Default advertisement is AEAD-only: offering
+            // CBC let a server downgrade a GCM profile to
+            // AES-128-CBC. CBC is offered only when the
+            // profile itself asks for it.
+            val profileWantsCbc =
+                profile.cipher.endsWith("CBC") ||
+                    profile.dataCiphers.any {
+                        it.endsWith("CBC") }
+            return (profile.dataCiphers + ciphersAvailable())
+                .distinct()
+                .filter { it in ciphersAvailable() }
+                .filter { profileWantsCbc ||
+                    !it.endsWith("CBC") }
+        }
         @Volatile private var compression: String? = profile.compression
         private var peerId = -1
-        private var pingSec = profile.pingSec?.coerceIn(1, 120) ?: 10
-        private var pingRestartSec = profile.pingRestartSec?.coerceIn(10, 600) ?: 60
+        private var pingSec = profile.pingSec?.let { if (it == 0) 0 else it.coerceIn(1, 120) } ?: 10
+        private var pingRestartSec = profile.pingRestartSec?.let { if (it == 0) 0 else it.coerceIn(10, 600) } ?: 60
         private var renegSec = profile.renegSec?.coerceIn(0, 86400) ?: 3600 // 0 = disabled, honoured
         @Volatile private var lastRx = System.currentTimeMillis()
         @Volatile private var lastTx = System.currentTimeMillis()
@@ -743,6 +796,12 @@ class TunnelixOpenVpnClient(
         }
 
         private fun httpConnect(s: Socket) {
+            // Host goes raw into the CONNECT request line:
+            // a profile host with spaces/CTL would inject
+            // extra request lines into the proxy request.
+            require(remote.host.none {
+                it.isWhitespace() || it.code < 0x20 ||
+                    it.code == 0x7f }) { "bad remote host" }
             val target = (if (remote.host.contains(':')) "[${remote.host}]" else remote.host) + ":${remote.port}"
             val sb = StringBuilder("CONNECT $target HTTP/1.1\r\nHost: $target\r\nUser-Agent: Tunnelix\r\n")
             if (cfg.proxyUser.isNotEmpty()) sb.append("Proxy-Authorization: Basic ").append(base64("${cfg.proxyUser}:${cfg.proxyPass}".toByteArray())).append("\r\n")
@@ -945,6 +1004,10 @@ class TunnelixOpenVpnClient(
             val sid = p.copyOfRange(1, 9)
             if (remoteSid == null) {
                 if (op != P_HARD_RESET_SERVER_V2 && op != P_HARD_RESET_SERVER_V1) return
+                // Same validation as probe: a spoofed
+                // hard-reset must not lock remoteSid and
+                // make the real server's packets mismatch.
+                if (!probeReplyOk(p, localSid)) return
                 remoteSid = sid
                 log.i("OpenVPN: server answered (${System.currentTimeMillis() - keyHandshakeStart} ms); starting TLS")
             } else if (!sid.contentEquals(remoteSid!!)) return
@@ -1038,6 +1101,7 @@ class TunnelixOpenVpnClient(
             val supported = e.supportedProtocols.toSet()
             var wanted = cfg.sslVersion.javaNames.filter { it in supported }
             if (profile.tlsVersionMin == "1.2") wanted = wanted.filter { it != "TLSv1" && it != "TLSv1.1" }
+            if (profile.tlsVersionMin == "1.3") wanted = wanted.filter { it == "TLSv1.3" }
             if (wanted.isNotEmpty()) e.enabledProtocols = wanted.toTypedArray()
             if (sni != null && !isIpLiteral(sni)) { val prm = e.sslParameters; prm.serverNames = listOf(SNIHostName(sni)); e.sslParameters = prm }
             val t = TlsPump(e)
@@ -1109,7 +1173,10 @@ class TunnelixOpenVpnClient(
             if (sendCredentials) {
                 val pass = profile.inlinePass ?: cfg.password
                 // Kaveh: static-challenge SCRV1 password+OTP shape.
-                val wirePass = if (profile.staticChallenge && cfg.otp.isNotBlank())
+                // Renegotiation (ks.id > 0) must not replay
+                // the single-use OTP; password only.
+                val wirePass = if (ks.id == 0 &&
+                    profile.staticChallenge && cfg.otp.isNotBlank())
                     "SCRV1:" + TunnelixB64.encode(pass.toByteArray(Charsets.UTF_8)) +
                         ":" + TunnelixB64.encode(cfg.otp.toByteArray(Charsets.UTF_8))
                     else pass
@@ -1271,8 +1338,8 @@ class TunnelixOpenVpnClient(
                     }
                     "auth" -> a.getOrNull(1)?.uppercase()
                         ?.let { pushedAuth = it }
-                    "ping" -> pingSec = a.getOrNull(1)?.toIntOrNull()?.coerceIn(1, 120) ?: pingSec
-                    "ping-restart" -> pingRestartSec = a.getOrNull(1)?.toIntOrNull()?.coerceIn(10, 600) ?: pingRestartSec
+                    "ping" -> pingSec = a.getOrNull(1)?.toIntOrNull()?.let { if (it == 0) 0 else it.coerceIn(1, 120) } ?: pingSec
+                    "ping-restart" -> pingRestartSec = a.getOrNull(1)?.toIntOrNull()?.let { if (it == 0) 0 else it.coerceIn(10, 600) } ?: pingRestartSec
                     "tun-mtu" -> tunMtu = a.getOrNull(1)?.toIntOrNull() ?: tunMtu
                     "comp-lzo" -> compression = "lzo"
                     "compress" -> compression = a.getOrNull(1)?.lowercase() ?: "stub"
@@ -1285,7 +1352,19 @@ class TunnelixOpenVpnClient(
             // bringing up a tunnel whose data channel can never
             // authenticate. auth none with AEAD is legitimate.
             if (pushedAuth != null) {
+                val authRank = mapOf("MD5" to 1, "SHA1" to 2,
+                    "SHA224" to 3, "SHA256" to 4,
+                    "SHA384" to 5, "SHA512" to 6)
                 when {
+                    // No downgrade below the profile's auth.
+                    pushedAuth in TunnelixOvpnProfile.SUPPORTED_AUTH &&
+                        (authRank[pushedAuth] ?: 0) <
+                        (authRank[profile.auth] ?: 0) -> {
+                        fail("OpenVPN: server pushed weaker " +
+                            "auth $pushedAuth than profile " +
+                            profile.auth)
+                        return
+                    }
                     pushedAuth in TunnelixOvpnProfile.SUPPORTED_AUTH ->
                         auth = pushedAuth!!
                     pushedAuth == "NONE" &&
@@ -1408,8 +1487,12 @@ class TunnelixOpenVpnClient(
                 keys.remove(id)
             }
             if (!established) return
-            if (now - lastTx >= pingSec * 1000L) sendPing()
-            if (now - lastRx > pingRestartSec * 1000L) { fail("Server is not responding (no data for ${(now - lastRx) / 1000}s)"); return }
+            if (pingSec > 0 && now - lastTx >= pingSec * 1000L) sendPing()
+            if (pingRestartSec > 0 && now - lastRx > pingRestartSec * 1000L) { fail("Server is not responding (no data for ${(now - lastRx) / 1000}s)"); return }
+            // ping-restart 0 (Nord) + half-open TCP used to
+            // hang forever; absolute silence cap still ends
+            // a dead session honestly.
+            if (pingRestartSec == 0 && now - lastRx > 600_000L) { fail("Server is not responding (no data for ${(now - lastRx) / 1000}s)"); return }
             previous?.let { if (now - (current?.createdAt ?: now) > 60000) previous = null }
             // Packet-id exhaustion forces renegotiation even
             // when reneg-sec is 0 / far away: wrapping the

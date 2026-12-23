@@ -57,6 +57,10 @@ object XrayConfigBuilder {
                 ?.ifEmpty { null }
                 ?: listOf("1.1.1.1", "2606:4700:4700::1111"),
             profile = p.nb("profile") ?: "cloudflare",
+            path = p.nb("masque_path")
+                ?: MasqueConfig.CONNECT_IP_PATH,
+            authority = p.nb("masque_authority")
+                ?: MasqueConfig.DEFAULT_AUTHORITY,
         )
     }
 
@@ -77,7 +81,7 @@ object XrayConfigBuilder {
      *  rejects them in a chain with a Persian reason). */
     internal fun ServerConfig.toChainNode(): ChainNode =
         ChainNode(
-            id = id,
+            id = key,
             protocol = runCatching {
                 ChainProtocol.valueOf(protocol.name)
             }.getOrDefault(ChainProtocol.UNKNOWN),
@@ -385,17 +389,29 @@ object XrayConfigBuilder {
      *  dns-out + tcp:// upstream through SS answers.
      *  Plain IP stays as second server (UDP fallback for
      *  servers that do relay UDP). */
-    internal fun dnsUpstreams(dnsServer: String): List<String> =
+    internal fun dnsUpstreams(dnsServer: String,
+                              dohOnly: Boolean = false):
+            List<String> =
         // Resolver group (LxBox DNS-group behaviour,
         // reimplemented): every resolver the user listed
         // contributes its DoH/TCP primary + plain fallback,
         // in the user's order; Xray falls through the list
         // when one resolver is dead or filtered.
         DnsGroup.parse(dnsServer).flatMap { ip ->
-            val primary = if (ip in DOH_IPS)
-                "https://$ip/dns-query"
-            else if (':' in ip) "tcp://[$ip]" else "tcp://$ip"
-            listOf(primary, ip)
+            // dohOnly: upstream rides direct (WG split), so
+            // plaintext DNS would leak every domain to the
+            // ISP. Encrypted DoH only, no plain fallback.
+            if (dohOnly) {
+                if (ip in DOH_IPS)
+                    listOf("https://$ip/dns-query")
+                else listOf("https://1.1.1.1/dns-query")
+            } else {
+                val primary = if (ip in DOH_IPS)
+                    "https://$ip/dns-query"
+                else if (':' in ip) "tcp://[$ip]"
+                else "tcp://$ip"
+                listOf(primary, ip)
+            }
         }.distinct()
 
     private val DOH_IPS = setOf(
@@ -471,7 +487,8 @@ object XrayConfigBuilder {
     private fun dnsJson(dnsServer: String, ipv6: Boolean,
                         extraServers: List<String> = emptyList(),
                         iranDirect: Boolean = false,
-                        happ: HappCompiled? = null):
+                        happ: HappCompiled? = null,
+                        dohOnly: Boolean = false):
             String {
         // Iranian domains resolve DIRECT via DoH (not the
         // proxy upstream, not the ISP resolver): the answer
@@ -488,8 +505,9 @@ object XrayConfigBuilder {
         val happServers = happ?.dnsServersJson.orEmpty()
             .joinToString("") { "$it," }
         val servers = iran + happServers +
-            (dnsUpstreams(dnsServer) +
-                extraServers.flatMap { dnsUpstreams(it) })
+            (dnsUpstreams(dnsServer, dohOnly) +
+                extraServers.flatMap {
+                    dnsUpstreams(it, dohOnly) })
             .distinct()
             .joinToString(",") { "\"${esc(it)}\"" }
         // queryStrategy UseIPv4 while IPv6 is off: AAAA
@@ -606,7 +624,9 @@ object XrayConfigBuilder {
               ipv6: Boolean = false,
               proxyMode: Boolean = false,
               masqueLeg: MasqueVHttp? = null,
-              happ: HappCompiled? = null): String {
+              happ: HappCompiled? = null,
+              healthUser: String = "",
+              healthPass: String = ""): String {
         // Proxy chain: main outbound dials through the chain
         // outbound (dialerProxy). Fragment, if it applies,
         // goes on the outermost hop that speaks TLS.
@@ -648,6 +668,10 @@ object XrayConfigBuilder {
         val wgSplit = wgSplitAllowed(config)
         val dnsUpstreamTag = dnsModuleTag(config, dnsServer)
         val rules = mutableListOf<String>()
+        // Health inbound always proves the proxy outbound
+        // itself (no split/geo/sharing interference).
+        rules += "{\"type\": \"field\", \"inboundTag\": " +
+            "[\"health\"], \"outboundTag\": \"proxy\"}"
         if (iranDirectEff) rules +=
             "{\"type\": \"field\", \"inboundTag\": " +
                 "[\"dns-ir\"], \"outboundTag\": \"direct\"}"
@@ -689,7 +713,15 @@ object XrayConfigBuilder {
                 "[\"geosite:category-ir\"], " +
                 "\"outboundTag\": \"direct\"}"
             rules += "{\"type\": \"field\", \"ip\": " +
-                "[\"geoip:ir\", \"geoip:private\"], " +
+                "[\"geoip:ir\"], " +
+                "\"outboundTag\": \"direct\"}"
+            // Private/LAN direct ONLY from the TUN: via
+            // the loopback/LAN SOCKS inbound any app (or
+            // LAN device with sharing creds) could reach
+            // the home network through Kaveh.
+            if (!proxyMode) rules +=
+                "{\"type\": \"field\", \"inboundTag\": " +
+                "[\"tun\"], \"ip\": [\"geoip:private\"], " +
                 "\"outboundTag\": \"direct\"}"
         }
         if (wgSplit != null)
@@ -744,13 +776,20 @@ object XrayConfigBuilder {
           "dns": ${dnsJson(
               wgDnsServers(config).firstOrNull() ?: dnsServer,
               ipv6, wgDnsServers(config).drop(1),
-              iranDirectEff, happ)},
+              iranDirectEff, happ,
+              dohOnly = dnsUpstreamTag == "direct")},
           "inbounds": [
             {"tag": "socks", "port": $socksPort,
              "listen": "${if (shareOnLan) "0.0.0.0" else "127.0.0.1"}",
              "protocol": "socks",
              "settings": {"udp": true$shareAuthJson},
-             "sniffing": $sniffingJson}${if (proxyMode) "" else """,
+             "sniffing": $sniffingJson},
+            {"tag": "health", "port": 10809,
+             "listen": "127.0.0.1", "protocol": "socks",
+             "settings": {"udp": false${if (healthUser.isNotBlank() && healthPass.isNotBlank())
+                 ", \"auth\": \"password\", \"accounts\": " +
+                 "[{\"user\": \"${esc(healthUser)}\", " +
+                 "\"pass\": \"${esc(healthPass)}\"}]" else ""}}}${if (proxyMode) "" else """,
             {"tag": "tun", "protocol": "tun",
              "settings": {"name": "kaveh-tun",
                "mtu": ${wgMtu(config)?.let { minOf(1400, it) }
@@ -812,7 +851,9 @@ object XrayConfigBuilder {
           "log": {"loglevel": "warning", "access": "none"},
           "dns": ${dnsJson(
               wgDnsServers(config).firstOrNull() ?: dnsServer,
-              ipv6, wgDnsServers(config).drop(1))},
+              ipv6, wgDnsServers(config).drop(1),
+              dohOnly = dnsModuleTag(config, dnsServer) ==
+                  "direct")},
           "routing": {"domainStrategy": "IPIfNonMatch",
             "rules": [
               {"type": "field", "inboundTag": ["dns-module"],
@@ -1051,6 +1092,18 @@ object XrayConfigBuilder {
                     throw IllegalArgumentException(
                         "پین گواهی (pinSHA256) این کانفیگ " +
                             "معتبر نیست؛ وصل نمی‌شه.")
+                if (p.nb("insecure")?.lowercase() in
+                        setOf("1", "true", "yes") &&
+                    pins.isEmpty() && p.nb("vcn") == null)
+                    // Not a hard reject: many links carry
+                    // insecure=1 habitually with a VALID
+                    // cert and work. But never silent: if
+                    // the cert is self-signed this is why
+                    // it dies, and the log must say so.
+                    AppLog.add("این کانفیگ insecure=1 داره " +
+                        "ولی هسته جدید بدون بررسی گواهی " +
+                        "وصل نمی‌شه و پین هم نداره؛ گواهی " +
+                        "سرور بررسی می‌شه")
                 val pinJson = if (pins.isNotEmpty())
                     """"pinnedPeerCertSha256": """ +
                         """"${pins.joinToString(",")}", """
