@@ -94,6 +94,21 @@ object Cidr {
         return (addr and mask) to prefix
     }
 
+    /** Exact minimal CIDR decomposition of the inclusive
+     *  IPv4 range [start, end] (unsigned longs), or null
+     *  when the range is invalid (start > end or outside
+     *  0..2^32-1) — callers must fail closed on null
+     *  instead of approximating a larger CIDR, which for
+     *  an exclude range silently routes the extra
+     *  addresses outside the tunnel. */
+    internal fun rangeToCidrs4(start: Long, end: Long):
+            List<String>? {
+        if (start < 0 || end > 0xffffffffL || start > end)
+            return null
+        return decompose4(start, end)
+            .map { format(it.first, it.second) }
+    }
+
     internal fun format(addr: Long, prefix: Int): String {
         val ip = (3 downTo 0).joinToString(".") {
             ((addr shr (8 * it)) and 0xff).toString()

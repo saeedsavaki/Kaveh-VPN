@@ -413,13 +413,22 @@ class SsObfsTlsRelay(
      *  port when the test ends). Wait for the fixed port to
      *  free instead; throw if it never does. */
     fun startExact(port: Int = SsPlugin.RELAY_PORT,
-                   waitMs: Long = 15_000): Int {
+                   waitMs: Long = 15_000,
+                   cancelled: () -> Boolean = { false }): Int {
         val deadline = System.currentTimeMillis() + waitMs
         while (true) {
+            if (cancelled())
+                throw java.io.IOException("cancelled")
             val ss = ServerSocket()
             ss.reuseAddress = true
             try {
                 ss.bind(InetSocketAddress("127.0.0.1", port))
+                // STOP may have landed while bind ran: never
+                // register/accept for a dead generation.
+                if (cancelled()) {
+                    try { ss.close() } catch (_: Exception) {}
+                    throw java.io.IOException("cancelled")
+                }
                 return startAccepting(ss)
             } catch (e: java.net.BindException) {
                 try { ss.close() } catch (ignored: Exception) { }

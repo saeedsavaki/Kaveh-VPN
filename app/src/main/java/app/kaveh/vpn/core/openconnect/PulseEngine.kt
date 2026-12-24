@@ -1,5 +1,7 @@
 package app.kaveh.vpn.core.openconnect
 
+import app.kaveh.vpn.core.Cidr
+
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.EOFException
@@ -1234,21 +1236,30 @@ internal object PulseWire {
                 val routeType = u32(pkt, off)
                 val start = pkt.copyOfRange(off + 8, off + 12)
                 val end = pkt.copyOfRange(off + 12, off + 16)
-                val mask = ByteArray(4) { i ->
-                    (255 xor ((start[i].toInt() and 0xff) xor (end[i].toInt() and 0xff))).toByte()
-                }
-                val prefix = mask.sumOf { Integer.bitCount(it.toInt() and 0xff) }
-                val network = ByteArray(4) { i -> (start[i].toInt() and mask[i].toInt()).toByte() }
-                val expectEnd = ByteArray(4) { i ->
-                    (network[i].toInt() or (mask[i].toInt().inv() and 0xff)).toByte()
-                }
-                if (!expectEnd.contentEquals(end)) {
-                    warnings += "بازه مسیریابی ${ipv4(start, 0)} تا ${ipv4(end, 0)} CIDR نیست و تقریبی شد"
-                }
-                val cidr = "${ipv4(network, 0)}/$prefix"
+                // Exact CIDR decomposition of the range.
+                // The old mask approximation widened a
+                // non-CIDR exclude range to a larger CIDR,
+                // routing addresses the server never
+                // excluded outside the tunnel (leak). An
+                // invalid range (start > end) fails closed:
+                // connecting with guessed routes is worse
+                // than not connecting.
+                fun u32addr(b: ByteArray): Long =
+                    b.fold(0L) { acc, x ->
+                        (acc shl 8) or (x.toInt() and 0xff).toLong()
+                    }
                 when (routeType) {
-                    0x07000010L -> includes += cidr
-                    0xf1000010L -> excludes += cidr
+                    0x07000010L, 0xf1000010L -> {
+                        val cidrs = Cidr.rangeToCidrs4(
+                            u32addr(start), u32addr(end))
+                            ?: throw OcException(
+                                "بازه مسیریابی Pulse نامعتبر است " +
+                                    "(${ipv4(start, 0)} تا ${ipv4(end, 0)})؛ " +
+                                    "برای جلوگیری از نشت ترافیک اتصال متوقف شد")
+                        if (routeType == 0x07000010L)
+                            includes += cidrs
+                        else excludes += cidrs
+                    }
                     else -> warnings += "نوع مسیر ناشناخته در تنظیمات نادیده گرفته شد (0x${routeType.toString(16)})"
                 }
                 off += 16

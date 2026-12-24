@@ -37,6 +37,11 @@ class PppSession(
      *  already authenticates the tunnel) leaves this false
      *  and keeps accepting PAP/CHAP-MD5/no-auth. */
     private val requireMsChapV2: Boolean = false,
+    /** L2TP: if the peer neither answers CCP nor starts
+     *  IPCP within this long, start IPCP anyway (CCP
+     *  retransmits continue; a late Ack still installs
+     *  MPPE send). 0 = wait for CCP settlement (SSTP). */
+    private val ccpStartIpcpAfterMs: Long = 0,
     private val log: (String) -> Unit = {},
     /** Called synchronously after PPP auth succeeds (SSTP sends its
      *  Call Connected crypto-binding message here, before IPCP). */
@@ -221,6 +226,26 @@ class PppSession(
     // reprogram our send direction (and vice versa).
     private var ccpDone = false
     private var ccpRequestSent = false
+    private var ccpRequestSentMs = 0L
+    // Data-path diagnostic counters (2026-12-24 A17:
+    // L2TP connected, zero traffic, log could not say
+    // where packets died). First packet each way logged.
+    @Volatile var ipOutPackets = 0L; private set
+    @Volatile var ipInPackets = 0L; private set
+    @Volatile var mppeOutPackets = 0L; private set
+    @Volatile var mppeInPackets = 0L; private set
+    fun dataStats(): String =
+        "ppp ipOut=$ipOutPackets ipIn=$ipInPackets " +
+            "mppeOut=$mppeOutPackets mppeIn=$mppeInPackets " +
+            "mppeSend=${mppeSend != null} " +
+            "mppeRecv=${mppeReceive != null} " +
+            "ccpDone=$ccpDone ourCcpAcked=$ourCcpAcked " +
+            "peerCcpAcked=$peerCcpAcked"
+    val isAuthenticated: Boolean get() = authenticated
+    /** LCP fully up both ways (deadline messages must name
+     *  the stage actually reached, not always auth). */
+    val isLcpDone: Boolean
+        get() = ourLcpAcked && peerLcpAcked
     private var ccpRetransmits = 0
     // Volatile: written on the pump thread (late CCP Ack
     // after IPCP-up is a supported path), read on the TUN
@@ -240,6 +265,7 @@ class PppSession(
      *  request is still legitimately outstanding. */
     private var ccpSendSettled = false
     private var droppedNonIpv4Logged = false
+    private var droppedOversizedLogged = false
 
     // IPCP state
     private var ourIpcpAcked = false
@@ -326,6 +352,15 @@ class PppSession(
             peerIpcpAcked = true
             checkIpConfig()
         }
+        if (ccpStartIpcpAfterMs > 0 && !ccpDone &&
+            ccpRequestSent && authenticated &&
+            nowMs - ccpRequestSentMs >= ccpStartIpcpAfterMs) {
+            log("CCP unanswered after " +
+                "${ccpStartIpcpAfterMs}ms; starting IPCP " +
+                "while CCP retransmits continue")
+            ccpDone = true
+            maybeStartIpcp()
+        }
         for ((stage, entry) in pending.entries.toList()) {
             val stillPending = when (stage) {
                 // Once auth completed, LCP is settled even if
@@ -383,7 +418,7 @@ class PppSession(
         sendControl(PROTO_LCP, 9, nextId(), u32(magic))
     }
 
-    fun close(reason: String = "closed") {
+    fun close(reason: String = "اتصال PPP بسته شد") {
         if (!closeOnce.compareAndSet(false, true)) return
         closed = true
         try {
@@ -415,7 +450,12 @@ class PppSession(
         for (pkt in packets) {
             val payload = u16(PROTO_IP) + pkt
             val send = mppeSend
+            if (ipOutPackets == 0L) log(
+                "first IP packet out (${pkt.size}B, " +
+                    "mppe=${send != null})")
+            ipOutPackets++
             if (send != null) {
+                mppeOutPackets++
                 transport.sendPppFrame(
                     u16(PROTO_MPPE) + send.encrypt(payload))
             } else {
@@ -430,8 +470,13 @@ class PppSession(
     private fun onFrame(raw: ByteArray, depth: Int) {
         if (closed) return
         if (raw.size > MAX_INBOUND_FRAME) {
-            log("oversized PPP frame dropped " +
-                "(${raw.size} > $MAX_INBOUND_FRAME)")
+            // Once per session: a peer flooding oversized
+            // frames otherwise floods the log per packet.
+            if (!droppedOversizedLogged) {
+                droppedOversizedLogged = true
+                log("oversized PPP frame dropped " +
+                    "(${raw.size} > $MAX_INBOUND_FRAME)")
+            }
             return
         }
         // MPPE-inside-MPPE recursion is bounded: a peer
@@ -474,6 +519,7 @@ class PppSession(
                     }
                     return
                 }
+                mppeInPackets++
                 if (plain.size >= 2) {
                     val innerProto = u16At(plain, 0)
                     val inner = plain.copyOfRange(2, plain.size)
@@ -524,6 +570,9 @@ class PppSession(
             }
             return
         }
+        if (ipInPackets == 0L) log(
+            "first IP packet in (${packet.size}B)")
+        ipInPackets++
         if (ipConfig == null) {
             if (!droppedEarlyIpLogged) {
                 droppedEarlyIpLogged = true
@@ -582,7 +631,9 @@ class PppSession(
                     if (closeOnce.compareAndSet(false, true)) {
                         closed = true
                         notifyClosedOnce(
-                            "peer restarted PPP (LCP renegotiation)")
+                            "سرور نشست PPP را از اول شروع کرد " +
+                                "(مذاکره دوباره LCP)؛ اتصال قطع " +
+                                "شد تا دوباره وصل بشه")
                     }
                     return
                 }
@@ -663,7 +714,8 @@ class PppSession(
                     return
                 }
                 if (++lcpConfigureRounds > 10) {
-                    failAuth("LCP negotiation loop"); return
+                    failAuth("مذاکره LCP با سرور به نتیجه نرسید؛ " +
+                        "سرور تنظیمات PPP را قبول نکرد"); return
                 }
                 for ((type, value) in nakOptions) {
                     if (type == 1 && value.size == 2) {
@@ -688,7 +740,8 @@ class PppSession(
                     return
                 }
                 if (++lcpConfigureRounds > 10) {
-                    failAuth("LCP negotiation loop"); return
+                    failAuth("مذاکره LCP با سرور به نتیجه نرسید؛ " +
+                        "سرور تنظیمات PPP را قبول نکرد"); return
                 }
                 val rejectedTypes = rejectOptions.map { it.first }.toSet()
                 lcpOptions = lcpOptions.filter {
@@ -700,7 +753,7 @@ class PppSession(
                 sendControl(PROTO_LCP, 6, id, ByteArray(0))
                 if (closeOnce.compareAndSet(false, true)) {
                     closed = true
-                    notifyClosedOnce("peer terminated PPP")
+                    notifyClosedOnce("سرور نشست PPP را قطع کرد")
                 }
             }
             9 -> sendControl(PROTO_LCP, 10, id, u32(magic)) // Echo-Reply
@@ -861,8 +914,8 @@ class PppSession(
         when (authProtocol) {
             null -> { // no auth requested
                 if (unsupportedAuthSeen) {
-                    failAuth("PPP authentication method not " +
-                        "supported (server wants EAP or similar)")
+                    failAuth("سرور روش احراز هویتی می‌خواد که " +
+                        "کاوه پشتیبانی نمی‌کنه (مثل EAP)")
                     return
                 }
                 authenticated = true
@@ -875,7 +928,7 @@ class PppSession(
                 val user = username.toByteArray(Charsets.UTF_8)
                 val pass = password.toByteArray(Charsets.UTF_8)
                 if (user.size > 255 || pass.size > 255) {
-                    failAuth("PAP username/password too long")
+                    failAuth("نام کاربری یا رمز PAP زیادی بلنده")
                     return
                 }
                 val payload = byteArrayOf(user.size.toByte()) + user +
@@ -906,7 +959,7 @@ class PppSession(
         }
         when (p[0].toInt() and 0xff) {
             2 -> authSucceeded(null) // Ack
-            3 -> failAuth("PAP authentication failed")
+            3 -> failAuth("لاگین PAP رد شد؛ نام کاربری یا رمز درست نیست")
         }
     }
 
@@ -1016,15 +1069,16 @@ class PppSession(
                     // bare Success lets a MITM fake the server.
                     if (sValue == null || peer == null ||
                         auth == null || nt == null) {
-                        failAuth("MS-CHAPv2 success without " +
-                            "authenticator response")
+                        failAuth("احراز هویت MS-CHAPv2 کامل " +
+                            "نشد؛ پاسخ تأیید سرور نیومد")
                         return
                     }
                     val expected = MsChapV2.authenticatorResponse(
                         password, nt, peer, auth, username)
                     if (!expected.equals(sValue, ignoreCase = true)) {
-                        failAuth("MS-CHAPv2 authenticator response " +
-                            "mismatch (possible MITM)")
+                        failAuth("پاسخ تأیید سرور در احراز " +
+                            "هویت MS-CHAPv2 درست نبود؛ اتصال " +
+                            "قطع شد")
                         return
                     }
                     val keys = nt?.let { MppeKeys(password, it) }
@@ -1034,7 +1088,7 @@ class PppSession(
             }
             4 -> if (chapResponseSent && !authenticated &&
                     id == chapChallengeId)
-                failAuth("CHAP authentication failed (wrong username/password?)")
+                failAuth("لاگین CHAP رد شد؛ نام کاربری یا رمز درست نیست")
                 else log("Unsolicited CHAP Failure ignored")
         }
     }
@@ -1071,6 +1125,8 @@ class PppSession(
         // This request governs our SEND direction only.
         val bits = byteArrayOf(0x01, 0, 0, 0x40)
         ccpRequestSent = true
+        ccpRequestSentMs = System.currentTimeMillis()
+        log("CCP Configure-Request sent (MPPE-128 stateless)")
         sendControl(PROTO_CCP, 1, nextId(), option(18, bits))
     }
 
@@ -1134,7 +1190,10 @@ class PppSession(
         }
         when (code) {
             1 -> { // peer Configure-Request: governs RECEIVE
+                log("peer CCP Configure-Request received " +
+                    "(wantMppe=$wantMppe)")
                 if (!wantMppe) {
+                    log("peer CCP rejected (MPPE off)")
                     // L2TP: IPsec already encrypts; we never
                     // send MPPE. Acking the peer's CCP would
                     // make it expect MPPE from us while we
@@ -1417,8 +1476,8 @@ class PppSession(
                 if (closeOnce.compareAndSet(false, true)) {
                     closed = true
                     notifyClosedOnce(
-                        "peer terminated IPCP (PPP network " +
-                            "layer closed)")
+                        "سرور مرحله آی‌پی (IPCP) را قطع کرد؛ " +
+                            "اتصال بسته شد")
                 }
             }
             1 -> { // peer request: ack its IP, reject unknown options
@@ -1516,7 +1575,8 @@ class PppSession(
             }
             3 -> { // Nak: adopt assigned IP/DNS
                 if (++ipcpConfigureRounds > 10) {
-                    failAuth("IPCP negotiation loop"); return
+                    failAuth("سرور در مرحله آی‌پی (IPCP) به نتیجه " +
+                        "نرسید؛ آی‌پی داده نشد"); return
                 }
                 for ((type, value) in options) {
                     if (value.size != 4) continue
@@ -1542,14 +1602,19 @@ class PppSession(
             }
             4 -> { // Reject: drop DNS options if rejected, retry IP only
                 if (++ipcpConfigureRounds > 10) {
-                    failAuth("IPCP negotiation loop"); return
+                    failAuth("سرور در مرحله آی‌پی (IPCP) به نتیجه " +
+                        "نرسید؛ آی‌پی داده نشد"); return
                 }
                 val rejected = options.map { it.first }.toSet()
                 // Permanent for the session: later Nak rounds
                 // must not re-offer rejected DNS options.
                 if (129 in rejected) { dns1 = null; dns1Rejected = true }
                 if (131 in rejected) { dns2 = null; dns2Rejected = true }
-                if (3 in rejected) { failAuth("IPCP IP option rejected"); return }
+                if (3 in rejected) {
+                    failAuth("سرور آی‌پی درخواستی را در " +
+                        "مرحله IPCP رد کرد؛ آی‌پی داده نشد")
+                    return
+                }
                 sendIpcpRequest()
             }
         }

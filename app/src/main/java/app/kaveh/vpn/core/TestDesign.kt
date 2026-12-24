@@ -992,9 +992,15 @@ object HandshakeTester {
                     if (bodyBytes != null)
                         sock.outputStream.write(bodyBytes)
                     sock.outputStream.flush()
-                    val text = readHttpAnswer(sock,
-                        attemptDeadline)
-                    val rtt = (System.nanoTime() - sentAt) /
+                    val (text, firstByteAt) =
+                        readHttpAnswer(sock, attemptDeadline)
+                    // RTT = request -> first answer byte.
+                    // The body is still read (marker/status
+                    // judgement needs it) but its transfer
+                    // time is not ping: a gateway trickling
+                    // a 16KB page used to report seconds.
+                    val rtt = ((firstByteAt
+                        ?: System.nanoTime()) - sentAt) /
                         1_000_000
                     text to rtt
                 }
@@ -1025,17 +1031,27 @@ object HandshakeTester {
      *  at 16KB total and by [attemptDeadline]. A timeout
      *  AFTER a complete head returns what arrived (the
      *  marker/status judgement runs on it) instead of
-     *  discarding a valid gateway answer. */
-    private fun readHttpAnswer(sock: Socket,
-                               attemptDeadline: Long):
-            String {
+     *  discarding a valid gateway answer. Returns the
+     *  answer text and the nanoTime of its FIRST byte
+     *  (null when nothing arrived) so ping RTT excludes
+     *  the body read. */
+    internal fun readHttpAnswer(sock: Socket,
+                                attemptDeadline: Long):
+            Pair<String, Long?> {
         val inp = java.io.BufferedInputStream(
             sock.inputStream)
         val buf = java.io.ByteArrayOutputStream()
+        var firstByteAt: Long? = null
         fun readByte(): Int {
             sock.soTimeout = remainingMs(attemptDeadline)
-            return inp.read()
+            val b = inp.read()
+            if (b >= 0 && firstByteAt == null)
+                firstByteAt = System.nanoTime()
+            return b
         }
+        fun result(): Pair<String, Long?> =
+            buf.toString(Charsets.ISO_8859_1.name()) to
+                firstByteAt
         // Head.
         var matched = 0
         val end = byteArrayOf(13, 10, 13, 10)
@@ -1051,10 +1067,10 @@ object HandshakeTester {
             }
         } catch (e: java.net.SocketTimeoutException) {
             if (buf.size() == 0) throw e
-            return buf.toString(Charsets.ISO_8859_1.name())
+            return result()
         }
         val headText = buf.toString(Charsets.ISO_8859_1.name())
-        if (!headText.contains("\r\n\r\n")) return headText
+        if (!headText.contains("\r\n\r\n")) return result()
         val headers = headText.substringBefore("\r\n\r\n")
             .lineSequence().drop(1).mapNotNull { line ->
                 val c = line.indexOf(':')
@@ -1065,7 +1081,7 @@ object HandshakeTester {
         val status = httpStatusCode(
             headText.lineSequence().firstOrNull() ?: "")
         if (status == 101 || status == 204 ||
-            status == 304) return headText
+            status == 304) return result()
         try {
             when {
                 headers["transfer-encoding"]
@@ -1075,8 +1091,7 @@ object HandshakeTester {
                         val line = StringBuilder()
                         while (true) {
                             val b = readByte()
-                            if (b < 0) return buf.toString(
-                                Charsets.ISO_8859_1.name())
+                            if (b < 0) return result()
                             if (b == 10) break
                             if (b != 13) line.append(
                                 b.toChar())
@@ -1093,8 +1108,7 @@ object HandshakeTester {
                             val chunk = ByteArray(
                                 minOf(leftChunk, 4096))
                             val n = inp.read(chunk)
-                            if (n < 0) return buf.toString(
-                                Charsets.ISO_8859_1.name())
+                            if (n < 0) return result()
                             buf.write(chunk, 0, n)
                             leftChunk -= n
                         }
@@ -1132,7 +1146,7 @@ object HandshakeTester {
         } catch (e: java.net.SocketTimeoutException) {
             // Complete head already in hand: judge it.
         }
-        return buf.toString(Charsets.ISO_8859_1.name())
+        return result()
     }
 
     /** Back-compat host/port probe (nc family shape). */

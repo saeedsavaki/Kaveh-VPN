@@ -83,22 +83,39 @@ object Md4 {
 
 object Rc4 {
     fun crypt(key: ByteArray, data: ByteArray): ByteArray {
+        val out = ByteArray(data.size)
+        cryptInto(key, data, 0, data.size,
+            IntArray(256), out, 0)
+        return out
+    }
+
+    /** [crypt] into a caller-owned output at [outOff],
+     *  reusing [scratch] (256 ints) as the S-box instead of
+     *  allocating one per packet. The scratch is fully
+     *  reinitialized here, so reuse across keys/packets is
+     *  exact; the caller must serialize use of one scratch
+     *  (MppeDirection encrypt/decrypt are @Synchronized). */
+    internal fun cryptInto(key: ByteArray, data: ByteArray,
+                           dataOff: Int, dataLen: Int,
+                           scratch: IntArray,
+                           out: ByteArray, outOff: Int) {
         require(key.isNotEmpty()) { "RC4 key must not be empty" }
-        val s = IntArray(256) { it }
+        require(scratch.size >= 256) { "RC4 scratch too small" }
+        val s = scratch
+        for (i in 0..255) s[i] = i
         var j = 0
         for (i in 0..255) {
             j = (j + s[i] + (key[i % key.size].toInt() and 0xff)) and 0xff
             val t = s[i]; s[i] = s[j]; s[j] = t
         }
         var a = 0; var b = 0
-        val out = ByteArray(data.size)
-        for (n in data.indices) {
+        for (n in 0 until dataLen) {
             a = (a + 1) and 0xff
             b = (b + s[a]) and 0xff
             val t = s[a]; s[a] = s[b]; s[b] = t
-            out[n] = (data[n].toInt() xor s[(s[a] + s[b]) and 0xff]).toByte()
+            out[outOff + n] = (data[dataOff + n].toInt() xor
+                s[(s[a] + s[b]) and 0xff]).toByte()
         }
-        return out
     }
 }
 
@@ -122,14 +139,22 @@ class Rc4State(key: ByteArray) {
 
     fun crypt(data: ByteArray): ByteArray {
         val out = ByteArray(data.size)
-        for (n in data.indices) {
+        cryptInto(data, 0, data.size, out, 0)
+        return out
+    }
+
+    /** [crypt] from a slice into a caller-owned output:
+     *  no input copy, no output allocation. */
+    internal fun cryptInto(data: ByteArray, dataOff: Int,
+                           dataLen: Int, out: ByteArray,
+                           outOff: Int) {
+        for (n in 0 until dataLen) {
             a = (a + 1) and 0xff
             b = (b + s[a]) and 0xff
             val t = s[a]; s[a] = s[b]; s[b] = t
-            out[n] = (data[n].toInt() xor
+            out[outOff + n] = (data[dataOff + n].toInt() xor
                 s[(s[a] + s[b]) and 0xff]).toByte()
         }
-        return out
     }
 }
 
@@ -318,6 +343,10 @@ class MppeDirection(
      *  peers after packet 1 and reused the same keystream
      *  under the same key for up to 256 packets. */
     private var rc4State: Rc4State? = null
+    /** Reused stateless-RC4 S-box. Safe: encrypt/decrypt
+     *  are @Synchronized on this direction, and a direction
+     *  only ever runs one way. */
+    private val rc4Scratch = IntArray(256)
     /** Stateful decrypt desync after packet loss: drop
      *  until the next flushed (A-bit) packet resyncs. */
     private var statefulDesynced = false
@@ -338,15 +367,21 @@ class MppeDirection(
         val count = (packetsDone and 0xfff).toInt()
         val flushed = stateless || packetsDone % 256L == 0L
         val header = (if (flushed) 0x8000 else 0) or 0x1000 or count
-        val cipher = if (stateless) {
-            Rc4.crypt(currentKey, payload)
+        // One allocation: header + ciphertext in place.
+        val out = ByteArray(2 + payload.size)
+        out[0] = (header shr 8).toByte()
+        out[1] = header.toByte()
+        if (stateless) {
+            Rc4.cryptInto(currentKey, payload, 0,
+                payload.size, rc4Scratch, out, 2)
         } else {
             if (flushed || rc4State == null)
                 rc4State = Rc4State(currentKey)
-            rc4State!!.crypt(payload)
+            rc4State!!.cryptInto(payload, 0, payload.size,
+                out, 2)
         }
         advanceOne()
-        return byteArrayOf((header shr 8).toByte(), header.toByte()) + cipher
+        return out
     }
 
     /** Decrypt MPPE payload (after the 0x00FD protocol field). */
@@ -411,9 +446,10 @@ class MppeDirection(
             advanceOne()
             return frame.copyOfRange(2, frame.size)
         }
-        val plain = if (stateless) {
-            Rc4.crypt(currentKey,
-                frame.copyOfRange(2, frame.size))
+        val plain = ByteArray(frame.size - 2)
+        if (stateless) {
+            Rc4.cryptInto(currentKey, frame, 2,
+                frame.size - 2, rc4Scratch, plain, 0)
         } else {
             // A flushed packet (or the first) reinitializes
             // RC4 with the current key and resyncs after
@@ -423,8 +459,8 @@ class MppeDirection(
                 rc4State = Rc4State(currentKey)
                 statefulDesynced = false
             }
-            rc4State!!.crypt(
-                frame.copyOfRange(2, frame.size))
+            rc4State!!.cryptInto(frame, 2,
+                frame.size - 2, plain, 0)
         }
         advanceOne()
         return plain

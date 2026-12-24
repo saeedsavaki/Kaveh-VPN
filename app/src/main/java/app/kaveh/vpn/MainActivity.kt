@@ -195,17 +195,21 @@ internal fun sanitizeShakeSensitivity(v: Float): Float =
 
 /** Saveable key for a server filter chip. */
 internal fun serverFilterKey(f: ServerFilter): String = when (f) {
+    ServerFilter.All -> "ALL"
     ServerFilter.OpenVpnUdp -> "OVPN_UDP"
     ServerFilter.OpenVpnTcp -> "OVPN_TCP"
+    ServerFilter.XrayFamily -> "XRAY"
     is ServerFilter.ByProtocol -> "P:" + f.protocol.name
 }
 
-/** Null for legacy "ALL"/junk keys: ServerFilters.resolve then
- *  picks the largest present protocol. No All section exists. */
+/** "ALL" = the All chip (default). Null for junk keys:
+ *  ServerFilters.resolve then defaults to All. */
 internal fun serverFilterFromKey(key: String): ServerFilter? =
     when {
+        key == "ALL" -> ServerFilter.All
         key == "OVPN_UDP" -> ServerFilter.OpenVpnUdp
         key == "OVPN_TCP" -> ServerFilter.OpenVpnTcp
+        key == "XRAY" -> ServerFilter.XrayFamily
         key.startsWith("P:") -> Protocol.entries
             .firstOrNull { it.name == key.removePrefix("P:") }
             ?.let { ServerFilter.ByProtocol(it) }
@@ -773,7 +777,7 @@ class MainActivity : ComponentActivity() {
 }
 
 private enum class Tab { HOME, SERVERS, LOG, SETTINGS }
-private enum class Screen { MAIN, ADD, MANUAL, PROVIDER, VPNGATE, QR, WARP }
+private enum class Screen { MAIN, ADD, MANUAL, PROVIDER, VPNGATE, QR, WARP, SUBS }
 
 @Composable
 fun KavehApp() {
@@ -866,6 +870,21 @@ fun KavehApp() {
     // sub. Keyed by section group.
     var subInfos by remember {
         mutableStateOf<Map<String, SubscriptionInfo>>(emptyMap()) }
+    // Bumped after sub delete/refresh so the management
+    // screen re-reads the registry.
+    var subsVersion by remember { mutableIntStateOf(0) }
+    // Per-subscription import generation: a newer import
+    // (or a delete) bumps it, so an older in-flight fetch
+    // can never overwrite the newer result or resurrect a
+    // deleted subscription.
+    val subGenerations = remember { mutableMapOf<String, Int>() }
+    fun nextSubGeneration(group: String): Int =
+        synchronized(subGenerations) {
+            val next = (subGenerations[group] ?: 0) + 1
+            subGenerations[group] = next; next }
+    fun subGenerationCurrent(group: String, gen: Int): Boolean =
+        synchronized(subGenerations) {
+            subGenerations[group] == gen }
     var deadIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     val selected = configs.firstOrNull {
         it.matchesRef(selectedId) }
@@ -989,7 +1008,8 @@ fun KavehApp() {
                 if (entries != null) {
                     val pruned = app.kaveh.vpn.core
                         .SubscriptionRegistry
-                        .pruneRemoved(entries, removed)
+                        .pruneRemoved(entries, removed,
+                            newGroups)
                     if (pruned.size != entries.size)
                         writeSubscriptionRegistry(pruned)
                 }
@@ -1011,8 +1031,10 @@ fun KavehApp() {
         saveQueue.trySend(list)
     }
     fun addConfigs(newOnes: List<ServerConfig>,
-                   replaceGroup: String? = null) {
-        if (newOnes.isEmpty()) { setStatus("کانفیگی پیدا نشد", screen); return }
+                   replaceGroup: String? = null,
+                   origin: Screen = Screen.MAIN) {
+        if (newOnes.isEmpty()) {
+            setStatus("کانفیگی پیدا نشد", origin); return }
         // Subscription re-import replaces exactly its OWN
         // group (SubscriptionSource.replace, unit tested):
         // servers that sub removed must not linger, and no
@@ -1043,8 +1065,12 @@ fun KavehApp() {
                 "${result.updated} کانفیگ به‌روز شد " +
                     "(یوزر/پسورد جدید اعمال شد)"
             else -> "همه کانفیگ‌ها از قبل بودن؛ تغییری نکرد"
-        }, Screen.MAIN)
-        screen = Screen.MAIN; tab = Tab.SERVERS
+        }, origin)
+        // Refresh from the sub manager stays there (its
+        // status line shows the result); imports from
+        // elsewhere land on Servers as before.
+        if (origin == Screen.SUBS) subsVersion++
+        else { screen = Screen.MAIN; tab = Tab.SERVERS }
     }
 
     /** WARP wizard add: merge in place (deterministic ids),
@@ -1086,6 +1112,121 @@ fun KavehApp() {
     }
     // Real traffic counters -> per-config usage on session end.
     val configsState = rememberUpdatedState(configs)
+    val autoSubRunning = remember {
+        java.util.concurrent.atomic.AtomicBoolean(false) }
+    val autoSubPending = remember {
+        java.util.concurrent.atomic.AtomicBoolean(false) }
+    /**
+     * Auto-update check: every due subscription refreshes,
+     * each replacing exactly its own section. Fetches run
+     * at most 4 parallel; applying stays sequential so
+     * saves never race. Attempts are recorded BEFORE
+     * fetching (registry backoff), so a failing sub is not
+     * refetched on every launch. Deleted/superseded while
+     * fetching = discarded, never resurrected.
+     */
+    suspend fun checkAutoSubscriptions() {
+        if (!prefs.getBoolean("auto_sub", false)) return
+        // Wait for the config load: refreshing into the
+        // empty placeholder would replace the whole store
+        // with only this sub's configs.
+        while (!configsLoaded) delay(200)
+        val entries = readSubscriptionRegistry() ?: return
+        val due = app.kaveh.vpn.core.SubscriptionRegistry
+            .due(entries, System.currentTimeMillis(),
+                prefs.getInt("auto_sub_interval_h", 6)
+                    .coerceIn(1, 168) * 3600_000L)
+        if (due.isEmpty()) return
+        writeSubscriptionRegistry(
+            app.kaveh.vpn.core.SubscriptionRegistry
+                .markAttempt(entries,
+                    due.map { it.group }.toSet(),
+                    System.currentTimeMillis()))
+        val gate = kotlinx.coroutines.sync.Semaphore(4)
+        val fetched = coroutineScope {
+            due.map { entry ->
+                async(Dispatchers.IO) {
+                    gate.acquire()
+                    try {
+                        val gen = nextSubGeneration(entry.group)
+                        // One bad sub must not kill the
+                        // whole check for the others.
+                        val pair = try {
+                            val f = fetchSubscription(entry.url)
+                            val group =
+                                subscriptionGroupName(entry.url)
+                            // Parse on IO too, not Main.
+                            f to f.body?.let {
+                                ConfigParser
+                                    .parseSubscription(it, group) }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            AppLog.add("آپدیت خودکار یه اشتراک نشد: " +
+                                CoreLogMask.mask(
+                                    e.message ?: ""))
+                            SubFetch(null, null) to null
+                        }
+                        Triple(entry, gen, pair)
+                    } finally { gate.release() }
+                }
+            }.awaitAll()
+        }
+        var current = configsState.value
+        val initialRef = current
+        for ((entry, gen, pair) in fetched) {
+            val (f, fresh) = pair
+            if (fresh.isNullOrEmpty()) continue
+            if (!subGenerationCurrent(entry.group, gen)) continue
+            // Deleted while fetching: do not resurrect.
+            if (readSubscriptionRegistry()?.none {
+                    it.group == entry.group } == true) continue
+            val group = subscriptionGroupName(entry.url)
+            SubscriptionInfoParser.parse(f.header)
+                ?.let { subInfos = subInfos + (group to it) }
+            applyHappFromSubscription(context, f.body,
+                f.routing, f.routingEnable, group)
+                ?.let { AppLog.add(CoreLogMask.mask(it)) }
+            // Latest list (user edits during the fetch
+            // included); fall back to our running list only
+            // if no recomposition reflected the previous
+            // sub's save yet.
+            val latest = configsState.value
+            val base = if (latest === initialRef &&
+                current !== initialRef) current else latest
+            val replaced = SubscriptionSource.replace(
+                base, fresh, group,
+                aliases = setOfNotNull(
+                    SubscriptionSource.legacyGroupName(entry.url)
+                        .takeIf { it != group })).configs
+            save(replaced)
+            current = replaced
+            saveSubscriptionUrl(entry.url)
+        }
+        subsVersion++
+    }
+    /** Trigger a check now (launch, toggle turned on,
+     *  interval changed). One run at a time; a trigger
+     *  during a run queues exactly one more pass. */
+    fun triggerAutoSubCheck() {
+        if (!autoSubRunning.compareAndSet(false, true)) {
+            autoSubPending.set(true); return }
+        scope.launch {
+            try {
+                do {
+                    autoSubPending.set(false)
+                    try {
+                        checkAutoSubscriptions()
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        AppLog.add("چک آپدیت خودکار نشد: " +
+                            CoreLogMask.mask(e.message ?: ""))
+                    }
+                } while (autoSubPending.get())
+            } finally { autoSubRunning.set(false) }
+        }
+    }
     // Automatic expiry (Saeid: automatic or absent): at
     // startup check every provider's ACTIVE account (where
     // the service allows it and the last check is stale),
@@ -1183,57 +1324,7 @@ fun KavehApp() {
             !AutoConnectService.start(context))
             setStatus("اتصال خودکار شروع نشد؛ " +
                 "یه بار خاموش و روشنش کن", Screen.MAIN)
-        if (prefs.getBoolean("auto_sub", false)) {
-            // Wait for the config load: refreshing into the
-            // empty placeholder would replace the whole
-            // store with only this sub's configs.
-            while (!configsLoaded) delay(200)
-            // EVERY due subscription refreshes, each
-            // replacing exactly its own section; a failed
-            // one keeps its configs and its old timestamp
-            // (retried next launch), others still update.
-            var current = configsState.value
-            val initialRef = current
-            val due = app.kaveh.vpn.core.SubscriptionRegistry
-                .due(readSubscriptionRegistry() ?: emptyList(),
-                    System.currentTimeMillis(), 6 * 3600_000L)
-            for (entry in due) {
-                val fetched = withContext(Dispatchers.IO) {
-                    fetchSubscription(entry.url)
-                }
-                val body = fetched.body ?: continue
-                // Deleted while fetching: do not resurrect.
-                if (readSubscriptionRegistry()?.none {
-                        it.group == entry.group } == true)
-                    continue
-                val group = subscriptionGroupName(entry.url)
-                val fresh = ConfigParser.parseSubscription(
-                    body, group)
-                if (fresh.isEmpty()) continue
-                SubscriptionInfoParser.parse(fetched.header)
-                    ?.let { subInfos = subInfos + (group to it) }
-                applyHappFromSubscription(context, body,
-                    fetched.routing, fetched.routingEnable,
-                    group)
-                    ?.let { AppLog.add(CoreLogMask.mask(it)) }
-                // Latest list (user edits during the fetch
-                // included); fall back to our running list
-                // only if no recomposition reflected the
-                // previous sub's save yet.
-                val latest = configsState.value
-                val base = if (latest === initialRef &&
-                    current !== initialRef) current else latest
-                val replaced = SubscriptionSource.replace(
-                    base, fresh, group,
-                    aliases = setOfNotNull(
-                        SubscriptionSource
-                            .legacyGroupName(entry.url)
-                            .takeIf { it != group })).configs
-                save(replaced)
-                current = replaced
-                saveSubscriptionUrl(entry.url)
-            }
-        }
+        triggerAutoSubCheck()
         if (prefs.getBoolean("auto_geo", false)) {
             val result = withContext(Dispatchers.IO) {
                 val dir = java.io.File(context.filesDir, "geo")
@@ -1460,6 +1551,8 @@ fun KavehApp() {
                         Screen.MAIN)
             }
         }
+        val leakToken = connectToken
+        val leakKey = cfg.key
         scope.launch {
             // Leak check only makes sense once the tunnel is up;
             // running it on a failed connect gave misleading results.
@@ -1467,10 +1560,24 @@ fun KavehApp() {
             while (!VpnState.connected &&
                 System.currentTimeMillis() < deadline) delay(500)
             if (VpnState.connected &&
-                VpnState.connectedConfigId == cfg.key)
-                leak = runLeakCheck(context,
-                    EngineRouter.engineFor(cfg.protocol) ==
-                        EngineKind.XRAY)
+                VpnState.connectedConfigId == leakKey &&
+                leakToken == connectToken) {
+                val result = runLeakCheck(context,
+                    EngineRouter.engineFor(cfg.protocol),
+                    iranDirectOrSplit =
+                        prefs.getBoolean("iran_direct", true) ||
+                        prefs.getBoolean("split_tunnel", false) ||
+                        !prefs.getStringSet("split_packages",
+                            emptySet()).isNullOrEmpty())
+                // Recheck the SAME connection after the
+                // fetch: disconnected/switched meanwhile =
+                // discard, never show the old tunnel's IP
+                // as the new one's verdict.
+                if (VpnState.connected &&
+                    VpnState.connectedConfigId == leakKey &&
+                    leakToken == connectToken)
+                    leak = result
+            }
         }
     }
 
@@ -1574,36 +1681,65 @@ fun KavehApp() {
             startConnect(cfg)
         } else setStatus("اجازه VPN داده نشد", Screen.MAIN)
     }
-    fun importSubscription(urlIn: String) {
+    fun importSubscription(urlIn: String,
+                           origin: Screen = Screen.ADD) {
         val url = urlIn.trim()
         if (url.isEmpty()) return
+        val group = subscriptionGroupName(url)
+        val gen = nextSubGeneration(group)
+        val wasRegistered = readSubscriptionRegistry()
+            ?.any { it.group == group } == true
         scope.launch {
-            val fetched = withContext(Dispatchers.IO) {
-                fetchSubscription(url)
+            // Fetch AND parse on IO: parsing a big
+            // subscription on Main froze the UI.
+            val (fetched, fresh) = try {
+                withContext(Dispatchers.IO) {
+                    val f = fetchSubscription(url)
+                    f to f.body?.let {
+                        ConfigParser.parseSubscription(it, group) }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                AppLog.add("گرفتن اشتراک نشد: " +
+                    CoreLogMask.mask(e.message ?: ""))
+                setStatus("سابسکریپشن نیومد؛ لینک یا اینترنت رو " +
+                    "چک کن (ممکنه تموم شده باشه)", origin)
+                if (origin == Screen.SUBS) subsVersion++
+                return@launch
             }
-            val body = fetched.body
-            val header = fetched.header
-            val fresh = body?.let {
-                ConfigParser.parseSubscription(it,
-                    subscriptionGroupName(url)) }
+            // A newer import/delete superseded this one:
+            // the older fetch must not overwrite it.
+            if (!subGenerationCurrent(group, gen)) return@launch
+            // Deleted while fetching (same guard as
+            // auto-update): do not resurrect it.
+            if (wasRegistered &&
+                readSubscriptionRegistry()?.none {
+                    it.group == group } == true) {
+                setStatus("اشتراک وسط به‌روزرسانی پاک شد؛ " +
+                    "دوباره اضافه‌ش نکردم", origin)
+                return@launch
+            }
             if (fresh.isNullOrEmpty()) {
                 // Failed/empty: the previously saved good URL
                 // and its configs stay exactly as they were.
+                // Status lands on the screen that asked
+                // (SUBS refresh error is visible there).
                 setStatus("سابسکریپشن نیومد؛ لینک یا اینترنت رو " +
-                    "چک کن (ممکنه تموم شده باشه)", Screen.ADD)
+                    "چک کن (ممکنه تموم شده باشه)", origin)
+                if (origin == Screen.SUBS) subsVersion++
             } else {
                 // Save the URL only after a successful fetch,
                 // so auto-update never chases a dead link the
                 // user merely tried once.
                 saveSubscriptionUrl(url)
-                SubscriptionInfoParser.parse(header)?.let {
-                    subInfos = subInfos +
-                        (subscriptionGroupName(url) to it) }
-                applyHappFromSubscription(context, body,
-                    fetched.routing, fetched.routingEnable,
-                    subscriptionGroupName(url))
+                SubscriptionInfoParser.parse(fetched.header)?.let {
+                    subInfos = subInfos + (group to it) }
+                applyHappFromSubscription(context, fetched.body,
+                    fetched.routing, fetched.routingEnable, group)
                     ?.let { AppLog.add(CoreLogMask.mask(it)) }
-                addConfigs(fresh, replaceGroup = subscriptionGroupName(url))
+                addConfigs(fresh, replaceGroup = group,
+                    origin = origin)
             }
         }
     }
@@ -1687,6 +1823,10 @@ fun KavehApp() {
      *  during a best-server sweep cancels the sweep so it
      *  cannot override the pick afterwards. */
     fun selectOnly(cfg: ServerConfig) {
+        // A manual pick cancels any pending connect
+        // (DoH-pin / MASQUE leg / deferred join) so it
+        // cannot fire afterwards and override the pick.
+        connectToken++
         if (sweepRunning) invalidateConnectTest()
         selectedId = cfg.key
         prefs.edit().putString("selected", cfg.key).apply()
@@ -1761,6 +1901,7 @@ fun KavehApp() {
         if (sweepRunning) invalidateConnectTest()
         pendingConnect = null; pendingConnectId = null
         lastConnectTapId = null
+        leak = LeakCheckResult(null, emptyList(), null, false)
         clearLocationSpoof(context)
         OpenVpnEngine.disconnect()
         KavehVpnService.startServiceCompat(context,
@@ -1768,6 +1909,33 @@ fun KavehApp() {
                 .setAction(KavehVpnService.ACTION_STOP))
         connected = false; connecting = false
         setStatus("قطع شد", Screen.MAIN)
+    }
+
+    /** Delete one subscription: its configs (canonical +
+     *  legacy group spelling) and its registry entry.
+     *  Loose/other-source configs are never touched. */
+    fun deleteSubscription(
+            entry: app.kaveh.vpn.core.SubscriptionRegistry.Entry) {
+        val groups = setOf(entry.group,
+            SubscriptionSource.legacyGroupName(entry.url))
+        // Invalidate any in-flight import/auto fetch.
+        nextSubGeneration(entry.group)
+        if (configs.any { it.group in groups &&
+                (it.key == VpnState.connectedConfigId ||
+                    it.key == VpnState.connectingConfigId) })
+            disconnect()
+        val before = configs.size
+        save(configs.filter { it.group !in groups })
+        readSubscriptionRegistry()?.let { entries ->
+            writeSubscriptionRegistry(
+                app.kaveh.vpn.core.SubscriptionRegistry
+                    .pruneRemoved(entries, groups,
+                        configs.map { it.group }.toSet())) }
+        subInfos = subInfos - entry.group
+        subsVersion++
+        setStatus("اشتراک و ${before - configs.count {
+            it.group !in groups }} کانفیگش پاک شد",
+            Screen.SUBS)
     }
 
     // Shake-to-switch: OFF by default, two gentle shakes,
@@ -1817,6 +1985,7 @@ fun KavehApp() {
                         val next = shakeConfigs
                             .filter { it.key != shakeSelectedId &&
                                 it.key != VpnState.connectedConfigId &&
+                                it.pingMs != null &&
                                 TestResultMerge.isFresh(it,
                                     System.currentTimeMillis()) }
                             .minByOrNull { it.pingMs!! }
@@ -2053,7 +2222,7 @@ fun KavehApp() {
                     "تست انجام نشد (${r.detail})؛ سرور مرده حساب نشد"
                 else -> {
                     val d = Diagnostics.diagnose(
-                        FailureKind.SERVER_NOT_ANSWERING)
+                        Diagnostics.classifyError(r.detail))
                     "${d.messageFa} ${d.fixFa}"
                 }
             }, Screen.MAIN)
@@ -2124,9 +2293,13 @@ fun KavehApp() {
                 results[cfg.key] = r
                 if (r.infraError) infraIds += cfg.key
                 val n = testedCount.incrementAndGet()
-                if (r.ok && r.ms != null) {
+                if (r.ok) {
+                    // Alive-without-ms is a fresh success
+                    // too: it can win best when nothing
+                    // numbered answered.
                     freshOkIds += cfg.key
-                    bestPing.updateAndGet { minOf(it, r.ms) }
+                    r.ms?.let { ms ->
+                        bestPing.updateAndGet { minOf(it, ms) } }
                 }
                 if (TestPlan.shouldEarlyStop(n,
                         bestPing.get()
@@ -2401,7 +2574,7 @@ fun KavehApp() {
                 Screen.MANUAL, Screen.PROVIDER, Screen.VPNGATE,
                 Screen.WARP ->
                     screen = Screen.ADD
-                Screen.ADD, Screen.QR ->
+                Screen.ADD, Screen.QR, Screen.SUBS ->
                     screen = Screen.MAIN
                 Screen.MAIN -> tab = Tab.HOME
             }
@@ -2527,6 +2700,56 @@ fun KavehApp() {
                                     testUrl = url) },
                             onNote = { setStatus(it,
                                 Screen.WARP) })
+                        Screen.SUBS -> {
+                            val entries = remember(subsVersion) {
+                                readSubscriptionRegistry()
+                                    ?: emptyList() }
+                            SubsScreen(
+                                statusMsg = statusFor(
+                                    Screen.SUBS),
+                                entries = entries,
+                                counts = configs
+                                    .groupingBy { it.group }
+                                    .eachCount(),
+                                subInfos = subInfos,
+                                autoUpdate = prefs.getBoolean(
+                                    "auto_sub", false),
+                                intervalH = prefs.getInt(
+                                    "auto_sub_interval_h", 6),
+                                onBack = {
+                                    screen = Screen.MAIN },
+                                onToggleAuto = { on ->
+                                    prefs.edit().putBoolean(
+                                        "auto_sub", on).apply()
+                                    subsVersion++
+                                    // Turning it on checks now,
+                                    // not next launch.
+                                    if (on) triggerAutoSubCheck() },
+                                onInterval = { h ->
+                                    prefs.edit().putInt(
+                                        "auto_sub_interval_h", h)
+                                        .apply()
+                                    subsVersion++
+                                    if (prefs.getBoolean(
+                                            "auto_sub", false))
+                                        triggerAutoSubCheck() },
+                                onRefresh = { entry ->
+                                    // Stay on SUBS; result and
+                                    // error show there.
+                                    importSubscription(
+                                        entry.url, Screen.SUBS) },
+                                onDelete = { entry ->
+                                    deleteSubscription(entry) },
+                                onCopy = { entry ->
+                                    val ok = copyToClipboard(
+                                        context,
+                                        "kaveh-subscription",
+                                        entry.url)
+                                    setStatus(if (ok)
+                                        "لینک اشتراک کپی شد"
+                                        else "کپی نشد",
+                                        Screen.SUBS) })
+                        }
                         Screen.QR -> Box(Modifier.fillMaxSize())
                         Screen.MAIN -> when (tb) {
                             Tab.HOME -> HomeScreen(
@@ -2686,6 +2909,8 @@ fun KavehApp() {
                                             else "", Screen.MAIN)
                                     }
                                 },
+                                onManageSubs = {
+                                    screen = Screen.SUBS },
                                 statusMsg = statusFor(Screen.MAIN))
                             Tab.LOG -> LogScreen(
                                 onRestartService = {
@@ -2956,51 +3181,131 @@ private fun fetchSubscription(url: String): SubFetch {
 }
 
 /**
- * Post-connect IP/DNS leak check: public IP echo through the tunnel,
- * DNS servers of the active (VPN) network from LinkProperties, and
- * country lookup for the exit IP. Any step failing = honest null,
- * never a guessed "no leak".
+ * Post-connect IP/DNS leak check: exit IP fetched THROUGH
+ * the tunnel, DNS servers of the VPN network, country of
+ * the exit IP. Live A17 failure 2026-12-24, two versions:
+ * the old single ipify fetch via HttpURLConnection SOCKS
+ * 10808 resolved the host locally outside the tunnel
+ * (filtered DNS), sent no auth to the sharing-protected
+ * inbound, and swallowed the exception — silent null.
+ * Now: Xray family (incl. WireGuard/MASQUE) uses the
+ * health-inbound 10809 remote-DNS path the traffic check
+ * proves; every other engine binds the socket to the VPN
+ * network explicitly. Never a direct fetch: showing the
+ * Iranian IP as "leak" would be a false alarm. Every
+ * failure lands in AppLog with host + exact reason.
  */
 private suspend fun runLeakCheck(context: Context,
-    viaSocks: Boolean): LeakCheckResult =
+    engine: EngineKind,
+    iranDirectOrSplit: Boolean = false): LeakCheckResult =
     withContext(Dispatchers.IO) {
-        try {
-            delay(3000)
-            // Xray TUN excludes our own app: a plain fetch would
-            // show the DIRECT ip and cry leak falsely. Go through
-            // the core SOCKS inbound like fullTest does.
-            val proxy = if (viaSocks)
-                java.net.Proxy(java.net.Proxy.Type.SOCKS,
-                    java.net.InetSocketAddress("127.0.0.1", 10808))
-                else java.net.Proxy.NO_PROXY
-            val conn = URL("https://api.ipify.org")
-                .openConnection(proxy) as HttpURLConnection
-            conn.connectTimeout = 8000; conn.readTimeout = 8000
-            val ip = conn.inputStream.bufferedReader().readText().trim()
-            // DNS servers actually in use on the active network.
-            val dnsServers = try {
-                val cm = context.getSystemService(
-                    ConnectivityManager::class.java)
-                val network = cm.activeNetwork
-                cm.getLinkProperties(network)?.dnsServers
-                    ?.map { it.hostAddress ?: "" }
-                    ?.filter { it.isNotBlank() } ?: emptyList()
-            } catch (e: Exception) { emptyList() }
-            // Exit-IP country (Iranian exit while VPN on = leak).
-            val iranian = try {
-                val c2 = URL("https://ipwho.is/$ip")
-                    .openConnection(proxy) as HttpURLConnection
-                c2.connectTimeout = 8000; c2.readTimeout = 8000
-                val body = c2.inputStream.bufferedReader().readText()
-                val cc = Regex(""""country_code"\s*:\s*"([A-Z]{2})"""")
-                    .find(body)?.groupValues?.get(1)
-                cc?.let { it == "IR" }
+        delay(1500)
+        val cm = context.getSystemService(
+            ConnectivityManager::class.java)
+        fun vpnNetwork(): android.net.Network? =
+            try {
+                cm.allNetworks.firstOrNull { net ->
+                    cm.getNetworkCapabilities(net)
+                        ?.hasTransport(
+                            NetworkCapabilities
+                                .TRANSPORT_VPN) == true }
             } catch (e: Exception) { null }
-            LeakCheckResult(ip, dnsServers, iranian, checked = true)
-        } catch (e: Exception) {
-            LeakCheckResult(null, emptyList(), null, checked = true)
-        }
+        val dnsServers = try {
+            vpnNetwork()?.let { net ->
+                cm.getLinkProperties(net)?.dnsServers
+                    ?.map { it.hostAddress ?: "" }
+                    ?.filter { it.isNotBlank() }
+            } ?: emptyList()
+        } catch (e: Exception) { emptyList() }
+        val fetch: (String, Int) -> LeakCheck.FetchResult =
+            { url, timeoutMs ->
+                if (engine == EngineKind.XRAY) {
+                    val (body, err) =
+                        VpnState.fetchActiveText(url, timeoutMs)
+                    LeakCheck.FetchResult(body, err)
+                } else {
+                    fetchViaVpnNetwork(::vpnNetwork, url,
+                        timeoutMs)
+                }
+            }
+        val outcome = LeakCheck.run(fetch,
+            log = { AppLog.add(it) })
+        LeakCheckResult(outcome.ip, dnsServers,
+            outcome.countryCode?.let { it == "IR" },
+            checked = true,
+            iranDirectOrSplit = iranDirectOrSplit)
     }
+
+/** HTTPS GET with the socket bound to the VPN network
+ *  (AWG/SSTP/L2TP/OpenVPN/OpenConnect TUNs: own app is
+ *  allowed in, transport sockets are protect()ed).
+ *  Hostname resolved BY the VPN network, never locally.
+ *  No VPN network = explicit error, never direct. */
+private fun fetchViaVpnNetwork(
+        vpnNetwork: () -> android.net.Network?,
+        url: String, timeoutMs: Int): LeakCheck.FetchResult {
+    val net = vpnNetwork() ?: return LeakCheck.FetchResult(
+        null, "شبکه VPN پیدا نشد")
+    var stage = "dns"
+    var raw: java.net.Socket? = null
+    return try {
+        val u = URL(url)
+        val host = u.host
+        val port = if (u.port > 0) u.port else 443
+        val path = (u.path.ifEmpty { "/" }) +
+            (u.query?.let { "?$it" } ?: "")
+        val deadline = System.currentTimeMillis() + timeoutMs
+        fun remaining(): Int = (deadline -
+            System.currentTimeMillis()).coerceIn(1L, timeoutMs.toLong()).toInt()
+        val addr = if (LeakCheck.isValidIp(host))
+            java.net.InetAddress.getByName(host)
+            else net.getAllByName(host).firstOrNull()
+                ?: throw java.io.IOException("dns empty")
+        stage = "connect"
+        val sock0 = java.net.Socket()
+        raw = sock0
+        net.bindSocket(sock0)
+        sock0.connect(java.net.InetSocketAddress(addr, port),
+            remaining())
+        stage = "tls"
+        val ssl = (javax.net.ssl.SSLSocketFactory
+            .getDefault() as javax.net.ssl.SSLSocketFactory)
+            .createSocket(sock0, host, port, true)
+            as javax.net.ssl.SSLSocket
+        val params = ssl.sslParameters
+        params.endpointIdentificationAlgorithm = "HTTPS"
+        if (host.any { it.isLetter() })
+            params.serverNames =
+                listOf(javax.net.ssl.SNIHostName(host))
+        ssl.sslParameters = params
+        ssl.soTimeout = remaining()
+        ssl.startHandshake()
+        stage = "http"
+        ssl.getOutputStream().write(
+            ("GET $path HTTP/1.1\r\nHost: $host\r\n" +
+                "User-Agent: Kaveh\r\n" +
+                "Connection: close\r\n\r\n")
+                .toByteArray(Charsets.UTF_8))
+        ssl.getOutputStream().flush()
+        val (code, body) = LeakCheck.readHttpResponse(
+            java.io.BufferedInputStream(
+                ssl.getInputStream())) {
+            ssl.soTimeout = remaining() }
+        if (code != null && code in 200..299 && body != null)
+            LeakCheck.FetchResult(body, null)
+        else LeakCheck.FetchResult(null,
+            "http: HTTP " + (code?.toString() ?: "نامشخص"))
+    } catch (e: java.net.SocketTimeoutException) {
+        LeakCheck.FetchResult(null,
+            "timeout:$stage " + (e.message ?: ""))
+    } catch (e: Exception) {
+        LeakCheck.FetchResult(null,
+            "io:$stage " +
+                (e.message ?: e.javaClass.simpleName))
+    } finally {
+        try { raw?.close() } catch (e: Exception) { }
+    }
+}
 
 @Composable
 private fun BottomBar(tab: Tab, onTab: (Tab) -> Unit) {
@@ -3065,6 +3370,16 @@ private fun HomeScreen(connected: Boolean, selected: ServerConfig?,
     }
     var homeSearch by rememberSaveable { mutableStateOf("") }
     var homeSortByPing by rememberSaveable { mutableStateOf(false) }
+    // Remembered: recomputing options/counts/sections on
+    // every recomposition rescanned thousands of configs.
+    val homeOptions = remember(configs) {
+        ServerFilters.options(configs) }
+    val homeCounts = remember(configs, homeOptions) {
+        ServerFilters.counts(configs, homeOptions) }
+    val homeSections = remember(configs, homeFilter,
+            homeSearch, homeSortByPing) {
+        ServerSections.sections(configs, homeFilter,
+            homeSearch, homeSortByPing) }
     val homeListState = androidx.compose.foundation.lazy
         .rememberLazyListState()
     val homeScope = rememberCoroutineScope()
@@ -3321,8 +3636,8 @@ private fun HomeScreen(connected: Boolean, selected: ServerConfig?,
             // it here too): protocol filter chips on top, then
             // configs grouped by subscription/provider below.
             Row(Modifier.horizontalScroll(rememberScrollState())) {
-                ServerFilters.options(configs).forEach { p ->
-                    val label = "${p.label} (${ServerFilters.count(configs, p)})"
+                homeOptions.forEach { p ->
+                    val label = "${p.label} (${homeCounts[p] ?: 0})"
                     val active = homeFilter == p
                     Text(label, color = if (active) Navy else Muted,
                         fontSize = 14.sp,
@@ -3350,9 +3665,7 @@ private fun HomeScreen(connected: Boolean, selected: ServerConfig?,
                         .clickable {
                             // item 0 = header, item 1 = servers block
                             var idx = 2; var target = -1
-                            for (section in ServerSections.sections(
-                                    configs, homeFilter, homeSearch,
-                                    homeSortByPing)) {
+                            for (section in homeSections) {
                                 idx++
                                 for (c in section.configs) {
                                     if (c.key == selectedKey) target = idx
@@ -3364,10 +3677,9 @@ private fun HomeScreen(connected: Boolean, selected: ServerConfig?,
                         }.padding(horizontal = 12.dp, vertical = 7.dp))
             }
         }
-        // One section level, by source only (Saeid 2026-12-22):
-        // chips filter, they are not sections.
-        ServerSections.sections(configs, homeFilter, homeSearch,
-            homeSortByPing).forEach { section ->
+        // All section first (Saeid 2026-12-24), then one
+        // section per source; chips filter, not sections.
+        homeSections.forEach { section ->
             val group = section.name
             val list = section.configs
             item(key = "home-group-$group") {
@@ -3375,7 +3687,8 @@ private fun HomeScreen(connected: Boolean, selected: ServerConfig?,
                     onTestAll = { onTestGroup(list, group) },
                     isTesting = testingLabel == group)
             }
-            items(list, key = { "home-" + it.group + "|" + it.id }) { cfg ->
+            items(list, key = { "home-" + group + "|" +
+                it.group + "|" + it.id }) { cfg ->
                 ConfigCard(cfg, cfg.key == selectedKey, onSelect,
                     onTestOne, onAddAmnezia, onDelete)
             }
@@ -3410,6 +3723,7 @@ private fun ServersScreen(configs: List<ServerConfig>, selectedId: String?,
                           onDeleteDead: () -> Unit = {},
                           onDedupe: () -> Unit = {},
                           onExport: () -> Unit = {},
+                          onManageSubs: () -> Unit = {},
                           statusMsg: String) {
     var confirmDeleteGroup by remember {
         mutableStateOf<Pair<String, Set<String>>?>(null) }
@@ -3429,7 +3743,15 @@ private fun ServersScreen(configs: List<ServerConfig>, selectedId: String?,
         .rememberLazyListState()
     val uiScope = rememberCoroutineScope()
     // OpenVPN UDP/TCP are separate chips: their ping tests differ.
-    val protocols = ServerFilters.options(configs)
+    // Remembered options/counts/sections (see Home).
+    val protocols = remember(configs) {
+        ServerFilters.options(configs) }
+    val chipCounts = remember(configs, protocols) {
+        ServerFilters.counts(configs, protocols) }
+    val sections = remember(configs, filter, search,
+            sortByPing) {
+        ServerSections.sections(configs, filter, search,
+            sortByPing) }
     Column(Modifier.fillMaxSize().padding(20.dp)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween) {
@@ -3442,7 +3764,7 @@ private fun ServersScreen(configs: List<ServerConfig>, selectedId: String?,
         Spacer(Modifier.height(12.dp))
         Row(Modifier.horizontalScroll(rememberScrollState())) {
             protocols.forEach { p ->
-                val label = "${p.label} (${ServerFilters.count(configs, p)})"
+                val label = "${p.label} (${chipCounts[p] ?: 0})"
                 val active = filter == p
                 Text(label, color = if (active) Navy else Muted, fontSize = 14.sp,
                     modifier = Modifier.padding(end = 8.dp)
@@ -3456,7 +3778,8 @@ private fun ServersScreen(configs: List<ServerConfig>, selectedId: String?,
         ServerSearchField(search) { search = it }
         Spacer(Modifier.height(8.dp))
         Row(Modifier.horizontalScroll(rememberScrollState())) {
-            listOf("حذف تکراری‌ها" to onDedupe,
+            listOf("مدیریت اشتراک‌ها" to onManageSubs,
+                   "حذف تکراری‌ها" to onDedupe,
                    "خروجی کلیپ‌بورد" to onExport).forEach { (label, act) ->
                 Text(label, color = Muted, fontSize = 13.sp,
                     modifier = Modifier.padding(end = 8.dp)
@@ -3477,8 +3800,7 @@ private fun ServersScreen(configs: List<ServerConfig>, selectedId: String?,
                     .background(NavyCard)
                     .clickable {
                         var idx = 0; var target = -1
-                        for (section in ServerSections.sections(
-                                configs, filter, search, sortByPing)) {
+                        for (section in sections) {
                             idx++ // section header
                             for (c in section.configs) {
                                 if (c.key == selectedId) target = idx
@@ -3490,8 +3812,8 @@ private fun ServersScreen(configs: List<ServerConfig>, selectedId: String?,
                     }.padding(horizontal = 12.dp, vertical = 7.dp))
         }
         Spacer(Modifier.height(12.dp))
-        // Chips are filters only; sections below are by source
-        // (Saeid 2026-12-22). No "All"/protocol header row.
+        // Chips are filters only; All section first, then
+        // sections by source (Saeid 2026-12-24).
         if (deadIds.isNotEmpty()) {
             Spacer(Modifier.height(8.dp))
             Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
@@ -3515,26 +3837,27 @@ private fun ServersScreen(configs: List<ServerConfig>, selectedId: String?,
         if (configs.isEmpty()) {
             Text("هنوز کانفیگی نیست. + Add رو بزن.", color = Muted)
         }
-        val shown = ServerSearch.apply(
-            ServerFilters.apply(configs, filter), search)
-        if (configs.isNotEmpty() && shown.isEmpty()) {
+        // All section holds every search match, so no
+        // sections = nothing matched the search.
+        if (configs.isNotEmpty() && sections.isEmpty()) {
             Text("چیزی پیدا نشد؛ فیلتر یا جستجو رو عوض کن.",
                 color = Muted)
         }
         LazyColumn(state = listState) {
-            ServerSections.sections(configs, filter, search,
-                    sortByPing).forEach { section ->
+            sections.forEach { section ->
                 val group = section.name
                 val list = section.configs
                 item(key = "servers-group-$group") {
                     SectionHeader(group, list.size,
                         onTestAll = { onTestGroup(list, group) },
                         isTesting = testingLabel == group,
-                        onDeleteAll = {
+                        onDeleteAll = if (group == "All") null
+                            else ({
                             confirmDeleteGroup =
-                                group to list.map { it.key }.toSet() })
+                                group to list.map { it.key }.toSet() }))
                 }
-                items(list, key = { it.group + "|" + it.id }) { cfg ->
+                items(list, key = { group + "|" + it.group +
+                    "|" + it.id }) { cfg ->
                     ConfigCard(cfg, cfg.key == selectedId, onSelect, onTestOne,
                         onAddAmnezia, onDelete)
                 }
@@ -3823,13 +4146,8 @@ private fun AddScreen(statusMsg: String = "",
     // them into the saved-instance-state bundle (persisted
     // by the system, readable after process death). Losing
     // the field on rotation is the right trade.
-    var pasteText by remember { mutableStateOf("") }
-    // Last text taken from the clipboard, so reopening Paste
-    // refreshes a stale clipboard copy but never overwrites
-    // something the user typed/edited by hand.
-    var lastClipboard by remember { mutableStateOf("") }
     var subUrl by remember { mutableStateOf("") }
-    var showPaste by rememberSaveable { mutableStateOf(false) }
+    var subUrlTruncated by remember { mutableStateOf(false) }
     var showSub by rememberSaveable { mutableStateOf(false) }
     val context = LocalContext.current
     // Several files at once (Tunnelix 2.3.1 imports multiple
@@ -3894,46 +4212,34 @@ private fun AddScreen(statusMsg: String = "",
         ScreenTitle("Add Config", onBack)
         StatusLine(statusMsg)
         // ALL options stay; never drop one when adding another.
-        AddRow("Paste link") {
-            if (!showPaste) {
-                // Fresh clipboard on every open (unless the
-                // user edited the field by hand since).
-                // Guarded read: empty/multi-item/huge clips
-                // and clipboard exceptions must not crash.
-                val rawClip = readClipboardText(context)
-                    ?.trim() ?: ""
-                val (clip, truncated) = capPasteText(rawClip)
-                if (truncated)
-                    onNote("متن کلیپ‌بورد خیلی بزرگ بود و " +
-                        "بریده شد؛ ممکنه همه کانفیگ‌ها نیان")
-                if (clip.isNotBlank() &&
-                    (pasteText.isBlank() || pasteText == lastClipboard)) {
-                    pasteText = clip
-                    lastClipboard = clip
-                }
-            }
-            showPaste = !showPaste
-        }
-        if (showPaste) {
-            OutlinedTextField(pasteText,
-                { input ->
-                    val (capped, truncated) = capPasteText(input)
-                    if (truncated && pasteText.length <
-                            MAX_PASTE_FIELD_CHARS)
-                        onNote("متن خیلی بزرگه و بریده شد؛ " +
-                            "ممکنه همه کانفیگ‌ها نیان")
-                    pasteText = capped
-                },
-                label = { Text("vless:// …") },
-                colors = glassFieldColors(),
-                modifier = Modifier.fillMaxWidth())
-            Button(onClick = { onPaste(pasteText) },
-                modifier = Modifier.fillMaxWidth()) { Text("Add") }
-        }
+        // Saeid 2026-12-24: «پیست مستقیم از کلیپ بورد
+        // بگیره مثل بقیه کلاینتا» — tapping Paste reads
+        // the clipboard and adds directly (config vs
+        // subscription detected in importPasted). No
+        // field, no second Add tap. The old flow only
+        // filled a field (empty on his A17 screenshot)
+        // and waited.
+        AddRow("Paste link") { onClipboard() }
         AddRow("Scan QR") { onQr() }
         AddRow("Subscription URL") { showSub = !showSub }
         if (showSub) {
-            OutlinedTextField(subUrl, { subUrl = it.take(4096) },
+            OutlinedTextField(subUrl, { input ->
+                // Cap 8192 (registry limit) with a visible
+                // warning, never silent truncation: a cut
+                // token would fetch the wrong subscription.
+                if (input.length > 8192) {
+                    subUrl = input.take(8192)
+                    if (!subUrlTruncated) {
+                        subUrlTruncated = true
+                        onNote("لینک خیلی طولانیه؛ فقط " +
+                            "8192 حرف اولش نگه داشته شد، " +
+                            "ممکنه ناقص باشه")
+                    }
+                } else {
+                    subUrl = input
+                    subUrlTruncated = false
+                }
+            },
                 label = { Text("https://…") }, singleLine = true,
                 colors = glassFieldColors(),
                 modifier = Modifier.fillMaxWidth())
@@ -3942,7 +4248,6 @@ private fun AddScreen(statusMsg: String = "",
         }
         AddRow("Import file (.ovpn / .conf)") { filePicker.launch(arrayOf("*/*")) }
         AddRow("Manual: L2TP / SSTP / OpenVPN") { onManual() }
-        AddRow("From clipboard") { onClipboard() }
         AddRow("Free VPN Gate servers") { onVpnGate() }
         AddRow("Username / Password VPN") { onProvider() }
         AddRow("WARP (Cloudflare)") { onWarp() }
@@ -3955,6 +4260,157 @@ private fun AddRow(text: String, onClick: () -> Unit) {
         modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp)
             .clip(RoundedCornerShape(18.dp)).background(NavyCard)
             .clickable { onClick() }.padding(20.dp))
+}
+
+
+/**
+ * Subscription management (Saeid 2026-12-24:
+ * «بخشی مدیریت سابا هم نزاشتی تا حالا»). Lists every
+ * registered subscription with config count, last
+ * update and traffic/expiry when known; refresh,
+ * delete (configs + registry entry, loose configs
+ * untouched), copy URL, auto-update toggle + interval.
+ */
+@Composable
+private fun SubsScreen(
+        statusMsg: String,
+        entries: List<app.kaveh.vpn.core
+            .SubscriptionRegistry.Entry>,
+        counts: Map<String, Int>,
+        subInfos: Map<String, SubscriptionInfo>,
+        autoUpdate: Boolean, intervalH: Int,
+        onBack: () -> Unit,
+        onToggleAuto: (Boolean) -> Unit,
+        onInterval: (Int) -> Unit,
+        onRefresh: (app.kaveh.vpn.core
+            .SubscriptionRegistry.Entry) -> Unit,
+        onDelete: (app.kaveh.vpn.core
+            .SubscriptionRegistry.Entry) -> Unit,
+        onCopy: (app.kaveh.vpn.core
+            .SubscriptionRegistry.Entry) -> Unit) {
+    var confirmDelete by remember {
+        mutableStateOf<app.kaveh.vpn.core
+            .SubscriptionRegistry.Entry?>(null) }
+    Column(Modifier.fillMaxSize()
+        .verticalScroll(rememberScrollState())
+        .padding(20.dp)) {
+        ScreenTitle("مدیریت اشتراک‌ها", onBack)
+        StatusLine(statusMsg)
+        Row(Modifier.fillMaxWidth()
+            .clip(RoundedCornerShape(18.dp))
+            .background(NavyCard).padding(16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween) {
+            Text("آپدیت خودکار اشتراک‌ها", color = Cream,
+                fontSize = 15.sp)
+            Switch(checked = autoUpdate,
+                onCheckedChange = onToggleAuto)
+        }
+        Spacer(Modifier.height(8.dp))
+        Row(Modifier.horizontalScroll(rememberScrollState())) {
+            listOf(1, 6, 12, 24).forEach { h ->
+                val active = intervalH == h
+                Text("هر $h ساعت",
+                    color = if (active) Navy else Muted,
+                    fontSize = 13.sp,
+                    modifier = Modifier.padding(end = 8.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(if (active) Gold
+                            else NavyCard)
+                        .clickable { onInterval(h) }
+                        .padding(horizontal = 12.dp,
+                            vertical = 7.dp))
+            }
+        }
+        Spacer(Modifier.height(16.dp))
+        if (entries.isEmpty())
+            Text("هنوز اشتراکی اضافه نشده", color = Muted)
+        entries.forEach { entry ->
+            val host = entry.group
+                .removePrefix("Subscription · ")
+                .substringBeforeLast(" · ")
+            // Canonical + legacy spelling: configs not
+            // yet migrated still count for this sub.
+            val legacyGroup = SubscriptionSource
+                .legacyGroupName(entry.url)
+            val count = (counts[entry.group] ?: 0) +
+                if (legacyGroup != entry.group)
+                    counts[legacyGroup] ?: 0 else 0
+            val updated = if (entry.updatedMs > 0)
+                java.text.SimpleDateFormat("MM/dd HH:mm",
+                    java.util.Locale.US).format(
+                    java.util.Date(entry.updatedMs))
+                else "نامشخص"
+            val info = subInfos[entry.group]
+            Column(Modifier.fillMaxWidth().padding(vertical = 6.dp)
+                .clip(RoundedCornerShape(18.dp))
+                .background(NavyCard)
+                .border(1.dp, Gold.copy(alpha = 0.35f),
+                    RoundedCornerShape(18.dp))
+                .padding(16.dp)) {
+                Text(host, color = Gold, fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis)
+                Text("$count کانفیگ — آخرین آپدیت: $updated",
+                    color = Muted, fontSize = 13.sp)
+                if (info != null) {
+                    val gb = { b: Long ->
+                        "%.1f".format(b / 1e9) }
+                    val days = info.daysLeft(
+                        System.currentTimeMillis() / 1000)
+                    Text("ترافیک: ${gb(info.usedBytes)} از " +
+                        "${gb(info.totalBytes)} گیگ" +
+                        if (days != Long.MAX_VALUE)
+                            " — $days روز مونده" else "",
+                        color = Muted, fontSize = 13.sp)
+                }
+                Spacer(Modifier.height(10.dp))
+                Row {
+                    listOf(
+                        "به‌روزرسانی" to { onRefresh(entry) },
+                        "کپی لینک" to { onCopy(entry) },
+                        "حذف" to { confirmDelete = entry },
+                    ).forEach { (label, act) ->
+                        Text(label,
+                            color = if (label == "حذف")
+                                Color(0xFFF87171) else Gold,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier
+                                .padding(end = 8.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(GlassInner)
+                                .border(1.dp,
+                                    Gold.copy(alpha = 0.5f),
+                                    RoundedCornerShape(10.dp))
+                                .clickable { act() }
+                                .padding(horizontal = 12.dp,
+                                    vertical = 7.dp))
+                    }
+                }
+            }
+        }
+    }
+    confirmDelete?.let { entry ->
+        AlertDialog(containerColor = Navy,
+            onDismissRequest = { confirmDelete = null },
+            title = { Text("حذف اشتراک؟") },
+            text = { Text("این اشتراک و کانفیگ‌هاش پاک " +
+                "می‌شن. کانفیگ‌های تکی و بقیه اشتراک‌ها " +
+                "دست نمی‌خورن.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    onDelete(entry); confirmDelete = null }) {
+                    Text("پاک کن",
+                        color = Color(0xFFF87171)) }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    confirmDelete = null }) {
+                    Text("نه") }
+            })
+    }
 }
 
 @Composable

@@ -124,11 +124,11 @@ class LxBoxSelectiveTest {
         val faster = cfg("fast", 150)
         assertEquals("cur", TestPlan.pickFreshBest(
             listOf(current, faster),
-            setOf("cur", "fast"), "cur")?.id)
+            setOf(current.key, faster.key), "cur")?.id)
         // Current did not answer fresh: it cannot stick.
         assertEquals("fast", TestPlan.pickFreshBest(
             listOf(current, faster),
-            setOf("fast"), "cur")?.id)
+            setOf(faster.key), "cur")?.id)
     }
 
     // --- Build gate ---

@@ -60,8 +60,13 @@ class LiveLogFix242Test {
             assertTrue(
                 "${v.name} has IPv6 DNS",
                 v.dns.none { ':' in it })
+            // Full IPv4 coverage: /0, or the def1 /1 pair
+            // (0.0.0.0/1 + 128.0.0.0/1) which together
+            // cover the same space.
             assertTrue("${v.name} misses IPv4 full route",
-                "0.0.0.0/0" in v.routes)
+                "0.0.0.0/0" in v.routes ||
+                    ("0.0.0.0/1" in v.routes &&
+                        "128.0.0.0/1" in v.routes))
         }
     }
 

@@ -40,7 +40,6 @@ import app.kaveh.vpn.core.openconnect.OcEngines
 import app.kaveh.vpn.core.openconnect.OcIpConfig
 import java.io.File
 import java.io.FileInputStream
-import java.io.FileOutputStream
 
 /**
  * Kill-switch hold decision, ONE rule for every failure path
@@ -70,6 +69,71 @@ internal object ProxyModePolicy {
     fun effectiveProxyMode(proxyPref: Boolean,
                            isXrayEngine: Boolean): Boolean =
         proxyPref && isXrayEngine
+}
+
+/** DNS fallback must be decided BEFORE the route plan is
+ *  built: adding 1.1.1.1 to the Builder after the plan
+ *  (the old WG/OpenVPN shape) gave the fallback server no
+ *  host route, so in a split tunnel its queries leaked
+ *  direct. Invalid entries are dropped here too: a list
+ *  of only-invalid DNS used to plan zero DNS routes and
+ *  then fall back unrouted. Pure, tested. */
+internal object DnsFallbackPolicy {
+    fun effective(dns: List<String>): List<String> =
+        dns.map { it.trim() }
+            .filter { TunRoutePlan.dnsRoutes(listOf(it))
+                .isNotEmpty() }
+            .distinct()
+            .ifEmpty { listOf("1.1.1.1") }
+}
+
+/** TUN pump poll-revents classification (Linux values,
+ *  inlined so it is unit-testable): POLLNVAL means the fd
+ *  was closed under the pump (TUN replaced/removed) and
+ *  the pump must reopen the current TUN, never fail the
+ *  session; POLLERR/POLLHUP without POLLIN is likewise a
+ *  dead/replaced fd, not readable data. Pure, tested. */
+internal object TunPumpPolicy {
+    const val POLLIN = 0x0001
+    const val POLLERR = 0x0008
+    const val POLLHUP = 0x0010
+    const val POLLNVAL = 0x0020
+    fun isReplacedOrDead(revents: Int): Boolean =
+        revents and POLLNVAL != 0 ||
+            (revents and (POLLERR or POLLHUP) != 0 &&
+                revents and POLLIN == 0)
+}
+
+/** Underlying-network change policy (bug 4). Pure, tested.
+ *  Score prefers validated, then non-cellular. A still-valid
+ *  old network is kept unless the candidate scores higher
+ *  (no churn on signal-strength capability updates); a lost
+ *  or unvalidated old network switches to the best present.
+ *  Only L2TP/SSTP auto-reconnect: their outer socket cannot
+ *  survive an IP change and neither engine reconnects
+ *  itself. Xray/WG/AWG dial per connection or roam (UDP),
+ *  OpenConnect nc reconnects in its run loop, OpenVPN
+ *  restarts via its own failure funnel; force-reconnecting
+ *  those on every network flap would loop and drain
+ *  battery. A minimum interval caps flap reconnects. */
+internal object NetworkChangePolicy {
+    const val MIN_RECONNECT_INTERVAL_MS = 15_000L
+    fun score(validated: Boolean, cellular: Boolean): Int =
+        (if (validated) 2 else 0) + (if (cellular) 0 else 1)
+    fun shouldSwitch(oldPresent: Boolean, oldValidated: Boolean,
+                     oldScore: Int, bestScore: Int,
+                     sameNetwork: Boolean): Boolean = when {
+        sameNetwork -> false
+        !oldPresent -> true
+        !oldValidated -> true
+        else -> bestScore > oldScore
+    }
+    fun shouldReconnect(kind: EngineKind?, connected: Boolean,
+                        proxyMode: Boolean, nowMs: Long,
+                        lastReconnectMs: Long): Boolean =
+        connected && !proxyMode &&
+            (kind == EngineKind.L2TP || kind == EngineKind.SSTP) &&
+            nowMs - lastReconnectMs >= MIN_RECONNECT_INTERVAL_MS
 }
 
 /** Foreground notification text by phase: it used to say
@@ -105,13 +169,16 @@ internal object VpnNotificationText {
  */
 class KavehVpnService : VpnService() {
 
-    private var tunFd: ParcelFileDescriptor? = null
-    private var controller: CoreController? = null
-    private var sstp: SstpClient? = null
-    private var l2tp: L2tpClient? = null
-    private var amnezia: AmneziaWgClient? = null
-    private var ssRelay: SsObfsTlsRelay? = null
-    private var openConnect: OcEngine? = null
+    // @Volatile: engine fields are written on the command /
+    // engine threads and read cross-thread (traffic check,
+    // sessionBytes, stopTunnel, closeEnginesLocked).
+    @Volatile private var tunFd: ParcelFileDescriptor? = null
+    @Volatile private var controller: CoreController? = null
+    @Volatile private var sstp: SstpClient? = null
+    @Volatile private var l2tp: L2tpClient? = null
+    @Volatile private var amnezia: AmneziaWgClient? = null
+    @Volatile private var ssRelay: SsObfsTlsRelay? = null
+    @Volatile private var openConnect: OcEngine? = null
     @Volatile private var openVpn:
         app.kaveh.vpn.core.openvpn.TunnelixOpenVpnClient? = null
     @Volatile private var running = false
@@ -120,7 +187,7 @@ class KavehVpnService : VpnService() {
     // (Saeid: second connect press stuck, VPN icon up, not
     // actually connected).
     @Volatile private var generation = 0
-    /** Guards tunFd/tunOut install, write and close as one
+    /** Guards tunFd install, write and close as one
      *  unit: writeToTun used to grab the fd, then stopTunnel
      *  closed it (and the fd number could be reused) before
      *  the write landed. */
@@ -163,6 +230,41 @@ class KavehVpnService : VpnService() {
     private val latestCommandSeq =
         java.util.concurrent.atomic.AtomicInteger(0)
     @Volatile private var sessionCommandSeq = 0
+    // Underlying (non-VPN) networks for setUnderlyingNetworks
+    // + L2TP/SSTP reconnect on network change (bug 4).
+    private val nets = java.util.concurrent.ConcurrentHashMap<
+        android.net.Network, android.net.NetworkCapabilities>()
+    @Volatile private var underlying: android.net.Network? = null
+    /** Copy of the live START intent for auto-reconnect.
+     *  Cleared on stop/failure so credentials in extras are
+     *  not retained past the session. */
+    @Volatile private var lastStart: Intent? = null
+    @Volatile private var lastAutoReconnectMs = 0L
+    private val netHandler =
+        android.os.Handler(android.os.Looper.getMainLooper())
+    private val pickNetwork = Runnable { onNetworkPick() }
+    private val netCallback =
+        object : android.net.ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(n: android.net.Network) { kick() }
+            override fun onCapabilitiesChanged(
+                    n: android.net.Network,
+                    c: android.net.NetworkCapabilities) {
+                val v = android.net.NetworkCapabilities
+                    .NET_CAPABILITY_VALIDATED
+                val old = nets.put(n, c)
+                // Signal-strength updates must not reset debounce.
+                if (old == null ||
+                    old.hasCapability(v) != c.hasCapability(v)) kick()
+            }
+            override fun onLost(n: android.net.Network) {
+                nets.remove(n)
+                kick()
+            }
+        }
+    private fun kick() {
+        netHandler.removeCallbacks(pickNetwork)
+        netHandler.postDelayed(pickNetwork, 2_000)
+    }
 
     private fun stopSelfIfLatest(seq: Int) {
         if (latestCommandSeq.get() == seq) stopSelf()
@@ -262,6 +364,7 @@ class KavehVpnService : VpnService() {
                             VpnState.phase == VpnPhase.CONNECTED,
                         blackholeHeld = killSwitchHeld)
                 stopTunnel(keepTun = holdBlackhole)
+                lastStart = Intent(intent)
                 val gen = ++generation
                 sessionReachedConnected = false
                 sessionProxyMode = proxyMode
@@ -310,9 +413,23 @@ class KavehVpnService : VpnService() {
                     EngineKind.XRAY -> {
                         // obfs-tls Shadowsocks: loopback relay
                         // must listen before the core dials it.
+                        // The bind wait (up to 16s for the fixed
+                        // port) runs OFF the service lock and
+                        // the single command thread (bug 3):
+                        // STOP queued behind it used to wait
+                        // the whole bind. Generation + cancelled
+                        // check stop a stale relay/core start.
                         val relayHost = intent
                             .getStringExtra(EXTRA_SS_RELAY_HOST)
-                        if (!relayHost.isNullOrBlank()) {
+                        val xrayJson =
+                            intent.getStringExtra(EXTRA_XRAY_JSON)
+                        if (xrayJson.isNullOrBlank()) {
+                            failSession(gen,
+                                "کانفیگ هسته ساخته نشد؛ اتصال لغو شد",
+                                wasConnected = false)
+                        } else if (relayHost.isNullOrBlank()) {
+                            startXray(intent, xrayJson, gen)
+                        } else {
                             val relay = SsObfsTlsRelay(
                                 relayHost,
                                 intent.getIntExtra(
@@ -323,30 +440,35 @@ class KavehVpnService : VpnService() {
                                 protect = { sock ->
                                     protect(sock) })
                             ssRelay = relay
-                            // Bind synchronously BEFORE the core
-                            // starts: async bind leaked a relay
-                            // after disconnect and let the core
-                            // dial a test relay on the fixed
-                            // port. Exact port, short wait.
-                            try { relay.startExact(waitMs = 16_000) }
-                            catch (e: Exception) {
-                                failSession(gen,
-                                    "رله obfs شروع نشد: " +
-                                        (e.message
-                                            ?: e.javaClass
-                                                .simpleName),
-                                    wasConnected =
-                                        sessionReachedConnected)
-                                return
+                            Thread {
+                                val err = try {
+                                    relay.startExact(waitMs = 16_000,
+                                        cancelled = {
+                                            gen != generation })
+                                    null
+                                } catch (e: Exception) { e }
+                                synchronized(this@KavehVpnService) {
+                                    if (gen != generation) {
+                                        relay.stop()
+                                        if (ssRelay === relay)
+                                            ssRelay = null
+                                    } else if (err != null) {
+                                        failSession(gen,
+                                            "رله obfs شروع نشد: " +
+                                                (err.message ?: err
+                                                    .javaClass.simpleName),
+                                            wasConnected =
+                                                sessionReachedConnected)
+                                    } else {
+                                        startXray(intent, xrayJson, gen)
+                                    }
+                                }
+                            }.apply {
+                                isDaemon = true
+                                name = "kaveh-ss-relay-bind"
+                                start()
                             }
                         }
-                        val xrayJson =
-                            intent.getStringExtra(EXTRA_XRAY_JSON)
-                        if (xrayJson.isNullOrBlank()) {
-                            failSession(gen,
-                                "کانفیگ هسته ساخته نشد؛ اتصال لغو شد",
-                                wasConnected = false)
-                        } else startXray(intent, xrayJson, gen)
                     }
                     EngineKind.SSTP -> startSstp(intent, gen)
                     EngineKind.L2TP -> startL2tp(intent, gen)
@@ -364,11 +486,88 @@ class KavehVpnService : VpnService() {
     }
 
     /** Mark the session connected (single place so the
-     *  kill-switch funnel and the notification stay truthful). */
-    private fun markConnected() {
-        sessionReachedConnected = true
-        VpnState.setConnected(true, sessionConfigId)
-        updateNotification()
+     *  kill-switch funnel and the notification stay
+     *  truthful). The generation check is INSIDE the
+     *  service lock, like the Xray startup path: a stale
+     *  PPP/AWG/OpenConnect/OpenVPN callback that raced a
+     *  stop/switch must not flip the new session to
+     *  CONNECTED. Returns false when [gen] is stale. */
+    private fun markConnected(gen: Int): Boolean =
+        synchronized(this) {
+            if (gen != generation) false
+            else {
+                sessionReachedConnected = true
+                if (!sessionProxyMode) underlying?.let {
+                    runCatching {
+                        setUnderlyingNetworks(arrayOf(it)) } }
+                VpnState.setConnected(true, sessionConfigId)
+                updateNotification()
+                true
+            }
+        }
+
+    /** Debounced underlying-network pick (bug 4). Runs on
+     *  the main handler; reconnect work is queued on the
+     *  command executor so STOP/START order is preserved.
+     *  Kill switch: handleStart holds the blackhole during
+     *  the reconnect when it is on; with it off, the TUN is
+     *  down during reconnect and traffic goes direct —
+     *  that is the user's kill-switch choice, logged. */
+    private fun onNetworkPick() {
+        fun capsScore(c: android.net.NetworkCapabilities) =
+            NetworkChangePolicy.score(
+                c.hasCapability(android.net.NetworkCapabilities
+                    .NET_CAPABILITY_VALIDATED),
+                c.hasTransport(android.net.NetworkCapabilities
+                    .TRANSPORT_CELLULAR))
+        // No network at all: keep the old one and wait.
+        val best = nets.entries.maxByOrNull { capsScore(it.value) }
+            ?: return
+        val old = underlying
+        val oldCaps = old?.let { nets[it] }
+        val oldValidated = oldCaps?.hasCapability(
+            android.net.NetworkCapabilities
+                .NET_CAPABILITY_VALIDATED) == true
+        if (!NetworkChangePolicy.shouldSwitch(
+                oldPresent = oldCaps != null,
+                oldValidated = oldValidated,
+                oldScore = oldCaps?.let { capsScore(it) } ?: -1,
+                bestScore = capsScore(best.value),
+                sameNetwork = old == best.key)) return
+        val firstPick = old == null
+        underlying = best.key
+        if (VpnState.phase != VpnPhase.CONNECTED || firstPick)
+            return
+        if (!sessionProxyMode) runCatching {
+            setUnderlyingNetworks(arrayOf(best.key)) }
+        val intent = lastStart ?: return
+        val kind = intent.getStringExtra(EXTRA_PROTOCOL)
+            ?.let { runCatching { Protocol.valueOf(it) }.getOrNull() }
+            ?.let { EngineRouter.engineFor(it) }
+        val now = System.currentTimeMillis()
+        if (!NetworkChangePolicy.shouldReconnect(
+                kind, connected = true,
+                proxyMode = sessionProxyMode, nowMs = now,
+                lastReconnectMs = lastAutoReconnectMs)) return
+        lastAutoReconnectMs = now
+        val gen = generation
+        try {
+            commandExecutor.execute {
+                synchronized(this) {
+                    if (gen != generation ||
+                        VpnState.phase != VpnPhase.CONNECTED)
+                        return@execute
+                    AppLog.add("شبکه عوض شد؛ اتصال دوباره" +
+                        if (killSwitchOn()) ""
+                        else " (kill switch خاموشه؛ حین وصل" +
+                            " دوباره ترافیک مستقیم می‌ره)")
+                    // Bypass handleStart's same-config
+                    // idempotent return.
+                    sessionConfigId = null
+                }
+                handleStart(Intent(intent), sessionCommandSeq)
+            }
+        } catch (_: Exception) { /* executor shutting down */ }
     }
 
     private fun updateNotification() {
@@ -492,7 +691,7 @@ class KavehVpnService : VpnService() {
                 synchronized(this@KavehVpnService) {
                     if (gen == generation &&
                         controller != null) {
-                        markConnected()
+                        markConnected(gen)
                         checkTraffic(gen, prefs)
                     }
                 }
@@ -668,8 +867,14 @@ class KavehVpnService : VpnService() {
                 if (gen != generation) return true
                 val ms = probe.ms ?: -1L
                 if (ms > 0) {
-                    VpnState.setTraffic(true, ms, null)
-                    VpnState.clearError()
+                    // Gen check + state write atomic: a
+                    // check-then-set race let a stale probe
+                    // clear/set the NEW session's error.
+                    synchronized(this@KavehVpnService) {
+                        if (gen != generation) return true
+                        VpnState.setTraffic(true, ms, null)
+                        VpnState.clearError()
+                    }
                     // Health inbound routes straight
                     // to the proxy outbound: this proves
                     // the OUTBOUND answered, not that
@@ -686,14 +891,17 @@ class KavehVpnService : VpnService() {
                     (probe.detail?.let { " " +
                         CoreLogMask.mask(it) } ?: ""))
             }
-            if (gen != generation) return true
             val reason = lastReason ?: "نامشخص"
-            VpnState.setTraffic(false, null, reason)
+            synchronized(this@KavehVpnService) {
+                if (gen != generation) return true
+                VpnState.setTraffic(false, null, reason)
+                if (finalAttempt)
+                    VpnState.setError("وصل شد ولی اینترنت از " +
+                        "تونل رد نمی‌شه؛ $reason")
+            }
             if (finalAttempt) {
                 AppLog.add("چک ترافیک: هسته بالا اومد ولی " +
                     "ترافیک رد نشد؛ $reason")
-                VpnState.setError("وصل شد ولی اینترنت از " +
-                    "تونل رد نمی‌شه؛ $reason")
             } else {
                 AppLog.add("چک ترافیک: هنوز ترافیک رد " +
                     "نشده؛ $reason؛ دوباره چک می‌کنم")
@@ -752,8 +960,12 @@ class KavehVpnService : VpnService() {
                     if (code == 204 || (code in 200..299 &&
                         !url.contains("generate_204"))) {
                         val ms = System.currentTimeMillis() - t0
-                        VpnState.setTraffic(true, ms, null)
-                        VpnState.clearError()
+                        synchronized(this@KavehVpnService) {
+                            if (gen != generation)
+                                return true
+                            VpnState.setTraffic(true, ms, null)
+                            VpnState.clearError()
+                        }
                         AppLog.add("چک ترافیک $label: اینترنت " +
                             "از داخل تونل رد شد (${ms}ms)")
                         return true
@@ -780,14 +992,23 @@ class KavehVpnService : VpnService() {
                 }
             }
             if (gen != generation) return true
+            AppLog.add("چک ترافیک $label diag: " +
+                "tunRead=$tunReadPackets " +
+                "tunWrite=$tunWritePackets " +
+                (l2tp?.dataStats() ?: sstp?.dataStats()
+                    ?: "no ppp client"))
             val reason = lastError?.let {
                 CoreLogMask.mask(it) } ?: "نامشخص"
-            VpnState.setTraffic(false, null, reason)
+            synchronized(this@KavehVpnService) {
+                if (gen != generation) return true
+                VpnState.setTraffic(false, null, reason)
+                if (attempt >= 3)
+                    VpnState.setError("وصل شد ولی اینترنت از " +
+                        "تونل رد نمی‌شه؛ $reason")
+            }
             if (attempt >= 3) {
                 AppLog.add("چک ترافیک $label: وصل شد ولی " +
                     "ترافیک رد نشد ($reason)")
-                VpnState.setError("وصل شد ولی اینترنت از " +
-                    "تونل رد نمی‌شه؛ $reason")
             } else {
                 AppLog.add("چک ترافیک $label: هنوز ترافیک " +
                     "رد نشده ($reason)؛ دوباره چک می‌کنم")
@@ -1044,47 +1265,107 @@ class KavehVpnService : VpnService() {
      *  Watches [tunInstallSeq]: when a renegotiation installs
      *  a replacement TUN (installTun closes the old fd), the
      *  pump reopens the NEW fd instead of dying on / reading
-     *  the replaced one. */
+     *  the replaced one. (fd, seq) are read atomically under
+     *  [tunLock]: reading them separately could pair the OLD
+     *  fd with the NEW seq, so the seq check never fired and
+     *  the pump polled a closed fd forever. POLLNVAL (fd
+     *  closed under us) is a replacement signal, not a dead
+     *  tunnel: reopen, never failSession for it. */
     private fun startTunPump(gen: Int, send: (ByteArray) -> Unit) {
         if (gen != generation) return
         running = true
         Thread {
             val buf = ByteArray(32767)
             while (running && gen == generation) {
-                val fd = synchronized(tunLock) { tunFd } ?: break
-                val seq = tunInstallSeq
+                val (fd, seq) = synchronized(tunLock) {
+                    tunFd to tunInstallSeq }
+                if (fd == null) break
                 val input = FileInputStream(fd.fileDescriptor)
+                // Android VpnService TUN fd is NON-BLOCKING:
+                // read() returns 0 when the queue is empty
+                // (ToyVpn pattern). The old `n <= 0 break`
+                // killed this reader on the first idle read
+                // — connected, TUN up, zero outbound traffic
+                // for every startTunPump engine (L2TP/SSTP/
+                // AWG/OpenVPN/OpenConnect; Xray core reads
+                // its own fd, which is why WARP worked).
+                // Poll with timeout: idle costs no CPU and
+                // generation/install changes are rechecked.
+                // Once readable, DRAIN until EAGAIN/0 before
+                // polling again: one packet per poll added a
+                // syscall round-trip (and up to a scheduler
+                // quantum) per packet under load.
+                val waitFor = android.system.StructPollfd()
+                waitFor.fd = fd.fileDescriptor
+                waitFor.events =
+                    android.system.OsConstants.POLLIN.toShort()
+                var firstLogged = false
+                var tunEof = false
                 try {
                     while (running && gen == generation &&
-                            seq == tunInstallSeq) {
-                        val n = try {
-                            input.read(buf)
+                            seq == tunInstallSeq && !tunEof) {
+                        val ready = try {
+                            android.system.Os.poll(
+                                arrayOf(waitFor), 500)
                         } catch (e: Exception) {
-                            // Brief O_NONBLOCK window from
-                            // writeToTun: not a dead tunnel.
-                            if (seq == tunInstallSeq &&
-                                gen == generation && running &&
-                                (e.message?.contains("EAGAIN") ==
-                                    true)) {
-                                Thread.sleep(2); continue
-                            }
-                            throw e
+                            if (seq != tunInstallSeq ||
+                                gen != generation || !running)
+                                break
+                            Thread.sleep(10); continue
                         }
-                        if (n <= 0) break
-                        try {
-                            send(buf.copyOf(n))
-                        } catch (e: Exception) {
-                            // One transient send failure
-                            // (EMSGSIZE/ENOBUFS, socket race)
-                            // drops this packet only; killing
-                            // the whole tunnel for it was the
-                            // bug. Persistent failure still
-                            // surfaces via dead-peer checks.
-                            if (gen != generation || !running)
+                        if (ready == 0) continue
+                        val rev = waitFor.revents.toInt()
+                        // POLLNVAL/POLLERR/POLLHUP with no
+                        // readable data: fd replaced/closed
+                        // under us. Break to the outer loop,
+                        // which reopens the current TUN (or
+                        // exits if none / generation moved).
+                        if (TunPumpPolicy
+                                .isReplacedOrDead(rev)) break
+                        // Drain loop.
+                        while (running && gen == generation &&
+                                seq == tunInstallSeq) {
+                            val n = try {
+                                input.read(buf)
+                            } catch (e: Exception) {
+                                // EAGAIN = queue drained.
+                                if (seq == tunInstallSeq &&
+                                    gen == generation &&
+                                    running &&
+                                    (e.message?.contains(
+                                        "EAGAIN") == true))
+                                    break
                                 throw e
-                            AppLog.add("send packet dropped: " +
-                                (e.message
-                                    ?: e.javaClass.simpleName))
+                            }
+                            if (n < 0) { tunEof = true; break }
+                            if (n == 0) break // drained
+                            if (!firstLogged) {
+                                firstLogged = true
+                                AppLog.add("TUN: اولین بسته " +
+                                    "خروجی خونده شد ($n بایت)")
+                            }
+                            tunReadPackets++
+                            try {
+                                send(buf.copyOf(n))
+                            } catch (e: Exception) {
+                                // One transient send failure
+                                // drops this packet only;
+                                // killing the tunnel for it
+                                // was the bug. Logged once
+                                // per generation: a dead
+                                // peer otherwise floods the
+                                // log per packet.
+                                if (gen != generation ||
+                                    !running) throw e
+                                if (sendDropLogGen != gen) {
+                                    sendDropLogGen = gen
+                                    AppLog.add(
+                                        "send packet dropped: " +
+                                        (e.message
+                                            ?: e.javaClass
+                                                .simpleName))
+                                }
+                            }
                         }
                     }
                 } catch (e: Exception) {
@@ -1110,8 +1391,13 @@ class KavehVpnService : VpnService() {
         }.apply { isDaemon = true; start() }
     }
 
-    @Volatile private var tunOut: FileOutputStream? = null
-    @Volatile private var tunOutGen: Int = -1
+    // Data-path counters: next A17 log must prove where
+    // packets die (TUN read vs engine vs TUN write).
+    @Volatile private var tunReadPackets = 0L
+    @Volatile private var tunWritePackets = 0L
+    @Volatile private var tunWriteErrorGen = -1
+    /** Generation whose first dropped send was logged. */
+    @Volatile private var sendDropLogGen = -1
 
     /** Install [fd] as the current TUN under [tunLock], only
      *  if [gen] is still current. Returns false when stale
@@ -1121,7 +1407,10 @@ class KavehVpnService : VpnService() {
      *  the pump to reopen the new fd. Installing a real TUN
      *  clears the kill-switch-held flag (the blackhole is
      *  gone); installing the blackhole itself passes
-     *  [isBlackhole] so the flag survives. */
+     *  [isBlackhole] so the flag survives. O_NONBLOCK is set
+     *  ONCE here (the TUN fd is non-blocking by default;
+     *  writeToTun used to toggle it with two fcntl syscalls
+     *  per packet and briefly flipped the pump's fd mode). */
     private fun installTun(gen: Int,
                            fd: ParcelFileDescriptor,
                            isBlackhole: Boolean = false): Boolean =
@@ -1130,10 +1419,20 @@ class KavehVpnService : VpnService() {
             else {
                 val old = tunFd
                 tunFd = fd
-                tunOut = null
-                tunOutGen = -1
                 tunInstallSeq++
                 if (!isBlackhole) killSwitchHeld = false
+                runCatching {
+                    val pfd = fd.fileDescriptor
+                    val flags = android.system.Os.fcntlInt(
+                        pfd,
+                        android.system.OsConstants.F_GETFL, 0)
+                    if (flags and android.system.OsConstants
+                            .O_NONBLOCK == 0)
+                        android.system.Os.fcntlInt(pfd,
+                            android.system.OsConstants.F_SETFL,
+                            flags or android.system
+                                .OsConstants.O_NONBLOCK)
+                }
                 if (old != null && old !== fd)
                     try { old.close() } catch (e: Exception) { }
                 true
@@ -1148,47 +1447,43 @@ class KavehVpnService : VpnService() {
                 "(${packet.size} بایت)؛ ممکنه بعضی سایت‌ها " +
                 "باز نشن")
         }
-        // Check-create-write under tunLock (no write can land
-        // on a closed/reused fd), but the write itself is
-        // NON-BLOCKING: a full TUN buffer used to block the
-        // engine thread here while holding tunLock, hanging
-        // disconnect (which needs the same lock to close).
-        // Full buffer now drops the packet, like a real
-        // interface queue. O_NONBLOCK is toggled only for
-        // the write; the pump retries on the brief EAGAIN.
+        // Check-and-write under tunLock (no write can land
+        // on a closed/reused fd), and the write itself is
+        // NON-BLOCKING (set once in installTun): a full TUN
+        // buffer drops the packet like a real interface
+        // queue instead of blocking the engine thread here
+        // while holding tunLock and hanging disconnect.
         synchronized(tunLock) {
             if (gen != generation) return
             val fd = tunFd ?: return
             try {
-                if (tunOutGen != gen || tunOut == null) {
-                    tunOut = FileOutputStream(fd.fileDescriptor)
-                    tunOutGen = gen
+                val written = android.system.Os.write(
+                    fd.fileDescriptor, packet, 0, packet.size)
+                if (written == packet.size) {
+                    tunWritePackets++
+                } else if (tunWriteErrorGen != gen) {
+                    // Partial TUN write: the remainder must
+                    // NOT be written as a second packet
+                    // (that would inject a truncated IP
+                    // packet); drop it and say so once.
+                    tunWriteErrorGen = gen
+                    AppLog.add("TUN write partial: " +
+                        "$written/${packet.size} bytes, " +
+                        "packet dropped")
                 }
-                val out = tunOut ?: return
-                val pfd = fd.fileDescriptor
-                var flags = -1
-                try {
-                    flags = android.system.Os.fcntlInt(pfd,
-                        android.system.OsConstants.F_GETFL, 0)
-                    android.system.Os.fcntlInt(pfd,
-                        android.system.OsConstants.F_SETFL,
-                        flags or
-                            android.system.OsConstants.O_NONBLOCK)
-                } catch (e: Exception) { flags = -1 }
-                try {
-                    out.write(packet)
-                } catch (e: Exception) {
-                    // EAGAIN = queue full: drop, never block.
-                    if (e.message?.contains("EAGAIN") != true)
-                        throw e
-                } finally {
-                    if (flags >= 0) try {
-                        android.system.Os.fcntlInt(pfd,
-                            android.system.OsConstants.F_SETFL,
-                            flags)
-                    } catch (e: Exception) { }
+            } catch (e: Exception) {
+                // EAGAIN = queue full: drop, never block.
+                val eagain = (e as?
+                    android.system.ErrnoException)?.errno ==
+                    android.system.OsConstants.EAGAIN ||
+                    e.message?.contains("EAGAIN") == true
+                if (!eagain && tunWriteErrorGen != gen) {
+                    tunWriteErrorGen = gen
+                    AppLog.add("TUN write failed: " +
+                        CoreLogMask.mask(e.message
+                            ?: e.javaClass.simpleName))
                 }
-            } catch (e: Exception) { }
+            }
         }
     }
 
@@ -1242,7 +1537,8 @@ class KavehVpnService : VpnService() {
                             try { fd.close() } catch (e: Exception) { }
                             throw IllegalStateException("cancelled")
                         }
-                        markConnected()
+                        if (!markConnected(gen))
+                            throw IllegalStateException("cancelled")
                     },
                     onIpPacket = { pkt ->
                         writeToTun(gen,
@@ -1324,7 +1620,8 @@ class KavehVpnService : VpnService() {
                             try { fd.close() } catch (e: Exception) { }
                             throw IllegalStateException("cancelled")
                         }
-                        markConnected()
+                        if (!markConnected(gen))
+                            throw IllegalStateException("cancelled")
                     },
                     onIpPacket = { pkt ->
                         writeToTun(gen,
@@ -1374,7 +1671,11 @@ class KavehVpnService : VpnService() {
             builder.addAddress(ip, prefix)
         // Route plan: AllowedIPs + family capture + DNS host
         // routes (split-tunnel DNS must not leak direct).
-        val plan = TunRoutePlan.amnezia(cfg.allowedIps, cfg.dns)
+        // Fallback DNS decided BEFORE the plan so 1.1.1.1
+        // gets its host route too (split leak otherwise).
+        val effectiveDns = DnsFallbackPolicy.effective(cfg.dns)
+        val plan = TunRoutePlan.amnezia(cfg.allowedIps,
+            effectiveDns)
         // ::/0 (or any v6 route) without a v6 address: add a
         // local v6 address BEFORE the routes; addRoute("::",0)
         // with no v6 address fails and v6 leaked direct.
@@ -1390,12 +1691,8 @@ class KavehVpnService : VpnService() {
             // instead of running with a partial route set.
             builder.addRoute(parts[0], parts[1].toInt())
         }
-        var dnsOk = 0
-        for (server in cfg.dns)
-            if (runCatching { builder.addDnsServer(server) }
-                    .isSuccess) dnsOk++
-        if (dnsOk == 0)
-            builder.addDnsServer("1.1.1.1")
+        for (server in effectiveDns)
+            builder.addDnsServer(server)
         applySplitTunnel(builder)
         // Outer UDP socket is protect()ed, app stays in TUN so
         // leak/speed tests measure through the tunnel.
@@ -1443,7 +1740,8 @@ class KavehVpnService : VpnService() {
                             try { fd.close() } catch (e: Exception) { }
                             throw IllegalStateException("cancelled")
                         }
-                        markConnected()
+                        if (!markConnected(gen))
+                            throw IllegalStateException("cancelled")
                     },
                     onIpPacket = { pkt -> writeToTun(gen, pkt) },
                     onClosed = { reason ->
@@ -1509,6 +1807,13 @@ class KavehVpnService : VpnService() {
         info.searchDomains.forEach(state::addSearchDomain)
         state.setMtu(info.mtu)
         if (info.blockIpv6) state.setAllowFamily(10, false)
+        // Fallback DNS BEFORE the plan (like OpenConnect):
+        // state.plan() only falls back when dns is empty, so
+        // an all-invalid pushed DNS list planned no host
+        // route and the Builder fallback below leaked direct
+        // in a split tunnel.
+        val effectiveDns = DnsFallbackPolicy.effective(state.dns)
+        state.dns.clear(); state.dns.addAll(effectiveDns)
         val plan = state.plan()
         val builder = Builder()
             .setSession("Kaveh")
@@ -1529,10 +1834,8 @@ class KavehVpnService : VpnService() {
             val parts = route.split("/")
             builder.addRoute(parts[0], parts[1].toInt())
         }
-        var dnsOk = 0
         for (server in state.dns)
-            if (runCatching { builder.addDnsServer(server) }.isSuccess) dnsOk++
-        if (dnsOk == 0) builder.addDnsServer("1.1.1.1")
+            builder.addDnsServer(server)
         for (domain in state.searchDomains)
             runCatching { builder.addSearchDomain(domain) }
         if (android.os.Build.VERSION.SDK_INT >= 29)
@@ -1650,9 +1953,11 @@ class KavehVpnService : VpnService() {
                     try { fd.close() } catch (e: Exception) { }
                     c.disconnect(); return@Thread
                 }
-                everConnected.set(true)
                 running = true
-                markConnected()
+                if (!markConnected(gen)) {
+                    c.disconnect(); return@Thread
+                }
+                everConnected.set(true)
                 startTunPump(gen) { pkt ->
                     c.sendIpPacket(pkt, 0, pkt.size) }
                 checkPppTraffic(gen, "OpenVPN")
@@ -1746,7 +2051,9 @@ class KavehVpnService : VpnService() {
                             throw IllegalStateException(
                                 "cancelled")
                         }
-                        markConnected()
+                        if (!markConnected(gen))
+                            throw IllegalStateException(
+                                "cancelled")
                         checkPppTraffic(gen, "OpenConnect")
                     }
                     override fun onIpPacket(
@@ -1938,9 +2245,12 @@ class KavehVpnService : VpnService() {
 
     private fun closeTunLocked() {
         synchronized(tunLock) {
-            tunOut = null; tunOutGen = -1
             try { tunFd?.close() } catch (e: Exception) { }
             tunFd = null
+            // Signal removal to the pump like a replacement:
+            // without the bump it kept polling the closed fd
+            // (POLLNVAL) with a still-matching seq.
+            tunInstallSeq++
         }
     }
 
@@ -1953,12 +2263,13 @@ class KavehVpnService : VpnService() {
      * blackhole is already held. Otherwise full stop and
      * release — a never-connected phone is never blackholed,
      * and a connected session never leaks direct.
-     * [reestablishBlackhole] for engines whose TUN we do not
-     * own: a fresh blackhole TUN replaces the dying one.
+     * The blackhole is ALWAYS a fresh route-everything TUN:
+     * keeping the dying session's TUN (the old shape) kept
+     * its split routes, so everything outside the split
+     * went direct while the UI said traffic was blocked.
      */
     private fun failSession(gen: Int, reason: String,
-            wasConnected: Boolean,
-            reestablishBlackhole: Boolean = false) {
+            wasConnected: Boolean) {
         synchronized(this) {
             if (gen != generation) return
             // setError masks at the funnel (CoreLogMask +
@@ -1974,25 +2285,24 @@ class KavehVpnService : VpnService() {
                 if (sessionReachedConnected)
                     recordSessionEndLocked()
                 sessionConfigId = null
+                lastStart = null
                 sessionReachedConnected = false
                 // Invalidate engine threads/callbacks first.
                 generation++
                 val holdGen = generation
-                // Close the TUN fd BEFORE engine teardown so a
-                // blocked TUN write/read cannot hang the stop;
-                // a fresh blackhole replaces it below. When
-                // the existing TUN is kept as the blackhole,
-                // engines close first and a drain starts.
-                val keepExistingTun = !reestablishBlackhole &&
-                    synchronized(tunLock) { tunFd != null }
                 closeEnginesLocked()
                 running = false
                 // Set before establishing: the drain thread
                 // checks it immediately.
                 killSwitchHeld = true
-                val held = if (keepExistingTun) {
-                    drainTunLocked(holdGen); true
-                } else establishBlackholeLocked(holdGen)
+                // Always the full blackhole (route-all both
+                // families), never the kept split TUN.
+                // establish() replaces the old interface and
+                // installTun closes its fd, so there is no
+                // direct-traffic window and no flap loop: on
+                // failure the branch below releases exactly
+                // once instead of retrying.
+                val held = establishBlackholeLocked(holdGen)
                 if (held) {
                     VpnState.setConnected(false)
                     AppLog.add("Kill switch: تونل قطع شد ولی " +
@@ -2013,16 +2323,32 @@ class KavehVpnService : VpnService() {
         }
     }
 
-    /** Drain-and-drop the currently installed TUN (kept as
-     *  the kill-switch blackhole) so sender buffers do not
-     *  pile up. Caller holds the service lock. */
+    /** Drain-and-drop the installed blackhole TUN so
+     *  sender buffers do not pile up. Caller holds the
+     *  service lock. */
     private fun drainTunLocked(gen: Int) {
         val fd = synchronized(tunLock) { tunFd } ?: return
         Thread {
             val input = FileInputStream(fd.fileDescriptor)
             val buf = ByteArray(32767)
+            // Same non-blocking TUN: 0 = empty queue, not
+            // EOF. Breaking here stopped draining and let
+            // sender buffers pile up behind the blackhole.
+            val waitFor = android.system.StructPollfd()
+            waitFor.fd = fd.fileDescriptor
+            waitFor.events =
+                android.system.OsConstants.POLLIN.toShort()
             try {
                 while (killSwitchHeld && gen == generation) {
+                    val ready = try {
+                        android.system.Os.poll(
+                            arrayOf(waitFor), 500)
+                    } catch (e: Exception) {
+                        Thread.sleep(10); continue
+                    }
+                    if (ready == 0) continue
+                    if (TunPumpPolicy.isReplacedOrDead(
+                            waitFor.revents.toInt())) break
                     val n = try {
                         input.read(buf)
                     } catch (e: Exception) {
@@ -2033,7 +2359,8 @@ class KavehVpnService : VpnService() {
                         }
                         throw e
                     }
-                    if (n <= 0) break
+                    if (n < 0) break
+                    if (n == 0) Thread.sleep(2)
                 }
             } catch (e: Exception) { }
         }.apply { isDaemon = true; start() }
@@ -2124,6 +2451,7 @@ class KavehVpnService : VpnService() {
         if (wasRunning && sessionReachedConnected)
             recordSessionEndLocked()
         sessionConfigId = null
+        lastStart = null
         sessionReachedConnected = false
         if (!keepTun) {
             // Close the TUN fd FIRST (under tunLock, same
@@ -2148,6 +2476,23 @@ class KavehVpnService : VpnService() {
     override fun onCreate() {
         super.onCreate()
         VpnState.appContext = applicationContext
+        // Underlying-network tracking (bug 4): explicit
+        // NOT_VPN so our own tunnel never counts as the
+        // underlying network. Callback only fires on
+        // changes; debounce in kick(). Unregistered in
+        // onDestroy. Service only lives while VPN/kill
+        // switch is up, so idle battery cost is nil.
+        runCatching {
+            getSystemService(android.net.ConnectivityManager::class.java)
+                .registerNetworkCallback(
+                    android.net.NetworkRequest.Builder()
+                        .addCapability(android.net.NetworkCapabilities
+                            .NET_CAPABILITY_INTERNET)
+                        .addCapability(android.net.NetworkCapabilities
+                            .NET_CAPABILITY_NOT_VPN)
+                        .build(),
+                    netCallback, netHandler)
+        }
         // Probe sockets bypass our tunnel, same as connect.
         app.kaveh.vpn.core.HandshakeTester.protectTcp = { protect(it) }
         app.kaveh.vpn.core.HandshakeTester.protectUdp = { protect(it) }
@@ -2157,6 +2502,12 @@ class KavehVpnService : VpnService() {
     }
 
     override fun onDestroy() {
+        runCatching {
+            getSystemService(android.net.ConnectivityManager::class.java)
+                .unregisterNetworkCallback(netCallback)
+        }
+        netHandler.removeCallbacks(pickNetwork)
+        nets.clear()
         app.kaveh.vpn.core.HandshakeTester.protectTcp = null
         app.kaveh.vpn.core.HandshakeTester.protectUdp = null
         stopTunnel()
@@ -2592,6 +2943,35 @@ object VpnState {
     fun measureActiveDelay(url: String): Long? =
         measureActiveDelayDetailed(url).ms
 
+    /** One HTTPS GET through the ACTIVE core, with the
+     *  exact stage that failed. Shared by the traffic
+     *  check and the exit-IP leak check: test and leak
+     *  walk the same proven path. */
+    data class ActiveHttp(
+        val code: Int?, val body: String?,
+        val stage: String, val detail: String?,
+    )
+
+    /** Fetch [url] through the health inbound (10809,
+     *  manual SOCKS5 with remote DNS + per-connect auth).
+     *  This is the ONLY correct Xray leak-check route:
+     *  our own app is disallowed from the TUN, and
+     *  HttpURLConnection+Proxy SOCKS resolves the host
+     *  locally outside the tunnel (filtered DNS in Iran)
+     *  and sends no auth to the sharing-protected 10808
+     *  inbound — that pair produced «آی‌پی عمومی پیدا
+     *  نشد» on the A17 for two versions. Blocking. */
+    fun fetchActiveText(url: String, timeoutMs: Int):
+            Pair<String?, String?> {
+        if (activeController == null)
+            return null to "هسته فعال نیست"
+        val r = activeHttpGet(url, timeoutMs.toLong())
+        return if (r.code != null && r.code in 200..299 &&
+                r.body != null) r.body to null
+            else null to ("${r.stage}" +
+                (r.detail?.let { ": $it" } ?: ""))
+    }
+
     /** Real HTTPS delay through the ACTIVE core.
      *  Blocking; call off the main thread. Probes the
      *  dedicated loopback health inbound (10809, routed
@@ -2601,33 +2981,50 @@ object VpnState {
     fun measureActiveDelayDetailed(url: String): DelayProbe {
         if (activeController == null)
             return DelayProbe(null, "no-core", null)
+        val t0 = System.currentTimeMillis()
+        // 15s total budget: slow SS/MASQUE exits from Iran
+        // blew the old 6s per-read cap and read as
+        // "no traffic".
+        val r = activeHttpGet(url, 15_000)
+        val code = r.code
+        return if (code == 204 || (code != null &&
+                code in 200..299 &&
+                !url.contains("generate_204")))
+            DelayProbe(System.currentTimeMillis() - t0,
+                "ok", null)
+        else if (code != null)
+            DelayProbe(null, "http", "HTTP $code")
+        else DelayProbe(null, r.stage, r.detail)
+    }
+
+    private fun activeHttpGet(url: String,
+            budgetMs: Long): ActiveHttp {
         var stage = "health-inbound"
+        var raw: java.net.Socket? = null
         return try {
-            val t0 = System.currentTimeMillis()
             val u = java.net.URL(url)
             val host = u.host
             val port = if (u.port > 0) u.port
                 else if (u.protocol == "https") 443 else 80
             val path = (u.path.ifEmpty { "/" }) +
                 (u.query?.let { "?$it" } ?: "")
-            // 15s total budget, 12s per stage: slow SS/
-            // MASQUE exits from Iran blew the old 6s
-            // per-read cap and read as "no traffic".
             val deadline = System.currentTimeMillis() +
-                15_000
+                budgetMs
             fun remaining(): Int = (deadline -
                 System.currentTimeMillis())
                 .coerceIn(1, 12_000).toInt()
-            val raw = java.net.Socket()
-            raw.connect(java.net.InetSocketAddress(
+            val sock0 = java.net.Socket()
+            raw = sock0
+            sock0.connect(java.net.InetSocketAddress(
                 "127.0.0.1", 10809), remaining())
-            raw.soTimeout = remaining()
-            val out = raw.getOutputStream()
-            val inp = raw.getInputStream()
+            sock0.soTimeout = remaining()
+            val out = sock0.getOutputStream()
+            val inp = java.io.BufferedInputStream(
+                sock0.getInputStream())
             fun readN(n: Int): ByteArray {
                 val b = ByteArray(n); var got = 0
                 while (got < n) {
-                    raw.soTimeout = remaining()
+                    sock0.soTimeout = remaining()
                     val r = inp.read(b, got, n - got)
                     if (r < 0) throw java.io.EOFException(
                         "eof@$stage")
@@ -2657,6 +3054,9 @@ object VpnState {
                 readN(2)
             }
             stage = "socks-connect"
+            // ATYP=domain: the CORE resolves the host
+            // inside the tunnel (remote DNS). Local
+            // resolution is the filtered-DNS failure.
             val hostBytes = host.toByteArray(Charsets.UTF_8)
             out.write(byteArrayOf(5, 1, 0, 3,
                 hostBytes.size.toByte()))
@@ -2681,7 +3081,7 @@ object VpnState {
                     val ssl = (javax.net.ssl.SSLSocketFactory
                         .getDefault() as
                         javax.net.ssl.SSLSocketFactory)
-                        .createSocket(raw, host, port, true)
+                        .createSocket(sock0, host, port, true)
                         as javax.net.ssl.SSLSocket
                     val params = ssl.sslParameters
                     params.endpointIdentificationAlgorithm =
@@ -2693,36 +3093,29 @@ object VpnState {
                     ssl.soTimeout = remaining()
                     ssl.startHandshake()
                     ssl
-                } else raw
+                } else sock0
             stage = "http"
             val req = "GET $path HTTP/1.1\r\n" +
-                "Host: $host\r\nConnection: close\r\n\r\n"
+                "Host: $host\r\n" +
+                "User-Agent: Kaveh\r\n" +
+                "Connection: close\r\n\r\n"
             sock.getOutputStream().write(
                 req.toByteArray(Charsets.UTF_8))
             sock.getOutputStream().flush()
-            val line = StringBuilder()
-            val sin = sock.getInputStream()
-            while (line.length < 256) {
-                val c = sin.read()
-                if (c < 0 || c == '\n'.code) break
-                line.append(c.toChar())
-            }
-            try { sock.close() } catch (e: Exception) { }
-            val code = line.toString().trim()
-                .split(' ').getOrNull(1)?.toIntOrNull()
-            if (code == 204 || (code != null &&
-                    code in 200..299 &&
-                    !url.contains("generate_204")))
-                DelayProbe(
-                    System.currentTimeMillis() - t0, "ok", null)
-            else DelayProbe(null, "http",
-                "HTTP " + (code?.toString() ?: "نامشخص"))
+            val sin = java.io.BufferedInputStream(
+                sock.getInputStream())
+            val parsed = app.kaveh.vpn.core.LeakCheck.readHttpResponse(sin) {
+                sock.soTimeout = remaining() }
+            ActiveHttp(parsed.first, parsed.second,
+                "ok", null)
         } catch (e: java.net.SocketTimeoutException) {
-            DelayProbe(null, "timeout:$stage",
+            ActiveHttp(null, null, "timeout:$stage",
                 e.message ?: "timeout")
         } catch (e: Exception) {
-            DelayProbe(null, "io:$stage",
+            ActiveHttp(null, null, "io:$stage",
                 (e.message ?: e.javaClass.simpleName))
+        } finally {
+            try { raw?.close() } catch (e: Exception) { }
         }
     }
 }

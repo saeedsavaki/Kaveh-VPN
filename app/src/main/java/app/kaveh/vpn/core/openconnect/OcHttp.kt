@@ -115,13 +115,32 @@ class OcHttpConnection(
                 throw OcException(OcMsg.PROTECT_FAIL)
             }
             try {
-                ssl.connect(InetSocketAddress(host, port), connectTimeoutMs)
+                // One deadline for DNS + TCP + TLS handshake:
+                // InetSocketAddress(host, ...) resolved DNS
+                // with no timeout, and startHandshake ran
+                // with soTimeout=0 (infinite) because the
+                // read timeout was only set after connect.
+                val deadline = System.currentTimeMillis() +
+                    connectTimeoutMs
+                fun remainingMs(): Int {
+                    val left = deadline -
+                        System.currentTimeMillis()
+                    if (left <= 0)
+                        throw OcException(OcMsg.TIMEOUT)
+                    return left.coerceAtMost(
+                        Int.MAX_VALUE.toLong()).toInt()
+                }
+                val addr = OcDns.resolveWithDeadline(
+                    host, remainingMs().toLong())
                 val params: SSLParameters = ssl.sslParameters
                 if (!OcUtil.isIpv4(host) && !OcUtil.isIpv6(host)) {
                     params.serverNames = listOf(SNIHostName(host))
                 }
                 params.endpointIdentificationAlgorithm = "HTTPS"
                 ssl.sslParameters = params
+                ssl.connect(InetSocketAddress(addr, port),
+                    remainingMs())
+                ssl.soTimeout = remainingMs()
                 ssl.startHandshake()
             } catch (e: SSLHandshakeException) {
                 try { ssl.close() } catch (_: Exception) {}
@@ -132,6 +151,9 @@ class OcHttpConnection(
             } catch (e: SocketTimeoutException) {
                 try { ssl.close() } catch (_: Exception) {}
                 throw OcException(OcMsg.TIMEOUT, e)
+            } catch (e: OcException) {
+                try { ssl.close() } catch (_: Exception) {}
+                throw e
             } catch (e: IOException) {
                 try { ssl.close() } catch (_: Exception) {}
                 throw OcException(OcMsg.CONNECT_FAIL, e)

@@ -97,7 +97,17 @@ class TunnelixOvpnProfile(
             for (raw in text.replace("\r", "").lines()) {
                 val l = raw.trim()
                 if (cur != null) {
-                    if (l.equals("</$cur>", true)) { blocks[cur] = sb.toString().trim(); cur = null; sb.setLength(0) }
+                    if (l.equals("</$cur>", true)) {
+                        // <auth-user-pass> is positional (line 1
+                        // user, line 2 password): trimming the
+                        // block ate the empty username line of a
+                        // password-only account and promoted the
+                        // password to username. Keep it raw;
+                        // only CR/LF are stripped, per line.
+                        blocks[cur] = if (cur == "auth-user-pass")
+                            sb.toString() else sb.toString().trim()
+                        cur = null; sb.setLength(0)
+                    }
                     else sb.append(raw).append('\n')
                     continue
                 }
@@ -337,13 +347,30 @@ class TunnelixOvpnProfile(
             if (advertised.none { it in SUPPORTED_CIPHERS })
                 throw IllegalArgumentException("Unsupported cipher: ${advertised.joinToString()} (supported: ${SUPPORTED_CIPHERS.joinToString()})")
             if (auth !in SUPPORTED_AUTH) throw IllegalArgumentException("Unsupported auth digest $auth")
-            val inline = blocks["auth-user-pass"]?.lines()?.map { it.trim() }?.filter { it.isNotEmpty() }
+            // Positional, spaces kept: an empty first line is
+            // a password-only account (password on line 2),
+            // and leading/trailing spaces in the password are
+            // part of the credential. lines() already split
+            // on LF; strip a trailing CR per line only.
+            val inline = blocks["auth-user-pass"]
+                ?.let { raw ->
+                    if (raw.isEmpty()) null
+                    // Drop the one trailing LF the block
+                    // writer added after the last line, so a
+                    // user-only block keeps inlinePass=null
+                    // (cfg password fallback) instead of "".
+                    else raw.removeSuffix("\n").split('\n')
+                        .map { it.removeSuffix("\r") }
+                }
             return TunnelixOvpnProfile(
                 remotes = remotes, cipher = normCipher(cipher), dataCiphers = advertised.filter { it in SUPPORTED_CIPHERS }, auth = auth,
                 ca = blocks["ca"], cert = blocks["cert"], key = key,
                 tlsAuth = blocks["tls-auth"]?.let { staticKey(it) }, keyDirection = keyDir,
                 tlsCrypt = blocks["tls-crypt"]?.let { staticKey(it) },
-                authUserPass = aup || inline != null, inlineUser = inline?.getOrNull(0), inlinePass = inline?.getOrNull(1),
+                authUserPass = aup ||
+                    blocks.containsKey("auth-user-pass"),
+                inlineUser = inline?.getOrNull(0),
+                inlinePass = inline?.getOrNull(1),
                 compression = comp, tunMtu = tunMtu, tlsVersionMin = tlsMin, warnings = warnings,
                 routes = routes.distinct(), excludedRoutes = excludedRoutes.distinct(),
                 redirectGatewayV4 = redirectV4, redirectGatewayV6 = redirectV6,

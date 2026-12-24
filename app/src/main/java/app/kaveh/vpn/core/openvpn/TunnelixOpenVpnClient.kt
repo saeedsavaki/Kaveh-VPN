@@ -102,10 +102,20 @@ class TunnelixOpenVpnClient(
                     break@remotes
                 if (otpSingleUse && credentialSubmissions >= 1)
                     break@remotes
-                if (sendCredentials) credentialSubmissions++
                 val s = Session(r)
                 session = s
-                try { return s.run() } catch (e: Exception) {
+                try {
+                    val info = s.run()
+                    // Counted only once credentials actually
+                    // went on the wire (Session event): a
+                    // DNS/TCP/hard-reset failure before
+                    // key-method-2 never submitted anything,
+                    // and counting it burned the single-use
+                    // OTP / auth budget for the next remote.
+                    if (s.credentialsSent) credentialSubmissions++
+                    return info
+                } catch (e: Exception) {
+                    if (s.credentialsSent) credentialSubmissions++
                     last = e
                     s.close(e.message ?: "failed", true, quiet = true)
                     val authFail = (e.message ?: "")
@@ -727,6 +737,12 @@ class TunnelixOpenVpnClient(
         private val ready = CountDownLatch(1)
         @Volatile private var established = false
         @Volatile private var failure: String? = null
+        /** True once the initial key-method-2 carrying
+         *  credentials was written to the control channel.
+         *  connect() counts a credential submission (OTP /
+         *  auth cap) from this event, never before run(). */
+        @Volatile var credentialsSent = false
+            private set
         private var udp: DatagramSocket? = null
         private var tcp: Socket? = null
         private var tcpOut: OutputStream? = null
@@ -1290,6 +1306,12 @@ class TunnelixOpenVpnClient(
                 }
                 t.write(keyMethod2(ks))
                 sendTls(ks)
+                // Initial credentials are on the wire now
+                // (renegotiation ks.id>0 replays password
+                // only, never the OTP, and is not a new
+                // submission for the connect() budget).
+                if (ks.id == 0 && sendCredentials)
+                    credentialsSent = true
             }
             val buf = t.plain.toByteArray()
             var pos = ks.plainPos

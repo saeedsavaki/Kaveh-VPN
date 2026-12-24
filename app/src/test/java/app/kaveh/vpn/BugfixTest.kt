@@ -194,7 +194,7 @@ class BugfixTest {
         assertTrue(labels.contains("پینگ L2TP"))
         assertTrue(labels.contains("پینگ OpenVPN"))
         assertTrue(labels.contains("پینگ SSTP"))
-        assertTrue(labels.contains("اتصال کامل OpenConnect"))
+        assertTrue(labels.contains("پینگ OpenConnect"))
         assertTrue(labels.contains("پینگ SOCKS5"))
     }
 

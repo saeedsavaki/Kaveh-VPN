@@ -91,7 +91,20 @@ class SstpClient(
         if (deadline == 0L) return Int.MAX_VALUE
         val left = deadline - System.currentTimeMillis()
         if (left <= 0) throw IllegalStateException(
-            "SSTP کامل نشد؛ سرور جواب نداد یا لاگین طول کشید")
+            when {
+                !::ppp.isInitialized ->
+                    "SSTP کامل نشد؛ سرور در مرحله شروع " +
+                        "اتصال (TLS/HTTP) جواب نداد"
+                !ppp.isLcpDone ->
+                    "SSTP کامل نشد؛ سرور در مرحله شروع " +
+                        "PPP (LCP) جواب نداد"
+                !ppp.isAuthenticated ->
+                    "SSTP کامل نشد؛ سرور در مرحله احراز " +
+                        "هویت جواب نداد"
+                else ->
+                    "احراز هویت SSTP شد ولی سرور آی‌پی " +
+                        "نداد؛ IPCP جواب نداد"
+            })
         return left.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
     }
     @Volatile private var closeReason: String? = null
@@ -112,6 +125,13 @@ class SstpClient(
     private val stateLock = Any()
     private val notifiedOnce =
         java.util.concurrent.atomic.AtomicBoolean(false)
+    /** close() in progress/done: the PPP session's own
+     *  onClosed (fired by ppp.close() inside close()) must
+     *  not win notifyClosedOnce with a generic reason over
+     *  the real one (Call Abort / loop error / user stop). */
+    private val closeStarted =
+        java.util.concurrent.atomic.AtomicBoolean(false)
+    private var oversizedLogged = false
 
     private fun notifyClosedOnce(reason: String) {
         if (notifiedOnce.compareAndSet(false, true))
@@ -127,6 +147,9 @@ class SstpClient(
     private var certEncoded: ByteArray? = null
     private var hashProtocol: Int = 0x02 // SHA-256
     lateinit var ppp: PppSession; private set
+    fun dataStats(): String =
+        if (::ppp.isInitialized) ppp.dataStats()
+        else "ppp not started"
     @Volatile var bytesIn = 0L; private set
     @Volatile var bytesOut = 0L; private set
 
@@ -141,8 +164,9 @@ class SstpClient(
             // closeOnce before the socket was registered,
             // closeSocketOnly() is a no-op and the socket
             // would leak (and keep the peer session alive).
+            // close() also closes the PPP session.
             val sock = socket
-            closeSocketOnly()
+            close()
             try { sock?.close() } catch (ignored: Exception) { }
             try { socket?.close() } catch (ignored: Exception) { }
             throw e
@@ -245,8 +269,14 @@ class SstpClient(
             onIpConfig = onIpConfig,
             onIpPacket = { pkt -> bytesIn += pkt.size; onIpPacket(pkt) },
             onClosed = { reason ->
-                val fa = sstpReasonFa(reason)
-                closeReason = fa; close(); notifyClosedOnce(fa)
+                // Peer/PPP-initiated close notifies with its
+                // reason; a close() we initiated (which calls
+                // ppp.close()) keeps its own reason / silence.
+                if (!closeStarted.get()) {
+                    val fa = sstpReasonFa(reason)
+                    closeReason = fa; close()
+                    notifyClosedOnce(fa)
+                }
             },
         )
         ppp.start()
@@ -336,7 +366,7 @@ class SstpClient(
                 log("SSTP loop ended: ${e.message}")
                 close()
                 notifyClosedOnce(
-                    e.message ?: "SSTP connection lost")
+                    e.message ?: "اتصال SSTP قطع شد")
             }
         }
     }
@@ -361,6 +391,9 @@ class SstpClient(
         // reconnect can be rejected as already logged in);
         // if a writer is blocked, skip it and close the
         // socket, which is what unblocks that writer.
+        if (!closeStarted.compareAndSet(false, true)) {
+            closeSocketOnly(); return
+        }
         if (callEstablished && !closed &&
             writeLock.tryLock()) {
             try {
@@ -375,6 +408,13 @@ class SstpClient(
             } finally { writeLock.unlock() }
         }
         closeSocketOnly()
+        // PPP session closed too (state + timers), AFTER the
+        // socket: its LCP Terminate write then drops on the
+        // closed check in writeRaw instead of blocking
+        // behind a writer stuck on a dead peer. The socket
+        // close is itself the disconnect signal.
+        try { if (::ppp.isInitialized) ppp.close() }
+        catch (e: Exception) { }
     }
 
     /** Close socket/streams, socket before anything else;
@@ -653,7 +693,8 @@ class SstpClient(
                 "سرور SSTP اتصال را قبول نکرد")
             0x0005 -> throw IllegalStateException("سرور SSTP اتصال را قبول نکرد")
             else -> throw IllegalStateException(
-                "Unexpected SSTP message type $type")
+                "سرور SSTP در مرحله شروع اتصال جواب " +
+                    "نامربوط داد (نوع پیام $type)؛ اتصال قطع شد")
         }
     }
 
@@ -692,7 +733,12 @@ class SstpClient(
             compoundMacSha1(hlak, msg)
         }
         mac.copyInto(msg, 80)
-        writeRaw(msg)
+        // A write dropped by a racing close() must not mark
+        // the call established (close() would then try a
+        // Call Disconnect on a call that never connected,
+        // and IPCP would proceed on a dead socket).
+        if (!writeRaw(msg)) throw IllegalStateException(
+            "اتصال SSTP قبل از کامل شدن بسته شد")
         callEstablished = true
         log("SSTP Call Connected sent (crypto binding)")
     }
@@ -734,8 +780,11 @@ class SstpClient(
         // stream. PPP frames are <= MRU + overhead; drop
         // anything larger instead of corrupting the call.
         if (pppFrame.size > 4091) {
-            log("SSTP: oversized PPP frame dropped " +
-                "(${pppFrame.size})")
+            if (!oversizedLogged) {
+                oversizedLogged = true
+                log("SSTP: oversized PPP frame dropped " +
+                    "(${pppFrame.size})")
+            }
             return
         }
         val total = 4 + pppFrame.size
@@ -754,7 +803,13 @@ class SstpClient(
         // During negotiation cap each read at 1s so the PPP
         // retransmit tick() in the caller keeps running;
         // the connect deadline still bounds the total.
-        val header = readFully(4, capMs = 1_000)
+        // After IPCP (deadline cleared) the cap is the
+        // normal 5s read timeout: a 1s cap there woke the
+        // pump 5x as often for echo/dead-peer checks that
+        // run on 5s/90s cadences anyway.
+        val capMs = if (connectDeadlineMs != 0L) 1_000
+            else READ_TIMEOUT_MS
+        val header = readFully(4, capMs = capMs)
         val isControl = header[1].toInt() and 0x01 != 0
         val length = ((header[2].toInt() and 0x0f) shl 8) or
             (header[3].toInt() and 0xff)
@@ -768,7 +823,7 @@ class SstpClient(
             throw IllegalStateException(
                 "سرور SSTP داده خراب فرستاد؛ اتصال قطع شد")
         }
-        val body = readFully(length - 4, capMs = 1_000)
+        val body = readFully(length - 4, capMs = capMs)
         partialPacketBytes = 0
         packetDeadlineAtMs = 0L
         // Only a well-formed packet proves the peer alive:
@@ -797,7 +852,7 @@ class SstpClient(
                 close(); notifyClosedOnce(closeReason!!)
             }
             0x0007 -> {
-                closeReason = "SSTP disconnect ack"
+                closeReason = "سرور SSTP بستن اتصال را تأیید کرد"
                 close(); notifyClosedOnce(closeReason!!)
             }
             0x0008 -> { // Echo Request -> Echo Response, else the
@@ -893,7 +948,10 @@ class SstpClient(
                 if (partialPacketBytes == 0) throw e
                 continue
             }
-            if (r < 0) throw IllegalStateException("SSTP connection closed")
+            if (r < 0) throw IllegalStateException(
+                if (connectDeadlineMs != 0L)
+                    "سرور SSTP وسط شروع اتصال قطع کرد"
+                else "سرور SSTP اتصال را بست")
             if (partialPacketBytes == 0) {
                 packetDeadlineAtMs =
                     System.currentTimeMillis() + packetDeadlineMs
@@ -904,14 +962,18 @@ class SstpClient(
         return buf
     }
 
-    private fun writeRaw(data: ByteArray) {
-        if (closed) return // racing close(): drop, never block
+    /** True only when the bytes were actually written;
+     *  false when a racing close() dropped them. */
+    private fun writeRaw(data: ByteArray): Boolean {
+        if (closed) return false // racing close(): drop
         writeLock.lock()
         try {
-            if (closed) return
-            val out = output ?: throw IllegalStateException("not connected")
+            if (closed) return false
+            val out = output ?: throw IllegalStateException(
+                "اتصال SSTP برقرار نیست")
             out.write(data)
             out.flush()
+            return true
         } finally { writeLock.unlock() }
     }
 
@@ -1017,7 +1079,8 @@ class SstpClient(
         internal fun parseControlBody(
             body: ByteArray): Pair<Int, List<Pair<Int, ByteArray>>> {
             if (body.size < 4)
-                throw IllegalStateException("Short SSTP control")
+                throw IllegalStateException(
+                "پیام کنترلی SSTP کوتاه و خراب بود؛ اتصال قطع شد")
             val type = ((body[0].toInt() and 0xff) shl 8) or
                 (body[1].toInt() and 0xff)
             val attrCount = ((body[2].toInt() and 0xff) shl 8) or
@@ -1027,21 +1090,22 @@ class SstpClient(
             repeat(attrCount) {
                 if (off + 4 > body.size)
                     throw IllegalStateException(
-                        "SSTP control attribute truncated")
+                        "پیام کنترلی SSTP ناقص بود؛ اتصال قطع شد")
                 val attrId = ((body[off].toInt() and 0xff) shl 8) or
                     (body[off + 1].toInt() and 0xff)
                 val attrLen = ((body[off + 2].toInt() and 0xff) shl 8) or
                     (body[off + 3].toInt() and 0xff)
                 if (attrLen < 4 || off + attrLen > body.size)
                     throw IllegalStateException(
-                        "SSTP control attribute length invalid")
+                        "طول بخش پیام کنترلی SSTP نامعتبر بود؛ " +
+                            "اتصال قطع شد")
                 attrs += attrId to
                     body.copyOfRange(off + 4, off + attrLen)
                 off += attrLen
             }
             if (off != body.size)
                 throw IllegalStateException(
-                    "SSTP control message has trailing bytes")
+                    "پیام کنترلی SSTP داده اضافه داشت؛ اتصال قطع شد")
             return type to attrs
         }
 

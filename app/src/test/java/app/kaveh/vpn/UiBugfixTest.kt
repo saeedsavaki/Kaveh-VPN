@@ -63,15 +63,16 @@ class UiBugfixTest {
     }
 
     @Test fun serverFilterKeyRoundTrip() {
-        for (f in listOf(ServerFilter.OpenVpnUdp,
+        for (f in listOf(ServerFilter.All,
+                ServerFilter.OpenVpnUdp,
                 ServerFilter.OpenVpnTcp,
                 ServerFilter.ByProtocol(Protocol.L2TP),
                 ServerFilter.ByProtocol(Protocol.VLESS))) {
             assertEquals(f, serverFilterFromKey(serverFilterKey(f)))
         }
-        // No All section: legacy/junk keys decode to null and
-        // ServerFilters.resolve picks the largest protocol.
-        assertEquals(null, serverFilterFromKey("ALL"))
+        // Legacy ALL = the All chip; junk decodes to null
+        // and resolve defaults to All.
+        assertEquals(ServerFilter.All, serverFilterFromKey("ALL"))
         assertEquals(null, serverFilterFromKey("junk"))
         assertEquals(null, serverFilterFromKey("P:NOPE"))
     }
