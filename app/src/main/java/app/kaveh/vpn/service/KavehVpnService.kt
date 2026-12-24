@@ -26,6 +26,7 @@ import app.kaveh.vpn.core.XrayConfigBuilder
 import app.kaveh.vpn.core.masque.MasqueVHttp
 import app.kaveh.vpn.core.ppp.L2tpClient
 import app.kaveh.vpn.core.ppp.PppIpConfig
+import app.kaveh.vpn.core.ppp.PppNat
 import app.kaveh.vpn.core.ppp.SstpClient
 import app.kaveh.vpn.core.wg.AmneziaWgClient
 import app.kaveh.vpn.core.wg.WgIpConfig
@@ -555,6 +556,24 @@ class KavehVpnService : VpnService() {
      * to VpnState + AppLog; the tunnel is left up so the
      * user sees the honest state and can read the log.
      */
+    /** Test URLs: user setting first, then an IP-literal
+     *  URL, then hostname fallbacks. The IP literal
+     *  (1.1.1.1/cdn-cgi/trace) separates "proxy exit
+     *  dead" from "DNS inside the tunnel dead": SS
+     *  without UDP relay and MASQUE exits failed every
+     *  hostname URL while the exit itself answered, and
+     *  the log could not tell the two apart. */
+    private fun trafficTestUrls(
+            prefs: android.content.SharedPreferences):
+            List<String> = listOf(
+        prefs.getString("test_url",
+            "https://www.gstatic.com/generate_204")
+            ?: "https://www.gstatic.com/generate_204",
+        "https://1.1.1.1/cdn-cgi/trace",
+        "https://www.google.com/generate_204",
+        "https://cp.cloudflare.com/generate_204",
+    ).distinct()
+
     private fun checkTraffic(gen: Int,
                              prefs: android.content.SharedPreferences) {
         if (controller == null) return
@@ -563,8 +582,17 @@ class KavehVpnService : VpnService() {
             trafficCheckGen = gen
         }
         Thread {
+            // Overall cap: retries + per-probe timeouts
+            // must not stretch past ~60s of "checking".
+            val capDeadline = System.currentTimeMillis() +
+                TRAFFIC_CHECK_CAP_MS
             // Retry: one shot 0ms after start false-negatives
             // on slow servers; success clears the error.
+            // Intermediate failures log the exact stage but
+            // do NOT raise the final error: live 2026-12-23
+            // the first failure already showed "internet
+            // does not pass" and the user disconnected
+            // before the retry that might have passed.
             for (attempt in 0..3) {
                 if (attempt > 0) {
                     try { Thread.sleep(
@@ -573,53 +601,103 @@ class KavehVpnService : VpnService() {
                     catch (e: Exception) { }
                 }
                 if (gen != generation) return@Thread
-                if (checkTrafficOnce(gen, prefs)) return@Thread
+                val last = attempt == 3 ||
+                    System.currentTimeMillis() +
+                        TRAFFIC_CHECK_MIN_RETRY_MS >=
+                        capDeadline
+                if (checkTrafficOnce(gen, prefs,
+                        finalAttempt = last))
+                    return@Thread
+                if (last) return@Thread
             }
         }.apply { isDaemon = true; start() }
     }
 
+    /** Persian reason for a health-probe stage: what
+     *  exactly did not answer, no generic guessing. */
+    private fun probeStageFa(stage: String,
+                             detail: String?): String {
+        val d = detail?.let { CoreLogMask.mask(it) }
+        return when {
+            stage == "no-core" ->
+                "هسته فعال نیست"
+            stage.startsWith("timeout:health-inbound") ||
+                stage.startsWith("io:health-inbound") ->
+                "پروکسی داخلی هسته جواب نداد" +
+                    (d?.let { " ($it)" } ?: "")
+            stage.contains("socks-auth") ->
+                "ورود به پروکسی داخلی هسته رد شد" +
+                    (d?.let { " ($it)" } ?: "")
+            stage.startsWith("timeout:socks-connect") ->
+                "هسته نتونست از داخل این سرور به سایت تست " +
+                    "وصل بشه و تایم‌اوت خورد؛ سرور جواب " +
+                    "نمی‌ده، فیلتره یا مشخصاتش درسته نیست"
+            stage.startsWith("io:socks-connect") ->
+                "هسته نتونست از داخل این سرور به سایت تست " +
+                    "وصل بشه" + (d?.let { " ($it)" } ?: "") +
+                    "؛ سرور اتصال رو رد کرد یا مشخصاتش " +
+                    "درسته نیست"
+            stage.startsWith("timeout:tls") ->
+                "اتصال از داخل سرور برقرار شد ولی TLS سایت " +
+                    "تست کامل نشد و تایم‌اوت خورد"
+            stage.startsWith("io:tls") ->
+                "اتصال از داخل سرور برقرار شد ولی TLS سایت " +
+                    "تست کامل نشد" +
+                    (d?.let { " ($it)" } ?: "")
+            stage == "http" ->
+                "سایت تست از داخل تونل جواب داد ولی " +
+                    (d ?: "HTTP نامشخص") + " برگردوند"
+            stage.startsWith("timeout:http") ->
+                "سایت تست از داخل تونل جواب نداد و " +
+                    "تایم‌اوت خورد"
+            else -> "ترافیک رد نشد (مرحله: $stage" +
+                (d?.let { "، $it" } ?: "") + ")"
+        }
+    }
+
     private fun checkTrafficOnce(gen: Int,
-            prefs: android.content.SharedPreferences): Boolean {
+            prefs: android.content.SharedPreferences,
+            finalAttempt: Boolean): Boolean {
         run {
-            val urls = listOf(
-                prefs.getString("test_url",
-                    "https://www.gstatic.com/generate_204")
-                    ?: "https://www.gstatic.com/generate_204",
-                "https://www.google.com/generate_204",
-            ).distinct()
-            var lastError: String? = null
+            val urls = trafficTestUrls(prefs)
+            var lastReason: String? = null
             for (url in urls) {
                 if (gen != generation) return true
-                try {
-                    val ms = VpnState.measureActiveDelay(url)
-                        ?: -1L
-                    if (gen != generation) return true
-                    if (ms > 0) {
-                        VpnState.setTraffic(true, ms, null)
-                        VpnState.clearError()
-                        // Health inbound routes straight
-                        // to the proxy outbound: this proves
-                        // the OUTBOUND answered, not that
-                        // TUN/DNS/geo/split all work.
-                        AppLog.add("چک ترافیک: خروجی پروکسی " +
-                            "جواب داد (${ms}ms)")
-                        return true
-                    }
-                    lastError = "جواب نداد"
-                } catch (e: Exception) {
-                    lastError = e.message
-                        ?: e.javaClass.simpleName
+                val probe = VpnState
+                    .measureActiveDelayDetailed(url)
+                if (gen != generation) return true
+                val ms = probe.ms ?: -1L
+                if (ms > 0) {
+                    VpnState.setTraffic(true, ms, null)
+                    VpnState.clearError()
+                    // Health inbound routes straight
+                    // to the proxy outbound: this proves
+                    // the OUTBOUND answered, not that
+                    // TUN/DNS/geo/split all work.
+                    AppLog.add("چک ترافیک: خروجی پروکسی " +
+                        "جواب داد (${ms}ms)")
+                    return true
                 }
+                lastReason = probeStageFa(probe.stage,
+                    probe.detail)
+                AppLog.add("چک ترافیک: " +
+                    "${java.net.URL(url).host} " +
+                    "stage=${probe.stage}" +
+                    (probe.detail?.let { " " +
+                        CoreLogMask.mask(it) } ?: ""))
             }
             if (gen != generation) return true
-            VpnState.setTraffic(false, null,
-                lastError?.let { CoreLogMask.mask(it) })
-            AppLog.add("چک ترافیک: هسته بالا اومد ولی ترافیک " +
-                "رد نشد (${lastError?.let { CoreLogMask.mask(it) }
-                    ?: "نامشخص"})؛ سرور/پسورد/" +
-                "روش رمز یا فیلترینگ رو چک کن")
-            VpnState.setError("وصل شد ولی اینترنت از تونل رد " +
-                "نمی‌شه؛ لاگ رو ببین")
+            val reason = lastReason ?: "نامشخص"
+            VpnState.setTraffic(false, null, reason)
+            if (finalAttempt) {
+                AppLog.add("چک ترافیک: هسته بالا اومد ولی " +
+                    "ترافیک رد نشد؛ $reason")
+                VpnState.setError("وصل شد ولی اینترنت از " +
+                    "تونل رد نمی‌شه؛ $reason")
+            } else {
+                AppLog.add("چک ترافیک: هنوز ترافیک رد " +
+                    "نشده؛ $reason؛ دوباره چک می‌کنم")
+            }
             return false
         }
     }
@@ -631,10 +709,18 @@ class KavehVpnService : VpnService() {
      *  traffic passed and nothing said so. */
     private fun checkPppTraffic(gen: Int, label: String) {
         Thread {
+            val capDeadline = System.currentTimeMillis() +
+                TRAFFIC_CHECK_CAP_MS
             for (attempt in 0..3) {
                 if (gen != generation) return@Thread
-                if (checkPppTrafficOnce(gen, label, attempt))
+                val last = attempt == 3 ||
+                    System.currentTimeMillis() +
+                        TRAFFIC_CHECK_MIN_RETRY_MS >=
+                        capDeadline
+                if (checkPppTrafficOnce(gen, label,
+                        if (last) 3 else attempt))
                     return@Thread
+                if (last) return@Thread
                 try { Thread.sleep(
                     longArrayOf(600, 5_000, 10_000, 30_000)
                         [attempt]) } catch (e: Exception) { }
@@ -648,12 +734,7 @@ class KavehVpnService : VpnService() {
             try { Thread.sleep(600) } catch (e: Exception) { }
             val prefs = getSharedPreferences("kaveh",
                 Context.MODE_PRIVATE)
-            val urls = listOf(
-                prefs.getString("test_url",
-                    "https://www.gstatic.com/generate_204")
-                    ?: "https://www.gstatic.com/generate_204",
-                "https://www.google.com/generate_204",
-            ).distinct()
+            val urls = trafficTestUrls(prefs)
             var lastError: String? = null
             for (url in urls) {
                 if (gen != generation) return true
@@ -662,8 +743,8 @@ class KavehVpnService : VpnService() {
                     val conn = java.net.URL(url)
                         .openConnection() as
                         java.net.HttpURLConnection
-                    conn.connectTimeout = 6_000
-                    conn.readTimeout = 6_000
+                    conn.connectTimeout = 12_000
+                    conn.readTimeout = 12_000
                     conn.instanceFollowRedirects = false
                     val code = conn.responseCode
                     conn.disconnect()
@@ -678,19 +759,39 @@ class KavehVpnService : VpnService() {
                         return true
                     }
                     lastError = "HTTP $code"
+                    AppLog.add("چک ترافیک $label: " +
+                        "${java.net.URL(url).host} " +
+                        "stage=http HTTP $code")
                 } catch (e: Exception) {
                     lastError = e.message
                         ?: e.javaClass.simpleName
+                    AppLog.add("چک ترافیک $label: " +
+                        "${java.net.URL(url).host} " +
+                        "stage=" + when (e) {
+                            is java.net.UnknownHostException ->
+                                "dns"
+                            is java.net.SocketTimeoutException ->
+                                "timeout"
+                            is javax.net.ssl.SSLException ->
+                                "tls"
+                            else -> "io"
+                        } + " " + CoreLogMask.mask(
+                            lastError ?: ""))
                 }
             }
             if (gen != generation) return true
-            VpnState.setTraffic(false, null,
-                lastError?.let { CoreLogMask.mask(it) })
-            AppLog.add("چک ترافیک $label: وصل شد ولی ترافیک " +
-                "رد نشد (${lastError?.let {
-                    CoreLogMask.mask(it) } ?: "نامشخص"})")
-            VpnState.setError("وصل شد ولی اینترنت از تونل " +
-                "رد نمی‌شه؛ لاگ رو ببین")
+            val reason = lastError?.let {
+                CoreLogMask.mask(it) } ?: "نامشخص"
+            VpnState.setTraffic(false, null, reason)
+            if (attempt >= 3) {
+                AppLog.add("چک ترافیک $label: وصل شد ولی " +
+                    "ترافیک رد نشد ($reason)")
+                VpnState.setError("وصل شد ولی اینترنت از " +
+                    "تونل رد نمی‌شه؛ $reason")
+            } else {
+                AppLog.add("چک ترافیک $label: هنوز ترافیک " +
+                    "رد نشده ($reason)؛ دوباره چک می‌کنم")
+            }
             return false
         }
     }
@@ -732,42 +833,211 @@ class KavehVpnService : VpnService() {
     }
 
     // ---------- PPP engines (SSTP / L2TP) ----------
-    private fun establishPppTun(cfg: PppIpConfig): ParcelFileDescriptor? {
-        val builder = Builder()
-            .setSession("Kaveh")
-            .setMtu(cfg.mtu.coerceIn(576, 1280))
-            .addAddress(cfg.localIp, 32)
-            .addRoute("0.0.0.0", 0)
-        // DNS servers get host routes too (full tunnel already
-        // covers them, but the route set stays explicit).
-        // Provider DNS first, public fallback second: a
-        // dead IPCP DNS alone made a working tunnel look
-        // like "ping does not pass" (2026-12-23).
-        val providerDns = listOfNotNull(cfg.dns1, cfg.dns2)
-            .filter { it.isNotBlank() }
-        val dns = (providerDns +
-            listOf("1.1.1.1", "8.8.8.8")).distinct()
-        var dnsOk = 0
-        for (server in dns)
-            if (runCatching { builder.addDnsServer(server) }
-                    .isSuccess) dnsOk++
-        if (dnsOk == 0) builder.addDnsServer("1.1.1.1")
-        for (route in TunRoutePlan.dnsRoutes(dns)) {
-            val parts = route.split("/")
-            builder.addRoute(parts[0], parts[1].toInt())
+    /*
+     * Establish the PPP TUN (see establishPppTun below). through the fallback ladder in
+     * [TunRoutePlan.pppVariants]. Live A17 2026-12-23:
+     * IPCP up, then establish() threw "Cannot set address"
+     * on every L2TP attempt while the Xray TUN shape
+     * established fine on the same phone. One shape, one
+     * opaque system exception, dead tunnel — so each rung
+     * is the reference PPP shape (local/32, default route,
+     * negotiated DNS, no synthetic IPv6 address/route and
+     * NO allowFamily(AF_INET6) — that call would let IPv6
+     * bypass the VPN, the opposite of capturing it; an
+     * unconfigured family is blocked). Later rungs vary
+     * prefix/DNS count for diagnosis and the log records
+     * which rung the system accepted. No rung leaks IPv6.
+     *
+     * First rung keeps the seamless handover (a held
+     * kill-switch TUN stays until the new interface is
+     * up). If it fails AND an old TUN is still held, the
+     * old TUN is closed before the next rung: a duplicate
+     * local address on the still-open old interface is one
+     * of the suspects, and a dead PPP tunnel is worse than
+     * the milliseconds-wide handover gap.
+     */
+    /** Synthetic-NAT state for the current PPP session
+     *  (last TUN rung only): TUN address <-> IPCP local
+     *  address, valid only for [pppNatGen]. A new
+     *  generation can never inherit a stale NAT pair. */
+    @Volatile private var pppNatGen = -1
+    @Volatile private var pppNatLocalIp: String? = null
+    @Volatile private var pppNatSyntheticIp: String? = null
+
+    private fun pppOutbound(gen: Int,
+                            packet: ByteArray): ByteArray {
+        val local = pppNatLocalIp
+        val synthetic = pppNatSyntheticIp
+        return if (gen == pppNatGen && local != null &&
+                synthetic != null)
+            PppNat.rewriteOutbound(packet, synthetic, local)
+        else packet
+    }
+
+    private fun pppInbound(gen: Int,
+                           packet: ByteArray): ByteArray {
+        val local = pppNatLocalIp
+        val synthetic = pppNatSyntheticIp
+        return if (gen == pppNatGen && local != null &&
+                synthetic != null)
+            PppNat.rewriteInbound(packet, local, synthetic)
+        else packet
+    }
+
+    private fun sameSubnet(a: String, b: String,
+                           prefix: Int): Boolean {
+        fun bits(ip: String): Long? {
+            val parts = ip.split('.')
+            if (parts.size != 4) return null
+            var value = 0L
+            for (part in parts) {
+                val octet = part.toIntOrNull()
+                    ?.takeIf { it in 0..255 } ?: return null
+                value = (value shl 8) or octet.toLong()
+            }
+            return value
         }
-        // Full-tunnel PPP is IPv4-only (IPCP), but without a
-        // v6 capture all IPv6 traffic leaked OUTSIDE the
-        // tunnel. Capture ::/0 into the TUN like the Xray
-        // path; the PPP peer drops it, apps fall back to v4.
-        // Address first, and failure is explicit (throws to
-        // the caller) instead of a silent v6 leak.
-        builder.addAddress("fd00:1::1", 126)
-        builder.addRoute("::", 0)
-        applySplitTunnel(builder)
-        // Outer sockets are protect()ed individually, so the app
-        // itself stays in the tunnel for leak checks / speed tests.
-        return builder.establish()
+        val av = bits(a) ?: return false
+        val bv = bits(b) ?: return false
+        if (prefix <= 0) return true
+        val mask = (0xffffffffL shl (32 - prefix)) and
+            0xffffffffL
+        return (av and mask) == (bv and mask)
+    }
+
+    private fun establishPppTun(cfg: PppIpConfig, gen: Int):
+            ParcelFileDescriptor? {
+        pppNatGen = -1
+        pppNatLocalIp = null
+        pppNatSyntheticIp = null
+        // Diagnostic for the next A17 log: is the IPCP
+        // address already assigned to another interface,
+        // or inside an underlying interface's subnet?
+        // Interface names/prefixes only, no other IPs.
+        runCatching {
+            val hits = mutableListOf<String>()
+            val ifaces = java.net.NetworkInterface
+                .getNetworkInterfaces()
+            while (ifaces.hasMoreElements()) {
+                val iface = ifaces.nextElement()
+                for (addr in iface.interfaceAddresses) {
+                    val host = addr.address.hostAddress
+                        ?: continue
+                    if (host == cfg.localIp)
+                        hits += "${iface.name}=local"
+                    else if (':' !in host &&
+                            addr.networkPrefixLength in 0..30 &&
+                            sameSubnet(host, cfg.localIp,
+                                addr.networkPrefixLength
+                                    .toInt()))
+                        hits += "${iface.name}/" +
+                            addr.networkPrefixLength
+                }
+            }
+            val held = synchronized(tunLock) {
+                tunFd != null }
+            AppLog.add("PPP TUN diagnostic: " +
+                "heldTun=$held local=${cfg.localIp} " +
+                "overlap=" +
+                hits.ifEmpty { listOf("none") })
+        }
+        val variants = TunRoutePlan.pppVariants(
+            cfg.localIp, cfg.dns1, cfg.dns2)
+        var lastError: Exception? = null
+        for ((index, variant) in variants.withIndex()) {
+            if (index > 0) {
+                val heldOld = synchronized(tunLock) {
+                    tunFd != null }
+                if (heldOld) {
+                    AppLog.add("PPP TUN: بستن TUN قبلی قبل " +
+                        "از تلاش بعدی (آدرس تکراری روی " +
+                        "اینترفیس قبلی ممکنه علت رد باشه)")
+                    closeTunLocked()
+                    killSwitchHeld = false
+                    // netd teardown is async: establishing
+                    // instantly can still see the old
+                    // interface's address and fail with
+                    // "Cannot set address".
+                    try { Thread.sleep(300) }
+                    catch (e: Exception) { }
+                }
+            }
+            var stage = "builder"
+            try {
+                val builder = Builder()
+                    .setSession("Kaveh")
+                stage = "setMtu"
+                if (variant.mtu != 0)
+                    builder.setMtu((variant.mtu ?: cfg.mtu)
+                        .coerceIn(576, 1280))
+                stage = "addAddress"
+                for ((ip, prefix) in variant.addresses)
+                    builder.addAddress(ip, prefix)
+                stage = "addRoute"
+                for (route in variant.routes) {
+                    val parts = route.split("/")
+                    builder.addRoute(parts[0],
+                        parts[1].toInt())
+                }
+                stage = "addDnsServer"
+                var dnsOk = 0
+                for (server in variant.dns)
+                    if (runCatching {
+                            builder.addDnsServer(server)
+                        }.isSuccess) dnsOk++
+                if (dnsOk == 0) builder.addDnsServer("1.1.1.1")
+                stage = "splitTunnel"
+                applySplitTunnel(builder)
+                // Tunnelix/Xray parity: the VPN network
+                // itself is not metered.
+                if (android.os.Build.VERSION.SDK_INT >= 29)
+                    runCatching { builder.setMetered(false) }
+                stage = "establish"
+                // Outer sockets are protect()ed individually,
+                // so the app itself stays in the tunnel for
+                // leak checks / speed tests.
+                val fd = builder.establish()
+                if (fd != null) {
+                    if (variant.natLocalIp != null) {
+                        pppNatGen = gen
+                        pppNatLocalIp = variant.natLocalIp
+                        pppNatSyntheticIp =
+                            variant.addresses.first().first
+                        AppLog.add("PPP TUN: آدرس IPCP روی " +
+                            "TUN رد شد؛ آدرس مصنوعی " +
+                            "${pppNatSyntheticIp} با NAT به " +
+                            "${variant.natLocalIp} فعال شد")
+                    }
+                    AppLog.add("PPP TUN ساخته شد " +
+                        "(variant=${variant.name} " +
+                        "addr=${variant.addresses} " +
+                        "dns=${variant.dns.size} " +
+                        "routes=${variant.routes.size} " +
+                        "mtu=${cfg.mtu.coerceIn(576, 1280)})")
+                    return fd
+                }
+                lastError = IllegalStateException(
+                    "establish null برگردوند")
+                AppLog.add("PPP TUN variant=${variant.name} " +
+                    "ساخته نشد: اجازه VPN نیست یا VPN " +
+                    "دیگه‌ای فعاله")
+            } catch (e: Exception) {
+                lastError = e
+                AppLog.add("PPP TUN variant=${variant.name} " +
+                    "stage=$stage " +
+                    "رد شد: " + e.javaClass.simpleName +
+                    ": " + CoreLogMask.mask(
+                        e.message ?: "") +
+                    " addr=${variant.addresses} " +
+                    "dns=${variant.dns} " +
+                    "routes=${variant.routes}")
+            }
+        }
+        throw IllegalStateException(
+            "همه شکل‌های TUN رد شدن؛ آخرین خطا: " +
+                (lastError?.message
+                    ?: lastError?.javaClass?.simpleName
+                    ?: "نامشخص"))
     }
 
     /** Pump TUN -> engine. Engine -> TUN is writeToTun.
@@ -945,7 +1215,12 @@ class KavehVpnService : VpnService() {
                     host = host, port = port,
                     username = user, password = pass,
                     protect = { sock -> protect(sock) },
-                    log = { if (gen == generation) VpnState.setLog(it) },
+                    log = {
+                        if (gen == generation) {
+                            VpnState.setLog(it)
+                            AppLog.add(CoreLogMask.mask(it))
+                        }
+                    },
                     onIpConfig = { cfg ->
                         // Generation check: a cancelled/switched
                         // attempt must not establish a zombie TUN
@@ -953,7 +1228,7 @@ class KavehVpnService : VpnService() {
                         if (gen != generation)
                             throw IllegalStateException("cancelled")
                         val fd = try {
-                            establishPppTun(cfg)
+                            establishPppTun(cfg, gen)
                         } catch (e: Exception) {
                             throw IllegalStateException(
                                 "TUN ساخته نشد: " +
@@ -969,7 +1244,9 @@ class KavehVpnService : VpnService() {
                         }
                         markConnected()
                     },
-                    onIpPacket = { pkt -> writeToTun(gen, pkt) },
+                    onIpPacket = { pkt ->
+                        writeToTun(gen,
+                            pppInbound(gen, pkt)) },
                     onClosed = { reason ->
                         if (gen == generation)
                             failSession(gen, reason,
@@ -982,7 +1259,8 @@ class KavehVpnService : VpnService() {
                 sstp = c
                 c.connect()
                 if (gen != generation) { c.close(); return@Thread }
-                startTunPump(gen) { pkt -> c.sendIpPacket(pkt) }
+                startTunPump(gen) { pkt ->
+                    c.sendIpPacket(pppOutbound(gen, pkt)) }
                 checkPppTraffic(gen, "SSTP")
                 c.runLoop()
             } catch (e: Exception) {
@@ -1032,7 +1310,7 @@ class KavehVpnService : VpnService() {
                         if (gen != generation)
                             throw IllegalStateException("cancelled")
                         val fd = try {
-                            establishPppTun(cfg)
+                            establishPppTun(cfg, gen)
                         } catch (e: Exception) {
                             throw IllegalStateException(
                                 "TUN ساخته نشد: " +
@@ -1048,7 +1326,9 @@ class KavehVpnService : VpnService() {
                         }
                         markConnected()
                     },
-                    onIpPacket = { pkt -> writeToTun(gen, pkt) },
+                    onIpPacket = { pkt ->
+                        writeToTun(gen,
+                            pppInbound(gen, pkt)) },
                     onClosed = { reason ->
                         if (gen == generation)
                             failSession(gen, reason,
@@ -1061,7 +1341,8 @@ class KavehVpnService : VpnService() {
                 l2tp = c
                 c.connect()
                 if (gen != generation) { c.close(); return@Thread }
-                startTunPump(gen) { pkt -> c.sendIpPacket(pkt) }
+                startTunPump(gen) { pkt ->
+                    c.sendIpPacket(pppOutbound(gen, pkt)) }
                 checkPppTraffic(gen, "L2TP")
                 c.runLoop()
             } catch (e: Exception) {
@@ -1138,8 +1419,12 @@ class KavehVpnService : VpnService() {
                 val c = AmneziaWgClient(
                     config = cfg,
                     protect = { sock -> protect(sock) },
-                    log = { if (gen == generation)
-                        VpnState.setLog(it) },
+                    log = {
+                        if (gen == generation) {
+                            VpnState.setLog(it)
+                            AppLog.add(CoreLogMask.mask(it))
+                        }
+                    },
                     onIpConfig = { ipCfg ->
                         if (gen != generation)
                             throw IllegalStateException("cancelled")
@@ -1935,6 +2220,11 @@ class KavehVpnService : VpnService() {
         const val EXTRA_SS_RELAY_HOST = "ss_relay_host"
         const val EXTRA_SS_RELAY_PORT = "ss_relay_port"
         const val EXTRA_SS_RELAY_OBFS_HOST = "ss_relay_obfs_host"
+        /** Overall traffic-check cap (~60s) and the
+         *  minimum window a further retry needs. */
+        private const val TRAFFIC_CHECK_CAP_MS = 90_000L
+        private const val TRAFFIC_CHECK_MIN_RETRY_MS =
+            15_000L
         private const val CHANNEL = "kaveh_vpn"
         private const val NOTIF_ID = 1
 
@@ -2280,14 +2570,39 @@ object VpnState {
         return healthPass
     }
 
-    /** Real HTTPS delay through the ACTIVE core, or null.
+    /** Outcome of one health probe, with the exact stage
+     *  that failed. Live A17 2026-12-23: MASQUE:4443 and a
+     *  Shadowsocks server both logged only "جواب نداد" +
+     *  a generic guess (server/password/method/filtering),
+     *  while WARP h2 answered in 1443ms through the same
+     *  probe — the probe path works, the error detail was
+     *  being swallowed. [stage] is one of: no-core,
+     *  health-inbound, socks-auth, socks-connect (the core
+     *  could not open the connection through the proxy
+     *  outbound: server dead/blocked/wrong credentials),
+     *  tls (outbound connected, TLS to the test site did
+     *  not finish), http (test site answered non-204),
+     *  timeout:<stage>, io:<stage>. */
+    data class DelayProbe(
+        val ms: Long?,
+        val stage: String,
+        val detail: String?,
+    )
+
+    fun measureActiveDelay(url: String): Long? =
+        measureActiveDelayDetailed(url).ms
+
+    /** Real HTTPS delay through the ACTIVE core.
      *  Blocking; call off the main thread. Probes the
-     *  dedicated loopback health inbound (10809, no auth,
-     *  routed straight to proxy): sharing auth, split-WG
-     *  direct tail and iran-direct can never fake or block
-     *  the result. */
-    fun measureActiveDelay(url: String): Long? = try {
-        if (activeController == null) null else {
+     *  dedicated loopback health inbound (10809, routed
+     *  straight to proxy): sharing auth, split-WG direct
+     *  tail and iran-direct can never fake or block the
+     *  result. */
+    fun measureActiveDelayDetailed(url: String): DelayProbe {
+        if (activeController == null)
+            return DelayProbe(null, "no-core", null)
+        var stage = "health-inbound"
+        return try {
             val t0 = System.currentTimeMillis()
             val u = java.net.URL(url)
             val host = u.host
@@ -2295,21 +2610,32 @@ object VpnState {
                 else if (u.protocol == "https") 443 else 80
             val path = (u.path.ifEmpty { "/" }) +
                 (u.query?.let { "?$it" } ?: "")
+            // 15s total budget, 12s per stage: slow SS/
+            // MASQUE exits from Iran blew the old 6s
+            // per-read cap and read as "no traffic".
+            val deadline = System.currentTimeMillis() +
+                15_000
+            fun remaining(): Int = (deadline -
+                System.currentTimeMillis())
+                .coerceIn(1, 12_000).toInt()
             val raw = java.net.Socket()
             raw.connect(java.net.InetSocketAddress(
-                "127.0.0.1", 10809), 6_000)
-            raw.soTimeout = 6_000
+                "127.0.0.1", 10809), remaining())
+            raw.soTimeout = remaining()
             val out = raw.getOutputStream()
             val inp = raw.getInputStream()
             fun readN(n: Int): ByteArray {
                 val b = ByteArray(n); var got = 0
                 while (got < n) {
+                    raw.soTimeout = remaining()
                     val r = inp.read(b, got, n - got)
-                    if (r < 0) throw java.io.EOFException()
+                    if (r < 0) throw java.io.EOFException(
+                        "eof@$stage")
                     got += r
                 }
                 return b
             }
+            stage = "socks-auth"
             // SOCKS5 greeting: user/pass when we have one.
             val pass = healthPass
             if (pass.isNotEmpty()) {
@@ -2330,6 +2656,7 @@ object VpnState {
                 out.write(byteArrayOf(5, 1, 0)); out.flush()
                 readN(2)
             }
+            stage = "socks-connect"
             val hostBytes = host.toByteArray(Charsets.UTF_8)
             out.write(byteArrayOf(5, 1, 0, 3,
                 hostBytes.size.toByte()))
@@ -2339,7 +2666,8 @@ object VpnState {
             out.flush()
             val head = readN(4)
             if (head[1].toInt() != 0)
-                throw java.io.IOException("socks connect")
+                throw java.io.IOException(
+                    "socks reply " + (head[1].toInt() and 0xff))
             when (head[3].toInt()) {
                 1 -> readN(4)
                 3 -> readN(readN(1)[0].toInt() and 0xff)
@@ -2347,6 +2675,7 @@ object VpnState {
                 else -> throw java.io.IOException("socks atyp")
             }
             readN(2)
+            stage = "tls"
             val sock: java.net.Socket =
                 if (u.protocol == "https") {
                     val ssl = (javax.net.ssl.SSLSocketFactory
@@ -2361,9 +2690,11 @@ object VpnState {
                         params.serverNames = listOf(
                             javax.net.ssl.SNIHostName(host))
                     ssl.sslParameters = params
+                    ssl.soTimeout = remaining()
                     ssl.startHandshake()
                     ssl
                 } else raw
+            stage = "http"
             val req = "GET $path HTTP/1.1\r\n" +
                 "Host: $host\r\nConnection: close\r\n\r\n"
             sock.getOutputStream().write(
@@ -2382,7 +2713,16 @@ object VpnState {
             if (code == 204 || (code != null &&
                     code in 200..299 &&
                     !url.contains("generate_204")))
-                System.currentTimeMillis() - t0 else null
+                DelayProbe(
+                    System.currentTimeMillis() - t0, "ok", null)
+            else DelayProbe(null, "http",
+                "HTTP " + (code?.toString() ?: "نامشخص"))
+        } catch (e: java.net.SocketTimeoutException) {
+            DelayProbe(null, "timeout:$stage",
+                e.message ?: "timeout")
+        } catch (e: Exception) {
+            DelayProbe(null, "io:$stage",
+                (e.message ?: e.javaClass.simpleName))
         }
-    } catch (e: Exception) { null }
+    }
 }

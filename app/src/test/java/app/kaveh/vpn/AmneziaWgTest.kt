@@ -269,7 +269,8 @@ class AmneziaWgTest {
     }
 
     private fun runClient(
-        cfg: ServerConfig, responder: Responder):
+        cfg: ServerConfig, responder: Responder,
+        logs: MutableList<String>? = null):
             Pair<AmneziaWgClient, LinkedBlockingQueue<ByteArray>> {
         val inbound = LinkedBlockingQueue<ByteArray>()
         val client = AmneziaWgClient(
@@ -280,6 +281,7 @@ class AmneziaWgTest {
                     responder.toClient.poll(
                         timeoutMs.toLong(), TimeUnit.MILLISECONDS)
                 }),
+            log = { logs?.add(it) },
             onIpPacket = { inbound.add(it) })
         client.connect(10_000)
         val loop = Thread { client.runLoop() }
@@ -380,11 +382,108 @@ class AmneziaWgTest {
             ServerConfig("x", "x", Protocol.AMNEZIAWG, "h", 1,
                 raw = "[Interface]\n$conf\n[Peer]\n"))
         val responder = Responder(awg, cookieFirst = true)
+        val logs = mutableListOf<String>()
         val (client, inbound) = runClient(
-            clientConfig(responder, conf), responder)
+            clientConfig(responder, conf), responder, logs)
         client.sendIpPacket(ipPacket(0x22))
         assertNotNull(inbound.poll(5, TimeUnit.SECONDS))
         client.close()
+        // Stage log: attempt 1, cookie, attempt 2 with
+        // cookie, valid response, connected.
+        assertTrue(logs.toString(), logs.any {
+            it.contains("شروع اتصال") })
+        assertTrue(logs.toString(), logs.any {
+            it.contains("هندشیک فرستاده شد (تلاش 1") })
+        assertTrue(logs.toString(), logs.any {
+            it.contains("کوکی سرور رسید") })
+        assertTrue(logs.toString(), logs.any {
+            it.contains("تلاش 2") && it.contains("با کوکی") })
+        assertTrue(logs.toString(), logs.any {
+            it.contains("پاسخ هندشیک سرور رسید و معتبر بود") })
+        assertTrue(logs.toString(), logs.any {
+            it.contains("وصل شد") })
+    }
+
+    /** Regression (A17 2026-12-23): silent server used to
+     *  leave ~24s of "connecting…" with no Log-tab line.
+     *  Every stage must log, retries must say no answer
+     *  yet, and the timeout must name attempts + silence. */
+    @Test fun timeoutSilentServerStageLogs() {
+        val responder = Responder(AwgParams())
+        val logs = mutableListOf<String>()
+        val client = AmneziaWgClient(
+            config = clientConfig(responder, ""),
+            fakeTransport = Pair(
+                { },
+                { timeoutMs ->
+                    Thread.sleep(timeoutMs.toLong()); null }),
+            log = { logs.add(it) },
+            handshakeRetryMs = 300)
+        val e = assertThrows(IllegalStateException::class.java) {
+            client.connect(2_500)
+        }
+        assertTrue(e.message, e.message!!.contains("جواب نداد"))
+        assertTrue(e.message, e.message!!.contains("هیچ پکتی"))
+        assertTrue(logs.toString(), logs.any {
+            it.contains("شروع اتصال به 203.0.113.7:51820") })
+        assertTrue(logs.toString(), logs.any {
+            it.contains("هندشیک فرستاده شد (تلاش 1") })
+        assertTrue(logs.toString(), logs.count {
+            it.contains("هنوز پاسخ هندشیک نیامده") } >= 2)
+        assertTrue(logs.toString(), logs.any {
+            it.contains("هندشیک فرستاده شد (تلاش 3") })
+        assertTrue(logs.toString(), logs.last().contains("تایم‌اوت"))
+        // No key material in the stage log.
+        assertTrue(logs.none {
+            it.contains(b64(responder.serverPub)) })
+    }
+
+    /** Server answering garbage is a different diagnosis
+     *  than a silent server: invalid/unrelated packets log
+     *  as they arrive and the timeout reason says so. */
+    @Test fun timeoutInvalidPacketsStageLogs() {
+        val responder = Responder(AwgParams())
+        val logs = mutableListOf<String>()
+        var receives = 0
+        val client = AmneziaWgClient(
+            config = clientConfig(responder, ""),
+            fakeTransport = Pair(
+                { },
+                { timeoutMs ->
+                    when (receives++) {
+                        0 -> ByteArray(40) { 0x55 }
+                        // Response-shaped (magic 2, 92 bytes)
+                        // but sender index/mac1 are garbage.
+                        1 -> ByteArray(92).also { it[0] = 2 }
+                        else -> {
+                            Thread.sleep(timeoutMs.toLong()); null
+                        }
+                    }
+                }),
+            log = { logs.add(it) })
+        val e = assertThrows(IllegalStateException::class.java) {
+            client.connect(1_600)
+        }
+        assertTrue(logs.toString(), logs.any {
+            it.contains("پکت نامربوط رسید (40 بایت)") })
+        assertTrue(logs.toString(), logs.any {
+            it.contains("پاسخ هندشیک رسید ولی معتبر نبود") })
+        assertTrue(e.message,
+            e.message!!.contains("پاسخ معتبر هندشیک نبود"))
+        assertTrue(e.message,
+            e.message!!.contains("پاسخ نامعتبر: 1"))
+        assertTrue(e.message,
+            e.message!!.contains("پکت نامربوط: 1"))
+    }
+
+    @Test fun maskEndpointIpForStageLog() {
+        assertEquals("203.0.*.*",
+            AmneziaWgClient.maskEndpointIp("203.0.113.7"))
+        assertEquals("2001:*",
+            AmneziaWgClient.maskEndpointIp("2001:db8::1"))
+        assertEquals("*",
+            AmneziaWgClient.maskEndpointIp("not-an-ip"))
+        assertEquals("*", AmneziaWgClient.maskEndpointIp(""))
     }
 
     @Test fun plainWireGuardParamsStillWork() {

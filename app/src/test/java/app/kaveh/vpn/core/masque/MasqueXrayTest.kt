@@ -67,10 +67,13 @@ class MasqueXrayTest {
     check("disableSni omits serverName",
         !noSni.contains("serverName"))
 
-    // mtu clamped to core range 1280..65535.
+    // vc262: no undocumented "mtu" in outbound settings
+    // (core docs/v2rayNG: address/port/remoteDNS only);
+    // cfg.mtu shapes the TUN, not this JSON.
     val lowMtu = MasqueXray.outboundJson(
         cfg.copy(mtu = 576), MasqueVHttp.H3)
-    check("mtu clamped up to 1280", lowMtu.contains("\"mtu\":1280"))
+    check("no mtu field in masque settings",
+        !lowMtu.contains("\"mtu\""))
 
     // Auto policy: h3 first, h2 fallback, learned leg first,
     // explicit modes never fall back.

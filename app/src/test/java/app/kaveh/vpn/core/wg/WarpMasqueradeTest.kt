@@ -307,8 +307,8 @@ private fun testNode() {
     check(node.params["mtu"] == "1280", "node mtu")
     check(node.params["persistentKeepalive"] == "25",
         "node keepalive")
-    check("reserved" !in node.params,
-        "reserved NOT written by default (spec 2.2)")
+    check(node.params["reserved"] == "12,34,56",
+        "reserved written by default (vc262)")
     check(node.params["masqueradeIp"] == "quic" &&
         node.params["masqueradeId"] == "www.google.com" &&
         node.params["masqueradeIb"] == "chrome",
@@ -357,6 +357,7 @@ private fun testNode() {
         endpointHost = "188.114.96.1", endpointPort = 4500,
         masquerade = WarpMasqueradeParams(
             ip = MasqueradeProtocol.STUN, id = "www.google.com"),
+        reservedClientId = clientId,
         random = random)
     check("masqueradeId" !in stunNode.params &&
         "masqueradeIb" !in stunNode.params,

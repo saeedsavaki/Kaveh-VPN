@@ -158,12 +158,23 @@ private fun testReservedAndHelpers() {
 private fun testRegisterWarp() {
     var seenHeaders: Map<String, String> = emptyMap()
     var seenBody = ""
-    val t = FakeTransport { host, _, _, headers, body, split ->
-        seenHeaders = headers; seenBody = body
-        http(host, split, 200, REG_BODY)
+    var enableBody = ""
+    val t = FakeTransport { host, method, _, headers, body, split ->
+        if (method == "POST") {
+            seenHeaders = headers; seenBody = body
+        } else enableBody = body
+        http(host, split, 200,
+            if (method == "PATCH")
+                "{\"warp_enabled\":true}" else REG_BODY)
     }
     val res = clientWith(t).registerWarp()
-    checkEq("register first host", 1, t.calls.size)
+    checkEq("register first host + enable", 2, t.calls.size)
+    check("enable patch path",
+        t.calls[1].startsWith("PATCH") &&
+            "/v0a2158/reg/dev-1" in t.calls[1])
+    check("enable patch body",
+        "\"warp_enabled\":true" in enableBody)
+    check("account warpEnabled", res.account.warpEnabled)
     check("register path v0a2158",
         "/v0a2158/reg" in t.calls[0] &&
             "api.devices.cloudflare.com" in t.calls[0])
@@ -204,7 +215,7 @@ private fun testHostFallbackRules() {
         else http(host, split, 200, REG_BODY)
     }
     clientWith(t1).registerWarp()
-    checkEq("tcp fail falls to next host", 2, t1.calls.size)
+    checkEq("tcp fail falls to next host", 3, t1.calls.size)
 
     // HTTP error is final: no next host.
     val t2 = FakeTransport { host, _, _, _, _, split ->
@@ -223,7 +234,7 @@ private fun testHostFallbackRules() {
         else netErr(host, split, WarpStage.TLS, tcp = true)
     }
     val r3 = clientWith(t3).registerWarp()
-    checkEq("split round after tls fails", 3, t3.calls.size)
+    checkEq("split round after tls fails", 4, t3.calls.size)
     check("split on first eligible host",
         "devices" in t3.calls[2] && "split=true" in t3.calls[2])
     check("bypassed flag", r3.bypassedRestriction)
@@ -247,10 +258,12 @@ private fun testLicense() {
     var licCall = ""
     var licAuth: String? = null
     val t = FakeTransport { host, method, path, headers, _, split ->
-        if (method == "PATCH") {
+        if (method == "PATCH" && path.endsWith("/account")) {
             licCall = "$method $host$path split=$split"
             licAuth = headers["Authorization"]
             http(host, split, 200, """{"warp_plus":true}""")
+        } else if (method == "PATCH") {
+            http(host, split, 200, """{"warp_enabled":true}""")
         } else http(host, split, 200, REG_BODY)
     }
     val r = clientWith(t).registerWarp(license = "LIC-KEY")
@@ -295,7 +308,13 @@ private fun testMasqueEnroll() {
                     "v4" to "172.16.0.2", "v6" to "2606::2")))))
     var patchBody = ""
     val t = FakeTransport { host, method, path, _, body, split ->
-        if (method == "PATCH") {
+        if (method == "PATCH" &&
+            "warp_enabled" in body) {
+            check("masque enable path",
+                path == "/v0a2158/reg/dev-1")
+            http(host, split, 200,
+                "{\"warp_enabled\":true}")
+        } else if (method == "PATCH") {
             patchBody = body
             check("enroll path", path == "/v0a2158/reg/dev-1")
             http(host, split, 200, enrollBody)
@@ -320,6 +339,7 @@ private fun testMasqueEnroll() {
     checkEq("server host :0 stripped", "162.159.198.1", r.account.server)
     checkEq("server port from ports[0]", 443, r.account.port)
     checkEq("masque device id", "dev-1", r.account.deviceId)
+    check("masque warpEnabled", r.account.warpEnabled)
 
     // Enroll HTTP failure throws.
     val t2 = FakeTransport { host, method, _, _, _, split ->
@@ -609,8 +629,10 @@ private fun testNodes() {
         node.params["address"])
     checkEq("wg node allowed", "0.0.0.0/0,::/0",
         node.params["allowedIPs"])
-    check("wg node NO reserved by default",
-        "reserved" !in node.params)
+    // vc262: reserved by DEFAULT — without client_id
+    // Cloudflare handshakes but passes no data.
+    checkEq("wg node reserved by default", "0,1,2",
+        node.params["reserved"])
     checkEq("wg node raw empty", "", node.raw)
     checkEq("wg node name", "🔥☁️ WARP", node.name)
 
@@ -636,7 +658,8 @@ private fun testNodes() {
     checkEq("awg masquerade id", "www.microsoft.com",
         awgNode.params["id"])
     checkEq("awg masquerade ib", "chrome", awgNode.params["ib"])
-    check("awg node no reserved", "reserved" !in awgNode.params)
+    checkEq("awg node reserved by default", "0,1,2",
+        awgNode.params["reserved"])
     check("awg node carries generated I1",
         awgNode.params["amnezia"]!!.contains("I1 = <b 0x"))
     // Deterministic id: same endpoint -> same id (merge in place).

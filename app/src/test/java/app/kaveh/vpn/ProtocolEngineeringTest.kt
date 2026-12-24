@@ -189,10 +189,12 @@ class ProtocolEngineeringTest {
         assertEquals(null, r.ms)
     }
 
-    @Test fun openConnectIsFullConnect() {
-        assertTrue(TestPlan.isFullConnect(
+    @Test fun openConnectPingDoesNotLogin() {
+        // Ping is the first step of connect, no login
+        // (Saeid: ping must not log in).
+        assertTrue(!TestPlan.isFullConnect(
             Protocol.OPENCONNECT))
-        assertTrue(HandshakeTester.isFullConnectProtocol(
+        assertTrue(!HandshakeTester.isFullConnectProtocol(
             Protocol.OPENCONNECT))
         assertEquals(4, TestPlan.FULL_CONNECT_PARALLELISM)
     }

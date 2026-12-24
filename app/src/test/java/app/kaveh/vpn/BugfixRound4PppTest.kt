@@ -223,7 +223,9 @@ class BugfixRound4PppTest {
         // Ping classification in TestDesign.
         assertFalse(HandshakeTester.isFullConnectProtocol(
             Protocol.SSTP))
-        assertTrue(HandshakeTester.isFullConnectProtocol(
+        // vc262: OpenConnect ping is the no-login
+        // TLS/HTTP gate too; login only on connect.
+        assertFalse(HandshakeTester.isFullConnectProtocol(
             Protocol.OPENCONNECT))
         assertEquals("پینگ SSTP",
             HandshakeTester.testLabelFa(Protocol.SSTP))

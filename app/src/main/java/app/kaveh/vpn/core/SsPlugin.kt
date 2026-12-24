@@ -226,7 +226,14 @@ object SsPlugin {
                             "sni" to host,
                             "alpn" to "h2",
                             "headerType" to "none",
-                        ) + pinOverrides, forceMux = mux)
+                        ) + pinOverrides,
+                        // mux.cool over gRPC: the transport
+                        // already multiplexes and servers
+                        // reject mux streams there (same
+                        // rule as muxApplies). A mux=1 opt
+                        // on a grpc plugin used to force it
+                        // anyway and blackhole the config.
+                        forceMux = false)
                     else -> Plan.Unsupported(
                         "پلاگین Shadowsocks با حالت «$mode» " +
                             "پشتیبانی نمی‌شه؛ این سرور وصل نمی‌شه.")

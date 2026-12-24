@@ -272,11 +272,13 @@ object WarpMasquerade {
      * defaults; no DNS in the node (the service falls back to
      * 1.1.1.1 for the TUN).
      *
-     * Reserved bytes are NOT written by default (spec 2.2: DPI
-     * recognises WARP by client_id). [includeReserved] is the
-     * explicit opt-in for networks where traffic does not flow
-     * without it; it needs the engine patch in src/patches,
-     * because AmneziaWgClient does not send reserved yet.
+     * Reserved bytes ARE written by default: Cloudflare
+     * routes WARP by the client_id header bytes, and
+     * without them the handshake completes but no data
+     * passes (A17 vc262: every WARP AWG candidate
+     * silent). AmneziaWgClient sends them via
+     * AwgParams.headerMagic. [includeReserved]=false is
+     * the deliberate opt-out (tests/experiments only).
      * The ip/id/ib source is kept in params so the decoy can
      * be re-rolled on the cached account without re-registering.
      */
@@ -289,7 +291,7 @@ object WarpMasquerade {
         addressV6: String? = null,
         masquerade: WarpMasqueradeParams = WarpMasqueradeParams(),
         reservedClientId: String? = null,
-        includeReserved: Boolean = false,
+        includeReserved: Boolean = true,
         keepaliveSec: Int = 25,
         mtu: Int = 1280,
         warpPlus: Boolean = false,

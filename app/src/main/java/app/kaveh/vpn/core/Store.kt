@@ -29,7 +29,10 @@ object ConfigStore {
             c.pingMs?.toString() ?: "", c.speedMbps?.toString() ?: "",
             c.testLevel.name, if (c.isWarpGenerated) "1" else "0",
             c.usedBytes.toString(), c.avgSpeedMbps?.toString() ?: "",
-            c.sessions.toString()
+            c.sessions.toString(),
+            // Column 18 (alive verdict); older stores have
+            // 17 columns and read back as alive=null.
+            when (c.alive) { true -> "1"; false -> "0"; null -> "" }
         ).joinToString("\t")
     }
 
@@ -67,7 +70,9 @@ object ConfigStore {
             isWarpGenerated = f[13] == "1",
             usedBytes = (f[14].toLongOrNull() ?: 0).coerceAtLeast(0),
             avgSpeedMbps = cleanDouble(f[15]),
-            sessions = (f[16].toIntOrNull() ?: 0).coerceAtLeast(0)
+            sessions = (f[16].toIntOrNull() ?: 0).coerceAtLeast(0),
+            alive = when (f.getOrNull(17)) {
+                "1" -> true; "0" -> false; else -> null }
         )
     }
 
@@ -218,7 +223,7 @@ object ConfigMerge {
                 // test_error wins over a kept ping (coherent
                 // card: error shown, not a stale number).
                 val keepVerdict = cfg.pingMs == null &&
-                    !dialChanged
+                    cfg.alive == null && !dialChanged
                 val oldError = old.params["test_error"]
                 var mergedParams = cfg.params
                 if (keepVerdict && oldError != null)
@@ -241,6 +246,12 @@ object ConfigMerge {
                         cfg.testLevel
                         else if (dialChanged) TestLevel.NONE
                         else old.testLevel,
+                    alive = cfg.alive ?: if (
+                        dialChanged ||
+                        mergedParams["test_error"] != null)
+                        if (mergedParams["test_error"] != null &&
+                            !dialChanged) false else null
+                        else old.alive,
                     usedBytes = old.usedBytes,
                     avgSpeedMbps = if (dialChanged) null
                         else old.avgSpeedMbps,

@@ -1756,6 +1756,17 @@ object XrayConfigBuilder {
                         }
                     }
                 }
+                // WARP node built by an old version without
+                // client_id reserved bytes handshakes but
+                // passes no data (vc262: every WARP server
+                // silent). Fail loudly toward regeneration;
+                // new nodes carry reserved by default.
+                if (c.isWarpGenerated && reserved.size != 3)
+                    throw IllegalArgumentException(
+                        "این سرور WARP قدیمیه و client_id " +
+                            "نداره؛ بدون اون ترافیک رد " +
+                            "نمی‌شه. از بخش WARP دوباره " +
+                            "سرور بساز.")
                 val reservedJson = if (reserved.size == 3)
                     """, "reserved": [${reserved.joinToString(",")}]""" else ""
                 // AmneziaWG has its own engine now; this branch

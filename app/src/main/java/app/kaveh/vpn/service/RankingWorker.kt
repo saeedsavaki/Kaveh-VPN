@@ -56,6 +56,7 @@ internal fun mergeStoredTestFields(
         if (storedAt <= uiAt) cfg
         else cfg.copy(
             pingMs = s.pingMs,
+            alive = s.alive,
             testLevel = s.testLevel,
             params = cfg.params +
                 listOfNotNull(
@@ -89,9 +90,11 @@ class RankingWorker(context: Context, params: WorkerParameters) :
             // are skipped: without the core their probe is a plain
             // TCP connect, which must not overwrite a real Xray
             // ping (or erase it with null on failure).
-            // L2TP/SSTP/OpenConnect skipped too: their test
-            // is a full login; background logins every 6h
-            // risk lockout. SOCKS/HTTP/WireGuard ride Xray
+            // L2TP skipped via isFullConnect=false but
+            // RealDelay set? No: L2TP IKE gate is cheap;
+            // SSTP/OpenConnect ping gates send NO login
+            // anymore, so background ranking them cannot
+            // lock the account. SOCKS/HTTP/WireGuard ride Xray
             // real-delay in the UI (RealDelay set), so the
             // fallback probe here must not overwrite their
             // real number either.

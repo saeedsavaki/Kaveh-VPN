@@ -203,8 +203,14 @@ data class WarpAwgParams(
 // ---------------------------------------------------------------------
 
 /** Registered WARP WireGuard account. [clientId] is the
- *  base64 3-byte reserved value; it is cached but NOT put on
- *  nodes by default (DPI fingerprints WARP by it). */
+ *  base64 3-byte reserved value; it MUST ride on every
+ *  WARP WireGuard/AWG node: Cloudflare routes by those
+ *  header bytes, and without them the handshake may
+ *  complete but no data passes (A17 vc262: every WARP
+ *  server silent; LxBox PROTOCOLS.md says the same).
+ *  The old "DPI fingerprints WARP by it" default-off
+ *  traded a working tunnel for hiding that never got
+ *  a chance to matter. */
 data class WarpAccount(
     val privKey: String,
     val peerPub: String,
@@ -219,6 +225,13 @@ data class WarpAccount(
     val license: String? = null,
     val warpPlus: Boolean = false,
     val awg: WarpAwgParams? = null,
+    /** PATCH warp_enabled=true succeeded at registration.
+     *  A registered-but-not-enabled device gets no
+     *  handshake from any endpoint (A17: every WARP
+     *  server silent). Old caches read as false and
+     *  must be enabled (WarpClient.enableWarp) or
+     *  re-registered before use. */
+    val warpEnabled: Boolean = false,
 ) {
     val isValid: Boolean
         get() = privKey.isNotBlank() && peerPub.isNotBlank() &&
@@ -241,6 +254,7 @@ data class WarpAccount(
         "license" to license,
         "warp_plus" to warpPlus,
         "awg" to awg?.toJson(),
+        "warp_enabled" to warpEnabled,
     ))
 
     /** Log-safe copy: secrets masked. */
@@ -270,6 +284,8 @@ data class WarpAccount(
                 license = m["license"].asStr(),
                 warpPlus = m["warp_plus"].asBool() ?: false,
                 awg = WarpAwgParams.fromJson(m["awg"].asObj()),
+                warpEnabled = m["warp_enabled"].asBool()
+                    ?: false,
             )
             return if (acc.isValid) acc else null
         }
@@ -293,6 +309,8 @@ data class MasqueAccount(
     val sni: String = "",
     val idleTimeout: String = "",
     val keepAlive: String = "",
+    /** See WarpAccount.warpEnabled. */
+    val warpEnabled: Boolean = false,
 ) {
     val isValid: Boolean
         get() = privKeyDer.isNotBlank() &&
@@ -311,6 +329,7 @@ data class MasqueAccount(
         "sni" to sni,
         "idle_timeout" to idleTimeout,
         "keep_alive" to keepAlive,
+        "warp_enabled" to warpEnabled,
     ))
 
     fun redacted(): MasqueAccount = copy(
@@ -340,6 +359,8 @@ data class MasqueAccount(
                 sni = m["sni"].asStr() ?: "",
                 idleTimeout = m["idle_timeout"].asStr() ?: "",
                 keepAlive = m["keep_alive"].asStr() ?: "",
+                warpEnabled = m["warp_enabled"].asBool()
+                    ?: false,
             )
             return if (acc.isValid) acc else null
         }
@@ -572,12 +593,12 @@ data class WarpEndpointPool(
     val masqueQuickStart: WarpQuickStartMasque? = null,
     val masqueH3HostsExtra: List<String> = emptyList(),
     val masqueH3Ports: List<Int> =
-        listOf(443, 500, 1701, 4500, 4443, 8443, 8095),
+        listOf(8095, 1701, 4500, 4443, 8443, 500, 443),
     val masqueH2V4Cidr: List<String> = emptyList(),
     val masqueH2Exclude: List<String> = emptyList(),
     val masqueH2Ports: List<Int> =
-        listOf(443, 500, 1701, 4500, 4443, 8443, 8095),
-    val masqueRecommendedSni: String = "www.cloudflare.com",
+        listOf(8095, 1701, 4500, 4443, 8443, 500, 443),
+    val masqueRecommendedSni: String = "chatgpt.com",
     val masqueSniPool: List<String> = emptyList(),
 ) {
     /** Hosts where h3 answers: shared preset + h3-only. */
@@ -595,17 +616,17 @@ data class WarpEndpointPool(
         val FALLBACK = WarpEndpointPool(
             wgQuickStart = WarpQuickStartWg(
                 "162.159.192.1:2408", "www.microsoft.com"),
-            masqueHostsPreset = listOf("162.159.198.2", "162.159.199.2"),
+            masqueHostsPreset = listOf("162.159.198.2", "162.159.199.1"),
             masqueQuickStart = WarpQuickStartMasque(
-                "162.159.198.2", 443, "www.microsoft.com"),
-            masqueH3HostsExtra = listOf("162.159.198.1", "162.159.199.1"),
+                "162.159.198.2", 443, "chatgpt.com"),
+            masqueH3HostsExtra = listOf("162.159.199.2", "162.159.198.1"),
             masqueH2V4Cidr =
                 listOf("162.159.198.0/24", "162.159.199.0/24"),
-            masqueH2Exclude = listOf("162.159.198.1", "162.159.199.1"),
+            masqueH2Exclude = listOf("162.159.198.1"),
             wgSniPool = listOf("www.google.com", "www.microsoft.com"),
             masqueSniPool = listOf(
-                "www.cloudflare.com", "www.google.com",
-                "www.microsoft.com"),
+                "chatgpt.com", "www.cloudflare.com",
+                "www.google.com", "www.microsoft.com"),
         )
 
         /**
@@ -881,6 +902,26 @@ private fun randomMasqueCandidate(
     return ScanCandidate(proto, host, port, domain)
 }
 
+/** Auto (vhttp=auto) MASQUE candidate: shared-preset host
+ *  where BOTH h3 and h2 answer, port from the intersection
+ *  of the two legs' port lists (443 when they do not
+ *  overlap). See autoCandidates for why a leg-specific
+ *  host defeats the auto fallback. */
+private fun randomMasqueAutoCandidate(
+    pool: WarpEndpointPool, random: Random,
+): ScanCandidate? {
+    val host = randomMasqueHost(pool, "auto", random)
+        ?: return null
+    val common = pool.masqueH3Ports
+        .filter { it in pool.masqueH2Ports }
+    val port = if (common.isEmpty()) 443
+        else common[random.nextInt(common.size)]
+    val domain = randomFromPool(pool.masqueSniPool, random)
+        ?: pool.masqueRecommendedSni
+    return ScanCandidate(
+        ScanProtocol.MASQUE_H3, host, port, domain)
+}
+
 /**
  * Auto candidate set for one transport: candidate 1 is the
  * pool quick-start default (hardcoded when the pool is
@@ -915,13 +956,17 @@ fun autoCandidates(
     while (out.size < count && attempts < count * 50) {
         attempts++
         val cand = if (masque) {
-            // Random network among those with a source.
-            val nets = mutableListOf<ScanProtocol>()
-            if (p.hasMasqueH3Source) nets += ScanProtocol.MASQUE_H3
-            if (p.hasMasqueH2Source) nets += ScanProtocol.MASQUE_H2
-            if (nets.isEmpty()) null
-            else randomMasqueCandidate(
-                p, nets[random.nextInt(nets.size)], random)
+            // Auto nodes are vhttp=auto: h3 first, h2
+            // fallback ON THE SAME HOST. Drawing the host
+            // from a random leg's source broke that: an
+            // h3-only host (162.159.198.1) has no h2 to
+            // fall back to when QUIC is blocked, and an
+            // h2-only random host burned the 3s h3 probe
+            // budget before h2 even started. Auto hosts
+            // must come from the shared preset where both
+            // legs answer (randomMasqueHost "auto"), on a
+            // port both legs listen on.
+            randomMasqueAutoCandidate(p, random)
         } else {
             randomAwgCandidate(p, allowV6, random)
         } ?: continue
@@ -984,20 +1029,23 @@ private fun warpNodeId(prefix: String, host: String, port: Int,
 }
 
 /**
- * WARP WireGuard node. Plain by default: NO reserved bytes
- * (DPI fingerprints client_id); pass [includeReserved] to
- * write them from the cached client_id. With [awg] the node
- * is AMNEZIAWG and carries the preset plus ip/id/ib for the
- * engine's i1 generation. MTU 1280, keepalive written only
- * when > 0. raw stays empty so the private key never rides
- * in exports/logs.
+ * WARP WireGuard node. Reserved bytes (client_id) are
+ * written BY DEFAULT: without them Cloudflare completes
+ * the handshake but passes no data, which read on the
+ * A17 as "no WARP server answers" (vc262). Only an
+ * explicit [includeReserved]=false omits them (tests /
+ * deliberate experiments). With [awg] the node is
+ * AMNEZIAWG and carries the preset plus ip/id/ib for the
+ * engine's i1 generation. MTU 1280, keepalive written
+ * only when > 0. raw stays empty so the private key
+ * never rides in exports/logs.
  */
 fun warpWgNode(
     account: WarpAccount,
     endpoint: String,
     awg: WarpAwgParams? = null,
     keepalive: Int = WarpApi.DEFAULT_KEEPALIVE,
-    includeReserved: Boolean = false,
+    includeReserved: Boolean = true,
     name: String? = null,
     group: String = "WARP",
 ): ServerConfig {
@@ -1054,9 +1102,15 @@ fun warpWgNode(
         params["persistentKeepalive"] = keepalive.toString()
     }
     if (includeReserved) {
-        account.reserved()?.let {
-            params["reserved"] = it.joinToString(",")
-        }
+        // Missing/invalid client_id = a node that
+        // handshakes and blackholes. Fail here, in
+        // Persian, instead of building a dead server.
+        val reserved = account.reserved()
+            ?: throw IllegalArgumentException(
+                "client_id حساب WARP نیست یا خرابه؛ " +
+                    "بدون اون ترافیک WARP رد نمی‌شه. " +
+                    "حساب WARP رو دوباره ثبت کن.")
+        params["reserved"] = reserved.joinToString(",")
     }
     val tag = name ?: if (account.warpPlus) "🔥☁️ WARP+"
         else "🔥☁️ WARP"
@@ -2107,6 +2161,60 @@ class WarpClient(
         session.host, "PATCH", path, headers(session.token),
         body, session.split)
 
+    /** PATCH {"warp_enabled":true} on the pinned session.
+     *  Registration alone does not enable WARP on the
+     *  device: without this every endpoint stays silent
+     *  (the official client sends it right after /reg).
+     *  Returns (enabled, attempt); best-effort like the
+     *  license bind, but the result is recorded on the
+     *  account instead of silently assumed. */
+    private fun enableOnSession(session: Session):
+            Pair<Boolean, WarpRegAttempt> {
+        val result = patch(
+            session,
+            "/${WarpApi.VERSION_PATH}/reg/" +
+                encodePathSegment(session.deviceId),
+            MiniJson.stringify(mapOf<String, Any?>(
+                "warp_enabled" to true)))
+        val enabled = result is WarpTransportResult.Http &&
+            result.status == 200 &&
+            warpEnabledFrom(result.body) != false
+        return enabled to result.attempt
+    }
+
+    private fun warpEnabledFrom(body: String): Boolean? {
+        val json = MiniJson.parseObject(body) ?: return null
+        return json["warp_enabled"].asBool()
+            ?: json["account"].asObj()
+                ?.get("warp_enabled").asBool()
+    }
+
+    /** Enable WARP on an already-registered (cached)
+     *  account that predates the enable PATCH. Tries the
+     *  API hosts plain, then split, like registration.
+     *  True only on an HTTP 200 that does not report
+     *  warp_enabled=false. */
+    fun enableWarp(deviceId: String, token: String): Boolean {
+        if (deviceId.isBlank() || token.isBlank() ||
+            !isValidDeviceId(deviceId) ||
+            !isValidToken(token)) return false
+        val path = "/${WarpApi.VERSION_PATH}/reg/" +
+            encodePathSegment(deviceId)
+        val body = MiniJson.stringify(mapOf<String, Any?>(
+            "warp_enabled" to true))
+        for (split in listOf(false, true)) {
+            for (host in hosts) {
+                val result = transport.request(
+                    host, "PATCH", path, headers(token),
+                    body, split)
+                if (result is WarpTransportResult.Http &&
+                    result.status == 200)
+                    return warpEnabledFrom(result.body) != false
+            }
+        }
+        return false
+    }
+
     /**
      * Register a WireGuard WARP account. With [license],
      * binds WARP+ best-effort: any license failure returns
@@ -2146,6 +2254,10 @@ class WarpClient(
                 // Any failure: free account stands.
             }
         }
+        val (enabled, enableAttempt) =
+            enableOnSession(session)
+        attempts += enableAttempt
+        account = account.copy(warpEnabled = enabled)
         return WarpRegisterResult(
             account, attempts, bypassedRestriction = session.split)
     }
@@ -2187,13 +2299,17 @@ class WarpClient(
         val json = MiniJson.parseObject(result.body)
             ?: throw WarpException(
                 "MASQUE registration: bad response", attempts)
-        val account = parseMasqueAccount(
+        var account = parseMasqueAccount(
             json, keys.privKeyDerB64, session.deviceId,
             session.token, warpTos(clock()))
             ?: throw WarpException(
                 "MASQUE registration: bad response", attempts)
+        val (enabled, enableAttempt) =
+            enableOnSession(session)
+        account = account.copy(warpEnabled = enabled)
         return WarpRegisterResult(
-            account, attempts, bypassedRestriction = session.split)
+            account, attempts + enableAttempt,
+            bypassedRestriction = session.split)
     }
 
     companion object {

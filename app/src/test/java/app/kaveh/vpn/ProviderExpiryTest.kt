@@ -82,7 +82,7 @@ class ProviderExpiryTest {
     @Test fun windscribeManual() {
         val cfgs = ProviderImport.windscribeManual(
             "fra-123.windscribe.com", "u", "p")
-        assertEquals(3, cfgs.size)
+        assertEquals(16, cfgs.size)
         assertEquals(setOf("udp", "tcp"),
             cfgs.map { it.params["transport"] }.toSet())
         assertTrue(ProviderImport.windscribeManual(

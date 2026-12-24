@@ -59,7 +59,7 @@ class ScreenshotFixTest {
         assertTrue(profile.contains("auth SHA512"))
         val ws = ProviderImport.windscribeManual(
             "fra-123.windscribe.com", "u", "p")
-        assertEquals(3, ws.size)
+        assertEquals(16, ws.size)
         for (cfg in ws) {
             val p2 = OpenVpnProfile.build(cfg)
             assertTrue(p2.contains("BEGIN CERTIFICATE"))

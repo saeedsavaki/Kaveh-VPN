@@ -24,9 +24,11 @@ object TestPlan {
     const val FULL_CONNECT_PARALLELISM = 4
     const val FULL_CONNECT_TIMEOUT_MS = 9_000
 
-    // L2TP ping = cheap IKE gate, no login (Saeid).
-    fun isFullConnect(p: Protocol): Boolean =
-        p == Protocol.OPENCONNECT
+    // Ping never logs in (Saeid): L2TP = IKE gate,
+    // SSTP = Call Connect gate, OpenConnect = TLS/HTTP
+    // gate. No protocol's ping is a full-connect login
+    // anymore; full auth happens only on connect.
+    fun isFullConnect(p: Protocol): Boolean = false
 
     /** Phase timeouts from the user's ping-timeout setting:
      *  short first pass, longer second pass for failures only.
@@ -49,8 +51,9 @@ object TestPlan {
             compareBy<ServerConfig> {
                 when {
                     it.pingMs != null -> 0
-                    it.params["test_error"] == null -> 1
-                    else -> 2 // known dead last
+                    it.alive == true -> 1
+                    it.params["test_error"] == null -> 2
+                    else -> 3 // known dead last
                 } }
                 .thenBy { it.pingMs ?: Long.MAX_VALUE })
 

@@ -62,9 +62,10 @@ object ConfigTools {
         // other's wins outright — a stale alive ping must
         // not hide today's failure (and vice versa).
         fun category(c: ServerConfig) = when {
-            c.params["test_error"] != null -> 2
+            c.params["test_error"] != null -> 3
             c.pingMs != null -> 0
-            else -> 1
+            c.alive == true -> 1
+            else -> 2
         }
         fun testedAt(c: ServerConfig) =
             c.params["last_tested_ms"]?.toLongOrNull() ?: 0L
@@ -114,6 +115,7 @@ object ConfigTools {
         // it used to rank among the alive by that ping.
         configs.sortedWith(compareBy(
             { it.params["test_error"] != null },
+            { it.pingMs == null && it.alive != true },
             { it.pingMs == null },
             { it.pingMs ?: Long.MAX_VALUE }))
 

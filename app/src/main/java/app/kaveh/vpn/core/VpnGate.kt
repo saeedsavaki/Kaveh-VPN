@@ -41,7 +41,7 @@ object VpnGate {
     const val HTTP_URL = "http://www.vpngate.net/api/iphone/"
     const val SNAPSHOT_DATE = "2026-12-21"
     const val ASSET_NAME = "vpngate-snapshot.bin"
-    val ORDER = listOf("SSTP", "L2TP", "OpenVPN UDP", "OpenVPN TCP")
+    val ORDER = listOf("SSTP", "L2TP", "OpenVPN")
 
     /** Online endpoints in try order: url to budgetMs. HTTPS
      *  mirrors first, then official HTTPS, official HTTP last
@@ -384,8 +384,14 @@ object VpnGate {
                     pingMs = null, speedMbps = null,
                     testLevel = TestLevel.NONE)
             }
-            "OpenVPN UDP", "OpenVPN TCP" -> {
-                val wantTcp = tab.endsWith("TCP")
+            // Saeid 2026-12-23: VPN Gate OpenVPN is ONE
+            // section (UDP+TCP together), never two.
+            "OpenVPN", "OpenVPN UDP", "OpenVPN TCP" -> {
+                val wantTcp: Boolean? = when (tab) {
+                    "OpenVPN TCP" -> true
+                    "OpenVPN UDP" -> false
+                    else -> null
+                }
                 sorted.mapNotNull { r ->
                     val parsed = ConfigParser.parseOvpn(
                         r.openVpnConfig, "VPN Gate", r.hostName)
@@ -400,7 +406,8 @@ object VpnGate {
                         parsed.host.equals(r.hostName, true)
                     if (!remoteOk) return@mapNotNull null
                     val isTcp = parsed.params["transport"] == "tcp"
-                    if (isTcp != wantTcp) return@mapNotNull null
+                    if (wantTcp != null && isTcp != wantTcp)
+                        return@mapNotNull null
                     parsed.copy(
                         id = "vpngate-openvpn-" +
                             "${if (isTcp) "tcp" else "udp"}-" +

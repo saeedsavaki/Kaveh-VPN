@@ -34,11 +34,17 @@ object BestPicker {
     /** Shared best-first ordering (BestPicker + GameMode). */
     val bestFirst: Comparator<ServerConfig> =
         compareByDescending<ServerConfig> { isProven(it) }
+            // Numbered (honest RTT) before alive-without-
+            // number: an unnumbered verdict proves life,
+            // not speed, so it only wins when nothing
+            // numbered answered.
+            .thenBy { it.pingMs == null }
             .thenBy { it.pingMs ?: Long.MAX_VALUE }
 
     /** Fastest healthy config by the ordering above. */
     fun pickBest(configs: List<ServerConfig>): ServerConfig? =
-        configs.filter { (it.pingMs ?: -1) >= 0 &&
+        configs.filter { ((it.pingMs ?: -1) >= 0 ||
+                it.alive == true) &&
                 it.params["test_error"] == null }
             .sortedWith(bestFirst).firstOrNull()
 
@@ -331,7 +337,10 @@ object DeadCleanup {
             List<ServerConfig> =
         // excludeIds: infra-error configs (our core failed, not
         // the server) must never be offered for deletion.
+        // Alive-without-number is NOT dead: its gate
+        // answered, it just has no honest RTT number.
         tested.filter { it.pingMs == null &&
+            it.alive != true &&
             it.key !in excludeIds && it.id !in excludeIds }
 }
 
@@ -511,7 +520,7 @@ object RankingMerge {
             ServerConfig = when {
             cfg.protocol in XRAY_FAMILY -> cfg
             r.infraError -> cfg
-            r.ok -> cfg.copy(pingMs = r.ms,
+            r.ok -> cfg.copy(pingMs = r.ms, alive = true,
                 params = cfg.params - "test_error" +
                     ("last_tested_ms" to nowMs.toString()),
                 testLevel = TestLevel.HANDSHAKE)
@@ -522,7 +531,7 @@ object RankingMerge {
                     ("test_error" to
                         TestResultMerge.shortError(r.detail)) +
                     ("last_tested_ms" to nowMs.toString()))
-            else -> cfg.copy(pingMs = null,
+            else -> cfg.copy(pingMs = null, alive = false,
                 params = cfg.params +
                     ("test_error" to
                         TestResultMerge.shortError(r.detail)) +
@@ -552,7 +561,10 @@ object TestResultMerge {
         detail.contains("reject", true) ||
             detail.contains("auth", true) ||
             detail.contains("refused", true) ||
-            detail.contains("قبول نکرد") -> "Rejected"
+            detail.contains("قبول نکرد") ||
+            detail.contains("اتصال را رد کرد") ||
+            detail.contains("گواهی") ||
+            detail.contains("cert", true) -> "Rejected"
         else -> "Failed"
     }
 
@@ -560,14 +572,14 @@ object TestResultMerge {
               nowMs: Long = System.currentTimeMillis()):
             ServerConfig = when {
         r.infraError -> current
-        r.ok -> current.copy(pingMs = r.ms,
+        r.ok -> current.copy(pingMs = r.ms, alive = true,
             params = current.params - "test_error" +
                 ("last_tested_ms" to nowMs.toString()),
             testLevel = if (TestPlan.isFullConnect(
                     current.protocol))
                 TestLevel.FULL_CONNECTION
             else TestLevel.HANDSHAKE)
-        else -> current.copy(pingMs = null,
+        else -> current.copy(pingMs = null, alive = false,
             params = current.params +
                 ("test_error" to shortError(r.detail)) +
                 ("last_tested_ms" to nowMs.toString()),
@@ -577,7 +589,8 @@ object TestResultMerge {
     /** Fresh = tested successfully within [maxAgeMs]. */
     fun isFresh(c: ServerConfig, nowMs: Long,
                 maxAgeMs: Long = 30 * 60_000L): Boolean {
-        if (c.pingMs == null || c.params["test_error"] != null)
+        if ((c.pingMs == null && c.alive != true) ||
+            c.params["test_error"] != null)
             return false
         val at = c.params["last_tested_ms"]?.toLongOrNull()
             ?: return false

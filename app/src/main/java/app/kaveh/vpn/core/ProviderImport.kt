@@ -44,6 +44,16 @@ object ProviderImport {
         "torguard" to listOf(
             "https://torguard.net/downloads/OpenVPN-UDP-Linux.zip",
             "https://torguard.net/downloads/OpenVPN-TCP-Linux.zip"),
+        // Surfshark bulk OpenVPN bundle from its official
+        // manual-setup guide (support.surfshark.com Linux
+        // Terminal: wget this URL, unzip, connect with the
+        // service credentials; rechecked 2026-12-23, HTTP
+        // 200 without login). Entries are
+        // <cc>-<city>.prod.surfshark.com_udp/_tcp.ovpn.
+        // No bundled snapshot yet, so offline import stays
+        // manual-host; this is the online bulk refresh.
+        "surfshark" to listOf(
+            "https://surfshark.com/api/v1/server/configurations"),
     )
 
     /**
@@ -494,6 +504,16 @@ object ProviderImport {
             }
             label to cc
         }
+        "surfshark" -> {
+            // at-vie.prod.surfshark.com -> Vienna, AT
+            val m = Regex(
+                """^([a-z]{2})-([a-z]{3})\.prod\.surfshark\.com$""")
+                .matchEntire(host.lowercase())
+            if (m == null) "" to ""
+            else cityName(m.groupValues[1],
+                m.groupValues[2]) to
+                normalizeCountryCode(m.groupValues[1])
+        }
         else -> "" to ""
     }
 
@@ -786,8 +806,18 @@ password: String): List<ServerConfig> {
                 "ca" to WINDSCRIBE_CA,
                 "tls_auth" to WINDSCRIBE_TLS_AUTH,
                 "ovpn_auth" to "SHA512"))
-        return listOf(cfg(1194, "udp"), cfg(443, "udp"),
-            cfg(443, "tcp"))
+        // Every official OpenVPN port (Windscribe Desktop
+        // wiki, rechecked 2026-12-23): UDP 443/80/53/123/
+        // 1194/54783, TCP 443/587/21/22/80/123/3306/8080/
+        // 54783/1194. Saeid 2026-12-23: complete even if
+        // volume grows. Useful anti-filter ports first.
+        return listOf(
+            cfg(1194, "udp"), cfg(443, "udp"), cfg(53, "udp"),
+            cfg(80, "udp"), cfg(123, "udp"), cfg(54783, "udp"),
+            cfg(443, "tcp"), cfg(80, "tcp"), cfg(8080, "tcp"),
+            cfg(1194, "tcp"), cfg(587, "tcp"), cfg(21, "tcp"),
+            cfg(22, "tcp"), cfg(123, "tcp"), cfg(3306, "tcp"),
+            cfg(54783, "tcp"))
     }
 
     /** City name for a cc-code host prefix. Ambiguous codes

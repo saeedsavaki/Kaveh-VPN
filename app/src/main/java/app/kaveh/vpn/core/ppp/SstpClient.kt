@@ -60,6 +60,13 @@ class SstpClient(
      *  its own deadline/cache); SNI and Host header still
      *  use [host]. Null = resolve inside connect. */
     private val connectAddress: java.net.InetAddress? = null,
+    /** All resolved addresses to try in order (ping path);
+     *  connect passes null and resolves the host itself.
+     *  A DDNS Gate host can resolve to several IPs and the
+     *  first may be dead/filtered while another answers —
+     *  trying only the first declared live servers dead. */
+    private val connectAddresses:
+        List<java.net.InetAddress> = emptyList(),
     /** Total budget for completing ONE SSTP packet once its
      *  first byte arrived (anti-trickle). */
     private val packetDeadlineMs: Long = 10_000,
@@ -145,11 +152,16 @@ class SstpClient(
     /** Ping path: TCP + TLS + HTTP + Call Connect, then
      *  disconnect. NO PPP, NO login — like the L2TP IKE
      *  gate, a ping must not hammer the account with
-     *  credentials. Throws on failure; always closes. */
-    fun probe(timeoutMs: Int = 4_000) {
+     *  credentials. Throws on failure; always closes.
+     *  Returns the Call Connect Request->Ack round trip
+     *  in ms: one validated request/response pair on the
+     *  exact connect path, so the card can show a real
+     *  ping number instead of a bare "alive". */
+    fun probe(timeoutMs: Int = 4_000): Long {
         try {
-            establishSstp(timeoutMs)
+            val rttMs = establishSstp(timeoutMs)
             log("SSTP probe ok (Call Connect Ack, no login)")
+            return rttMs
         } finally {
             val sock = socket
             closeSocketOnly()
@@ -158,10 +170,13 @@ class SstpClient(
     }
 
     /** TCP/TLS + HTTP + Call Connect Request/Ack, shared by
-     *  connect() and the no-login probe(). Registers the
-     *  socket BEFORE the TLS handshake so a cancel mid-
-     *  handshake can close it and unblock the reader. */
-    private fun establishSstp(timeoutMs: Int) {
+     *  connect() and the no-login probe() — ping and
+     *  connect walk this exact path, so a ping verdict can
+     *  never disagree with connect about TCP/TLS/HTTP/Call
+     *  Connect. Registers the socket BEFORE the TLS
+     *  handshake so a cancel mid-handshake can close it and
+     *  unblock the reader. Returns the Call Connect RTT. */
+    private fun establishSstp(timeoutMs: Int): Long {
         if (closed) throw IllegalStateException(
             "SSTP قبل از شروع بسته شده")
         // Deadline from the START: TLS + HTTP + Call Connect
@@ -183,7 +198,7 @@ class SstpClient(
                 output = out
             }
         } else {
-            val sock = tlsSocket(remainingConnectMs())
+            val sock = tlsSocketAny(remainingConnectMs())
             // tlsSocket registered the socket before the
             // handshake; if close() raced us, it already
             // closed the socket and we must not proceed.
@@ -200,10 +215,13 @@ class SstpClient(
         httpHandshake()
         if (closed) throw IllegalStateException(
             "SSTP وسط شروع بسته شد")
+        val sentAt = System.nanoTime()
         sendCallConnectRequest()
         readCallConnectAck()
         if (closed) throw IllegalStateException(
             "SSTP وسط شروع بسته شد")
+        return ((System.nanoTime() - sentAt) / 1_000_000)
+            .coerceAtLeast(1)
     }
 
     private fun connectInternal(timeoutMs: Int) {
@@ -379,8 +397,61 @@ class SstpClient(
     }
 
     // ---------- TLS ----------
-    private fun tlsSocket(timeoutMs: Int): Socket {
-        val factory = SSLSocketFactory.getDefault()
+    /** TLS to the first address that answers, sharing the
+     *  one connect deadline. Each failed address is logged
+     *  with its stage so the next A17 log says whether DNS,
+     *  TCP, TLS/cert or HTTP/Call-Connect failed. */
+    private fun tlsSocketAny(timeoutMs: Int): Socket {
+        val addrs = connectAddresses.ifEmpty {
+            listOfNotNull(connectAddress) }
+        if (addrs.size <= 1) return tlsSocket(timeoutMs)
+        var last: Exception? = null
+        for ((i, addr) in addrs.withIndex()) {
+            if (closed) throw IllegalStateException(
+                "SSTP وسط شروع بسته شد")
+            val left = remainingConnectMs()
+            // Per-address share so a dead first IP cannot
+            // eat the whole budget.
+            val share = maxOf(1_500,
+                left / (addrs.size - i))
+            try {
+                return tlsSocket(minOf(left, share), addr)
+            } catch (e: Exception) {
+                last = e
+                log("SSTP address ${i + 1}/${addrs.size} " +
+                    "failed: ${e.javaClass.simpleName}: " +
+                    "${e.message}")
+                // Cert failure is host-wide, not per-IP:
+                // retrying other IPs only repeats it.
+                if (e is javax.net.ssl.SSLHandshakeException ||
+                    e is java.security.cert.CertificateException)
+                    throw e
+            }
+        }
+        throw last ?: IllegalStateException(
+            "سرور SSTP جواب نداد")
+    }
+
+    private fun tlsSocket(timeoutMs: Int,
+                          addr: java.net.InetAddress? =
+                              connectAddress): Socket {
+        // VPN Gate (*.opengw.net): ~75% of relays present a
+        // self-signed 1024-bit cert with a RANDOM CN
+        // (SoftEther forum, by design against censorship
+        // fingerprinting); the rest share a *.opengw.net
+        // wildcard. Platform trust + HTTPS hostname
+        // verification therefore rejected almost every Gate
+        // SSTP server before Call Connect — ping and connect
+        // both dead (A17 vc262: no SSTP ping at all).
+        // Tunnelix ships verifyCert OFF by default with the
+        // note "Keep off for VPN Gate servers". Kaveh keeps
+        // full verification for every other host and accepts
+        // a self-signed leaf ONLY for opengw.net (public
+        // relays, public vpn/vpn credentials; the SSTP
+        // crypto binding still ties the call to this cert).
+        val factory = if (isVpnGateHost(host))
+            vpnGateSslContext().socketFactory
+        else SSLSocketFactory.getDefault()
         val sock = factory.createSocket() as SSLSocket
         // Register BEFORE connect/handshake, atomically with
         // the closed check: a cancel during the handshake
@@ -397,7 +468,7 @@ class SstpClient(
             socket = sock
         }
         try {
-            return tlsSocketConnected(sock, timeoutMs)
+            return tlsSocketConnected(sock, timeoutMs, addr)
         } catch (e: Exception) {
             try { sock.close() } catch (ignored: Exception) { }
             throw e
@@ -405,7 +476,9 @@ class SstpClient(
     }
 
     private fun tlsSocketConnected(sock: SSLSocket,
-                                   timeoutMs: Int): Socket {
+                                   timeoutMs: Int,
+                                   addr: java.net.InetAddress? =
+                                       connectAddress): Socket {
         // Protect BEFORE connecting: protecting after the TLS
         // handshake is too late, the connection already went
         // through whatever tunnel was up. Fail closed on a
@@ -426,9 +499,11 @@ class SstpClient(
         // Small PPP packets over TLS/TCP: Nagle + delayed ACK
         // added up to ~200ms of needless latency.
         runCatching { sock.tcpNoDelay = true }
+        log("SSTP TCP connecting to " +
+            "${addr?.hostAddress ?: host}:$port")
         sock.connect(
-            if (connectAddress != null)
-                java.net.InetSocketAddress(connectAddress, port)
+            if (addr != null)
+                java.net.InetSocketAddress(addr, port)
             else java.net.InetSocketAddress(host, port),
             timeoutMs.coerceAtLeast(1))
         // Hostname verification is mandatory: without
@@ -437,14 +512,25 @@ class SstpClient(
         // (MITM with a cert for its own domain) was accepted.
         // SNI is only for DNS names — SNIHostName rejects IP
         // literals; verification still checks IP SANs for them.
+        // VPN Gate exception (see tlsSocket): the relay cert
+        // CN is a random string, so hostname verification
+        // can never pass, and sending SNI *.opengw.net only
+        // fingerprints the connection for a censor (Tunnelix
+        // hides Gate SNI for the same reason). No endpoint
+        // identification and no SNI for opengw.net only.
         val params = sock.sslParameters
-        params.endpointIdentificationAlgorithm = "HTTPS"
-        if (!host.matches(Regex("[0-9.]+")) && ':' !in host) {
-            try {
-                params.serverNames = listOf(
-                    javax.net.ssl.SNIHostName(host))
-            } catch (e: IllegalArgumentException) {
-                log("SSTP: invalid SNI host name, skipping SNI")
+        if (isVpnGateHost(host)) {
+            params.endpointIdentificationAlgorithm = null
+            params.serverNames = emptyList()
+        } else {
+            params.endpointIdentificationAlgorithm = "HTTPS"
+            if (!host.matches(Regex("[0-9.]+")) && ':' !in host) {
+                try {
+                    params.serverNames = listOf(
+                        javax.net.ssl.SNIHostName(host))
+                } catch (e: IllegalArgumentException) {
+                    log("SSTP: invalid SNI host name, skipping SNI")
+                }
             }
         }
         sock.sslParameters = params
@@ -452,7 +538,11 @@ class SstpClient(
         // have consumed most of the budget, and the old
         // soTimeout would give the handshake a second full
         // budget on top.
-        sock.soTimeout = remainingConnectMs()
+        // Cap by THIS address's share too: re-arming to
+        // the whole connect budget let a silent first IP
+        // eat every other address's window.
+        sock.soTimeout = minOf(remainingConnectMs(),
+            timeoutMs.coerceAtLeast(1))
         sock.startHandshake()
         // Certificate hash for crypto binding. Stored as
         // SHA-256; the SHA-1 variant is derived in
@@ -825,8 +915,75 @@ class SstpClient(
         } finally { writeLock.unlock() }
     }
 
+    /** SSL context for VPN Gate relays: platform trust
+     *  first (the *.opengw.net wildcard relays verify
+     *  normally), self-signed leaf accepted only as the
+     *  fallback. A CA-issued cert for some other name is
+     *  NOT accepted by the fallback: subject must equal
+     *  issuer, which a public-CA leaf never satisfies. */
+    private fun vpnGateSslContext():
+            javax.net.ssl.SSLContext {
+        val tmf = javax.net.ssl.TrustManagerFactory
+            .getInstance(javax.net.ssl.TrustManagerFactory
+                .getDefaultAlgorithm())
+        tmf.init(null as java.security.KeyStore?)
+        val platform = tmf.trustManagers
+            .filterIsInstance<javax.net.ssl.X509TrustManager>()
+            .firstOrNull()
+        val tm = object : javax.net.ssl.X509TrustManager {
+            override fun checkClientTrusted(
+                chain: Array<out java.security.cert
+                    .X509Certificate>?, authType: String?) {
+                platform?.checkClientTrusted(chain, authType)
+            }
+            override fun checkServerTrusted(
+                chain: Array<out java.security.cert
+                    .X509Certificate>?, authType: String?) {
+                try {
+                    platform?.checkServerTrusted(
+                        chain, authType)
+                    return
+                } catch (e: java.security.cert
+                        .CertificateException) {
+                    val leaf = chain?.firstOrNull()
+                        ?: throw e
+                    if (!gateSelfSignedAcceptable(
+                            leaf.subjectX500Principal.name,
+                            leaf.issuerX500Principal.name))
+                        throw e
+                    log("SSTP: VPN Gate self-signed " +
+                        "certificate accepted for $host " +
+                        "(random-CN relay cert, Tunnelix " +
+                        "behaviour)")
+                }
+            }
+            override fun getAcceptedIssuers():
+                    Array<java.security.cert.X509Certificate> =
+                platform?.acceptedIssuers ?: emptyArray()
+        }
+        return javax.net.ssl.SSLContext.getInstance("TLS")
+            .apply { init(null, arrayOf(tm), null) }
+    }
+
     companion object {
         private const val READ_TIMEOUT_MS = 5_000
+
+        /** VPN Gate relay DDNS host (public relays only). */
+        internal fun isVpnGateHost(host: String): Boolean {
+            val h = host.trim().lowercase().trimEnd('.')
+            return h == "opengw.net" ||
+                h.endsWith(".opengw.net")
+        }
+
+        /** Self-signed leaf test for the Gate fallback:
+         *  subject == issuer and non-blank. Validity dates
+         *  are not checked: volunteer relays run years-old
+         *  generated certs and Tunnelix accepts them; the
+         *  credentials sent to a Gate relay are the public
+         *  vpn/vpn pair, never a private account. */
+        internal fun gateSelfSignedAcceptable(
+            subject: String?, issuer: String?): Boolean =
+            !subject.isNullOrBlank() && subject == issuer
         internal const val MAX_HTTP_HEADER_BYTES = 16_384
         private const val ECHO_AFTER_IDLE_MS = 5_000L
         private const val DEAD_AFTER_MS = 90_000L

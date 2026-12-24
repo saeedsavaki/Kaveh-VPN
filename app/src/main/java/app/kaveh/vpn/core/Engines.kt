@@ -804,6 +804,163 @@ object TunRoutePlan {
                 if (ok) ip + if (is6) "/128" else "/32" else null
             }
 
+    /** One concrete PPP (L2TP/SSTP) TUN shape to try, in
+     *  order. There is deliberately NO IPv6 field: when
+     *  IPv6CP never came up, the reference PPP shape has
+     *  no IPv6 address and no IPv6 route, and it must NOT
+     *  call Builder.allowFamily(AF_INET6). Per the
+     *  VpnService.Builder contract, a family that is not
+     *  configured is blocked, while allowFamily lets that
+     *  family's traffic bypass the VPN on the underlying
+     *  network — i.e. allowFamily here would LEAK IPv6,
+     *  not capture it. (vc242 got this backwards.) */
+    data class PppTunVariant(
+        val name: String,
+        val addresses: List<Pair<String, Int>>,
+        val routes: List<String>,
+        val dns: List<String>,
+        /** null = negotiated/cfg MTU; 0 = do not call
+         *  setMtu at all (system default rung). */
+        val mtu: Int? = null,
+        /** Non-null only on the synthetic-NAT rung: the
+         *  TUN carries a synthetic address and packets
+         *  are NAT-rewritten to/from this IPCP local
+         *  address (core/ppp/PppNat). */
+        val natLocalIp: String? = null,
+    )
+
+    /**
+     * PPP TUN shapes, reference pattern first.
+     *
+     * Live A17 2026-12-23 (v0.4): IPCP up
+     * (local=10.35.13.6 remote=10.35.13.1
+     * dns=10.35.53.1,10.35.53.2) then EVERY attempt died
+     * in establish() with "Cannot set address". The old
+     * shape also carried a synthetic fd00:1::1/126
+     * address plus ::/0 route copied from the Xray TUN;
+     * no reference PPP client does that when IPv6CP is
+     * down, and that synthetic address is the prime
+     * suspect for the rejection. vc242 then made it
+     * worse on the last rungs by treating
+     * allowFamily(AF_INET6) as IPv6 capture; it is the
+     * opposite (underlying-network bypass = leak).
+     *
+     * Rungs (diagnostic ladder kept, no rung leaks IPv6
+     * because no rung configures or allows the family):
+     *  1. reference: local/32, 0.0.0.0/0, negotiated DNS
+     *     (public fallback only when the server gave
+     *     none), no IPv6 anything — Tunnelix pattern.
+     *  2. prefix24: local/24 (PPP pool subnet) instead.
+     *  3. single-dns: local/32, first DNS server only.
+     *  4. prefix24-single-dns: both changes together.
+     *
+     * vc262 A17 log: IPCP healthy again (10.35.13.4 and
+     * 10.239.37.172) and the reference shape still died
+     * with "Cannot set address". That string comes only
+     * from AOSP's native jniSetAddresses() (SIOCSIFADDR/
+     * SIOCSIFNETMASK on the new tun) — routes/DNS/split
+     * are applied after it and cannot produce it, and the
+     * reference shape is exactly what Tunnelix
+     * establishes with (local/32 + 0.0.0.0/0 + negotiated
+     * DNS). So the IPCP address itself is being rejected
+     * by Android/kernel state on that phone, and varying
+     * prefix/DNS/MTU around the same address cannot fix
+     * it. Last rung is therefore synthetic-nat: TUN
+     * address 172.19.0.5/30 (the /30 shape the Xray and
+     * kill-switch TUNs already establish with on the
+     * same phone, next block so it never duplicates
+     * their 172.19.0.1) plus 1:1 NAT to the IPCP address
+     * in the packet pump (PppNat). Reference stays
+     * first: NAT is only the fallback that guarantees a
+     * TUN when the system refuses the assigned address.
+     * Throws on a local address that is not a valid
+     * IPv4 host address.
+     */
+    fun pppVariants(localIp: String, dns1: String?,
+                    dns2: String?): List<PppTunVariant> {
+        val local = localIp.trim()
+        require(Cidr.parse("$local/32") != null &&
+            local != "0.0.0.0") {
+            "آدرس محلی PPP نامعتبره: $localIp" }
+        // Loopback/multicast/broadcast local addresses can
+        // never be set on a TUN ("Cannot set address");
+        // name that instead of burning every rung.
+        val firstOctet = local.substringBefore('.')
+            .toIntOrNull() ?: -1
+        require(firstOctet !in 224..255 &&
+            firstOctet != 127 &&
+            local != "255.255.255.255") {
+            "آدرس محلی PPP قابل ست روی TUN نیست: $localIp" }
+        val providerDns = listOfNotNull(dns1, dns2)
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && it != "0.0.0.0" &&
+                Cidr.parse("$it/32") != null }
+            .distinct()
+        val dns = providerDns.ifEmpty {
+            listOf("1.1.1.1", "8.8.8.8") }
+        val singleDns = dns.take(1)
+        return listOf(
+            PppTunVariant(
+                name = "reference",
+                addresses = listOf(local to 32),
+                routes = listOf("0.0.0.0/0"),
+                dns = dns),
+            // Same reference shape again: rung 2 runs after
+            // the held old TUN is closed, so a duplicate-
+            // address rejection on rung 1 gets a clean
+            // retry of the CORRECT shape before any
+            // diagnostic variation.
+            PppTunVariant(
+                name = "reference-retry",
+                addresses = listOf(local to 32),
+                routes = listOf("0.0.0.0/0"),
+                dns = dns),
+            // def1 split routes instead of 0.0.0.0/0: some
+            // OEM netd builds reject a /0 route next to a
+            // /32 address.
+            PppTunVariant(
+                name = "def1",
+                addresses = listOf(local to 32),
+                routes = listOf("0.0.0.0/1",
+                    "128.0.0.0/1"),
+                dns = dns),
+            PppTunVariant(
+                name = "prefix24",
+                addresses = listOf(local to 24),
+                routes = listOf("0.0.0.0/0"),
+                dns = dns),
+            PppTunVariant(
+                name = "single-dns",
+                addresses = listOf(local to 32),
+                routes = listOf("0.0.0.0/0"),
+                dns = singleDns),
+            PppTunVariant(
+                name = "prefix24-single-dns",
+                addresses = listOf(local to 24),
+                routes = listOf("0.0.0.0/0"),
+                dns = singleDns),
+            // No setMtu call: isolates an MTU the OEM
+            // build refuses from the address itself.
+            PppTunVariant(
+                name = "mtu-default",
+                addresses = listOf(local to 32),
+                routes = listOf("0.0.0.0/0"),
+                dns = singleDns,
+                mtu = 0),
+            // Last resort (vc262): the system refuses the
+            // IPCP address itself on the TUN. Synthetic
+            // /30 address + 1:1 NAT to the IPCP address
+            // in the pump (PppNat); negotiated DNS and
+            // the default route stay exactly as negotiated.
+            PppTunVariant(
+                name = "synthetic-nat",
+                addresses = listOf("172.19.0.5" to 30),
+                routes = listOf("0.0.0.0/0"),
+                dns = dns,
+                natLocalIp = local),
+        )
+    }
+
     /**
      * Xray/WireGuard AllowedIPs -> TUN routes, decided per
      * address family:

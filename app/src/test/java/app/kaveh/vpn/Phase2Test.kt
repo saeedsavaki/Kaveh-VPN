@@ -48,7 +48,7 @@ class VpnGateTest {
     @Test fun parseAndOrder() {
         val rows = VpnGate.parseCsv(csv())
         assertEquals(2, rows.size)
-        assertEquals(listOf("SSTP", "L2TP", "OpenVPN UDP", "OpenVPN TCP"),
+        assertEquals(listOf("SSTP", "L2TP", "OpenVPN"),
             VpnGate.ORDER)
         val sstp = VpnGate.configsFor(rows, "SSTP")
         assertEquals("public-vpn-2.opengw.net", sstp[0].host) // ping asc
@@ -59,6 +59,12 @@ class VpnGateTest {
         assertEquals(1, udp.size); assertEquals("1.2.3.4", udp[0].host)
         val tcp = VpnGate.configsFor(rows, "OpenVPN TCP")
         assertEquals(1, tcp.size); assertEquals(443, tcp[0].port)
+        // Saeid 2026-12-23: one OpenVPN section, UDP+TCP together.
+        val all = VpnGate.configsFor(rows, "OpenVPN")
+        assertEquals(2, all.size)
+        assertEquals(setOf("udp", "tcp"),
+            all.map { it.params["transport"] }.toSet())
+        assertTrue(all.all { it.group == "VPN Gate" })
         // city-only: no country name anywhere
         assertTrue(sstp.none { it.city == "Japan" || it.city == "Korea" })
     }

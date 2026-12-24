@@ -79,11 +79,15 @@ import java.net.HttpURLConnection
 import java.net.URL
 
 private val Navy = Color(0xFF0A1128)
-private val NavyCard = Color(0x6616264D) // glass: flag shows through
-private val NavyBar = Color(0x990D1730) // glass bar
-// One glass for everything INSIDE a glass section (chips,
-// inner buttons, pills, text fields): same translucent navy
-// everywhere, never an opaque Navy patch swallowing the flag.
+// Saeid 2026-12-23: less glass, more readability. Cards and
+// buttons are near-opaque navy now (93%/95%); the Derafsh
+// flag behind them is a faint backdrop, not something the
+// text has to fight with.
+private val NavyCard = Color(0xEE16264D) // card: barely glass
+private val NavyBar = Color(0xF20D1730) // bar / inner buttons
+// One fill for everything INSIDE a card (chips, inner
+// buttons, pills, text fields): same near-opaque navy
+// everywhere, so text stays readable over the flag.
 private val GlassInner = NavyBar
 
 /** Uniform glass colours for every text field. */
@@ -474,7 +478,7 @@ internal object XrayProbeGate {
         }.asCoroutineDispatcher()
     private val permits =
         kotlinx.coroutines.sync.Semaphore(MAX_CONCURRENT)
-    private val scope = CoroutineScope(dispatcher)
+    private val scope = CoroutineScope(dispatcher + SupervisorJob())
 
     /** -1 on timeout/failure; [timeoutMs] bounds the caller,
      *  the permit stays held until [block] actually returns. */
@@ -482,34 +486,32 @@ internal object XrayProbeGate {
                         block: () -> Long): Long {
         if (timeoutMs <= 0) return -1L
         val enqueuedAt = System.currentTimeMillis()
+        // Result, never throw inside async: a builder error
+        // must not poison the gate scope for later probes.
         val deferred = scope.async {
             permits.acquire()
             try {
-                // Caller already timed out while queued:
-                // do not run a stale probe that eats slots
-                // (and dials a relay that is already closed).
                 if (System.currentTimeMillis() - enqueuedAt >
-                    timeoutMs) -1L
-                else block()
+                    timeoutMs) Result.success(-1L)
+                else Result.success(block())
             } catch (e: IllegalArgumentException) {
-                // Config/builder error with a Persian reason:
-                // propagate so the card shows it instead of
-                // a fake "server dead".
-                throw e
+                Result.failure(e)
             } catch (e: Exception) {
-                -1L
+                Result.success(-1L)
             } finally {
                 permits.release()
             }
         }
-        return try {
+        val result = try {
             withTimeoutOrNull(timeoutMs) { deferred.await() }
-                ?: -1L
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            -1L
-        }
+            null
+        } ?: return -1L
+        // Persian builder reason reaches the card.
+        result.exceptionOrNull()?.let { throw it }
+        return result.getOrDefault(-1L)
     }
 }
 private val Gold = Color(0xFFD4AF37)
@@ -527,7 +529,9 @@ private val Muted = Color(0xFF9AA7C7)
  * petals diagonally with a clear gap from the centre
  * flower, exactly four yellow circles between them. One cheap Canvas, 9s wave cycle;
  * no live blur (RenderEffect over the whole screen costs
- * GPU/battery) — glass is NavyCard alpha over this.
+ * GPU/battery). Saeid 2026-12-23: the flag is a FAINT
+ * backdrop now (alphas halved) and cards are near-opaque,
+ * so text stays readable; the flag shows in the gaps.
  */
 @Composable
 private fun DerafshFlagBackground(
@@ -608,7 +612,7 @@ private fun DerafshFlagBackground(
             cloth.lineTo(x, bottom + wave(x)); x -= w / 32f
         }
         cloth.close()
-        drawPath(cloth, Color(0xFF4C1D95).copy(alpha = 0.92f))
+        drawPath(cloth, Color(0xFF4C1D95).copy(alpha = 0.50f))
         // Moving light/shade folds inside the cloth only.
         clipPath(cloth) {
             var fx = left
@@ -617,8 +621,8 @@ private fun DerafshFlagBackground(
                     ((fx - left) / (right - left) * 4.4f * Math.PI +
                         phase).toDouble()).toFloat()
                 drawRect(
-                    if (shade > 0) Color.White.copy(alpha = shade * 0.05f)
-                    else Color.Black.copy(alpha = -shade * 0.14f),
+                    if (shade > 0) Color.White.copy(alpha = shade * 0.03f)
+                    else Color.Black.copy(alpha = -shade * 0.08f),
                     topLeft = Offset(fx, top - amp),
                     size = Size(w / 32f + 1f, bottom - top + amp * 2))
                 fx += w / 32f
@@ -633,12 +637,12 @@ private fun DerafshFlagBackground(
         // Petal tips reach ~0.33*flagH from centre, like the
         // shield reference; emblem never touches the frame.
         val r = flagH * 0.24f
-        val gold = Color(0xFFFFD23F).copy(alpha = 0.95f)
+        val gold = Color(0xFFFFD23F).copy(alpha = 0.50f)
         // Soft neon glow behind the emblem (one radial disc,
         // no blur pass: battery-safe).
         drawCircle(
             Brush.radialGradient(listOf(
-                Color(0xFFFFC61A).copy(alpha = 0.20f),
+                Color(0xFFFFC61A).copy(alpha = 0.08f),
                 Color.Transparent)),
             radius = r * 1.55f, center = Offset(cx, cy))
         for (angle in listOf(45f, 135f, 225f, 315f)) {
@@ -664,12 +668,12 @@ private fun DerafshFlagBackground(
         // Border like the shield flag: turquoise outer line,
         // thin red inner line, both following the wave.
         // Neon glow: wide faint turquoise halo under the line.
-        drawPath(cloth, Color(0xFF22D3EE).copy(alpha = 0.30f),
+        drawPath(cloth, Color(0xFF22D3EE).copy(alpha = 0.15f),
             style = Stroke(width = w * 0.034f))
         // Gold outer line, then turquoise, like the shield.
-        drawPath(cloth, Color(0xFFD4AF37).copy(alpha = 0.95f),
+        drawPath(cloth, Color(0xFFD4AF37).copy(alpha = 0.55f),
             style = Stroke(width = w * 0.020f))
-        drawPath(cloth, Color(0xFF22D3EE).copy(alpha = 0.95f),
+        drawPath(cloth, Color(0xFF22D3EE).copy(alpha = 0.50f),
             style = Stroke(width = w * 0.013f))
         val bin = w * 0.016f
         val innerB = Path()
@@ -684,7 +688,7 @@ private fun DerafshFlagBackground(
             innerB.lineTo(bx, bottom - bin + wave(bx)); bx -= w / 32f
         }
         innerB.close()
-        drawPath(innerB, Color(0xFFB91C1C).copy(alpha = 0.95f),
+        drawPath(innerB, Color(0xFFB91C1C).copy(alpha = 0.50f),
             style = Stroke(width = w * 0.006f))
         // Three hanging ribbons under the flag (purple,
         // turquoise, red), swaying with the same phase.
@@ -708,8 +712,8 @@ private fun DerafshFlagBackground(
                 rx + w * 0.030f + sway, ry + len * 0.55f,
                 rx + w * 0.037f, ry)
             ribbon.close()
-            drawPath(ribbon, color.copy(alpha = 0.92f))
-            drawPath(ribbon, Color(0xFFD4AF37).copy(alpha = 0.7f),
+            drawPath(ribbon, color.copy(alpha = 0.50f))
+            drawPath(ribbon, Color(0xFFD4AF37).copy(alpha = 0.40f),
                 style = Stroke(width = w * 0.003f))
         }
     }
@@ -857,10 +861,68 @@ fun KavehApp() {
     var leak by remember {
         mutableStateOf(LeakCheckResult(null, emptyList(), null, false))
     }
-    var subInfo by remember { mutableStateOf<SubscriptionInfo?>(null) }
+    // Traffic info per subscription section: one global
+    // value showed the last-imported sub's quota for every
+    // sub. Keyed by section group.
+    var subInfos by remember {
+        mutableStateOf<Map<String, SubscriptionInfo>>(emptyMap()) }
     var deadIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     val selected = configs.firstOrNull {
         it.matchesRef(selectedId) }
+    // Legacy bare-id selection: lock it to the composite
+    // key of the copy it currently matches, so adding the
+    // same server in another section cannot steal the
+    // selection (matchesRef would keep matching by id).
+    LaunchedEffect(configsLoaded, selectedId, selected?.key) {
+        if (configsLoaded && selected != null &&
+            selectedId != selected.key) {
+            selectedId = selected.key
+            prefs.edit().putString("selected", selected.key)
+                .apply()
+        }
+    }
+    // Subscription registry (every sub its own entry):
+    // encrypted blob, seeded once from the legacy single
+    // URL so an existing sub keeps auto-updating.
+    // Null = stored but unreadable: callers must not
+    // rewrite over it (that would forget every other sub).
+    fun readSubscriptionRegistry():
+            List<app.kaveh.vpn.core.SubscriptionRegistry.Entry>? {
+        val raw = prefs.getString("subscription_registry", null)
+        if (!raw.isNullOrBlank()) {
+            val plain = SecureConfigStore.decryptText(raw)
+            if (plain != null)
+                return app.kaveh.vpn.core.SubscriptionRegistry
+                    .decode(plain)
+            AppLog.add("رجيستری اشتراک‌ها خونده نشد")
+            return null
+        }
+        val legacyRaw = prefs.getString("subscription_url", null)
+            ?: return emptyList()
+        val legacy = SecureConfigStore.decryptText(legacyRaw)
+            ?.takeIf { it.isNotBlank() } ?: return emptyList()
+        return listOf(app.kaveh.vpn.core.SubscriptionRegistry
+            .Entry(SubscriptionSource.groupName(legacy), legacy,
+                prefs.getLong("subscription_updated_ms", 0)))
+    }
+    fun writeSubscriptionRegistry(
+            entries: List<app.kaveh.vpn.core
+                .SubscriptionRegistry.Entry>) {
+        try {
+            prefs.edit().putString("subscription_registry",
+                SecureConfigStore.encryptText(
+                    app.kaveh.vpn.core.SubscriptionRegistry
+                        .encode(entries))).apply()
+        } catch (e: Exception) {
+            AppLog.add("رمزنگاری رجيستری اشتراک‌ها نشد؛ ذخیره نشد")
+        }
+    }
+    var prevConfigGroups by remember {
+        mutableStateOf<Set<String>?>(null) }
+    LaunchedEffect(configsLoaded) {
+        if (configsLoaded && prevConfigGroups == null)
+            prevConfigGroups = configs.map { it.group }.toSet()
+    }
 
     // Single sequential save queue: one consumer writes in
     // submission order (rapid launch+mutex could reorder),
@@ -903,9 +965,39 @@ fun KavehApp() {
         }
     }
     fun save(listIn: List<ServerConfig>) {
+        // Never save over the store before the initial load
+        // lands: a session-end/auto-update racing the load
+        // used to overwrite every config with the empty
+        // placeholder (or only the refreshed sub).
+        if (!configsLoaded) {
+            AppLog.add("ذخیره قبل از بارگذاری کانفیگ‌ها رد شد")
+            return
+        }
         // Duplicate ids crash LazyColumn keys; newest wins.
         val list = dedupeConfigsKeepNewest(listIn)
         configs = list
+        // A section deleted this session loses its
+        // subscription entry too: auto-update must not
+        // resurrect a subscription the user deleted.
+        val newGroups = list.map { it.group }.toSet()
+        val prevGroups = prevConfigGroups
+        prevConfigGroups = newGroups
+        if (prevGroups != null) {
+            val removed = prevGroups - newGroups
+            if (removed.isNotEmpty()) {
+                val entries = readSubscriptionRegistry()
+                if (entries != null) {
+                    val pruned = app.kaveh.vpn.core
+                        .SubscriptionRegistry
+                        .pruneRemoved(entries, removed)
+                    if (pruned.size != entries.size)
+                        writeSubscriptionRegistry(pruned)
+                }
+                if (subInfos.keys.any { it in removed })
+                    subInfos = subInfos.filterKeys {
+                        it !in removed }
+            }
+        }
         // Prune stale references: a deleted selected/dead id
         // must not linger and resurrect in the UI.
         val ids = list.map { it.key }.toSet()
@@ -921,17 +1013,26 @@ fun KavehApp() {
     fun addConfigs(newOnes: List<ServerConfig>,
                    replaceGroup: String? = null) {
         if (newOnes.isEmpty()) { setStatus("کانفیگی پیدا نشد", screen); return }
-        // Subscription re-import replaces its whole group
-        // (like auto-update already did): servers the provider
-        // removed must not linger forever. Empty fresh list
-        // returned above, so a failed fetch never wipes it.
-        val base = if (replaceGroup == null) configs
-            else configs.filter { it.group != replaceGroup }
-        // Merge by id: re-importing a provider with another
-        // account yields the same ids with NEW credentials — the
-        // new copy wins (stats preserved). Old dedupe-by-id
-        // silently kept the old account's credentials.
-        val result = ConfigMerge.merge(base, newOnes)
+        // Subscription re-import replaces exactly its OWN
+        // group (SubscriptionSource.replace, unit tested):
+        // servers that sub removed must not linger, and no
+        // other subscription/source is touched. Empty fresh
+        // list returned above, so a failed fetch never wipes.
+        // Merge by id+group: re-importing with another
+        // account yields the same ids with NEW credentials —
+        // the new copy wins (stats preserved).
+        val result = if (replaceGroup == null)
+            ConfigMerge.merge(configs, newOnes)
+            else SubscriptionSource.replace(
+                configs, newOnes, replaceGroup,
+                aliases = setOfNotNull(
+                    // Same sub under its pre-canonical
+                    // group spelling: migrate, don't dup.
+                    readSubscriptionRegistry()
+                        ?.firstOrNull { it.group == replaceGroup }
+                        ?.let { SubscriptionSource
+                            .legacyGroupName(it.url) }
+                        ?.takeIf { it != replaceGroup }))
         save(result.configs)
         setStatus(when {
             result.added > 0 && result.updated > 0 ->
@@ -965,20 +1066,20 @@ fun KavehApp() {
     // Subscription URL carries a token: stored encrypted,
     // legacy plaintext still readable once and re-saved
     // encrypted on the next successful import.
-    fun readSubscriptionUrl(): String? {
-        val raw = prefs.getString("subscription_url", null)
-            ?: return null
-        val plain = SecureConfigStore.decryptText(raw)
-        if (plain == null)
-            AppLog.add("لینک اشتراک ذخیره‌شده خونده نشد")
-        return plain?.takeIf { it.isNotBlank() }
-    }
     fun saveSubscriptionUrl(url: String) {
+        val now = System.currentTimeMillis()
+        // One entry per subscription: importing a second
+        // sub must not forget the first one's URL.
+        readSubscriptionRegistry()?.let { entries ->
+            writeSubscriptionRegistry(
+                app.kaveh.vpn.core.SubscriptionRegistry.upsert(
+                    entries, url, now))
+        }
         try {
+            // Legacy single-URL keys kept for downgrade.
             prefs.edit().putString("subscription_url",
-                SecureConfigStore.encryptText(url))
-                .putLong("subscription_updated_ms",
-                    System.currentTimeMillis()).apply()
+                SecureConfigStore.encryptText(url.trim()))
+                .putLong("subscription_updated_ms", now).apply()
         } catch (e: Exception) {
             AppLog.add("رمزنگاری لینک اشتراک نشد؛ ذخیره نشد")
         }
@@ -1083,40 +1184,54 @@ fun KavehApp() {
             setStatus("اتصال خودکار شروع نشد؛ " +
                 "یه بار خاموش و روشنش کن", Screen.MAIN)
         if (prefs.getBoolean("auto_sub", false)) {
-            val subUrl = readSubscriptionUrl()
-            val lastSub = prefs.getLong("subscription_updated_ms", 0)
-            if (!subUrl.isNullOrBlank() &&
-                System.currentTimeMillis() - lastSub > 6 * 3600_000L) {
+            // Wait for the config load: refreshing into the
+            // empty placeholder would replace the whole
+            // store with only this sub's configs.
+            while (!configsLoaded) delay(200)
+            // EVERY due subscription refreshes, each
+            // replacing exactly its own section; a failed
+            // one keeps its configs and its old timestamp
+            // (retried next launch), others still update.
+            var current = configsState.value
+            val initialRef = current
+            val due = app.kaveh.vpn.core.SubscriptionRegistry
+                .due(readSubscriptionRegistry() ?: emptyList(),
+                    System.currentTimeMillis(), 6 * 3600_000L)
+            for (entry in due) {
                 val fetched = withContext(Dispatchers.IO) {
-                    fetchSubscription(subUrl)
+                    fetchSubscription(entry.url)
                 }
-                val body = fetched.body
-                val header = fetched.header
-                if (body != null) {
-                    val fresh = ConfigParser.parseSubscription(
-                        body, subscriptionGroupName(subUrl))
-                    if (fresh.isNotEmpty()) {
-                        // Only a successful refresh replaces
-                        // the traffic info; a failed/empty one
-                        // used to blank it.
-                        SubscriptionInfoParser.parse(header)
-                            ?.let { subInfo = it }
-                        applyHappFromSubscription(context, body,
-                            fetched.routing,
-                            fetched.routingEnable,
-                            subscriptionGroupName(subUrl))
-                            ?.let { AppLog.add(CoreLogMask.mask(it)) }
-                        val others = configsState.value
-                            .filter { it.group !=
-                                subscriptionGroupName(subUrl) }
-                        // distinctBy/merge: duplicate ids in the
-                        // subscription body crashed LazyColumn keys.
-                        save(ConfigMerge.merge(others, fresh).configs)
-                        prefs.edit().putLong(
-                            "subscription_updated_ms",
-                            System.currentTimeMillis()).apply()
-                    }
-                }
+                val body = fetched.body ?: continue
+                // Deleted while fetching: do not resurrect.
+                if (readSubscriptionRegistry()?.none {
+                        it.group == entry.group } == true)
+                    continue
+                val group = subscriptionGroupName(entry.url)
+                val fresh = ConfigParser.parseSubscription(
+                    body, group)
+                if (fresh.isEmpty()) continue
+                SubscriptionInfoParser.parse(fetched.header)
+                    ?.let { subInfos = subInfos + (group to it) }
+                applyHappFromSubscription(context, body,
+                    fetched.routing, fetched.routingEnable,
+                    group)
+                    ?.let { AppLog.add(CoreLogMask.mask(it)) }
+                // Latest list (user edits during the fetch
+                // included); fall back to our running list
+                // only if no recomposition reflected the
+                // previous sub's save yet.
+                val latest = configsState.value
+                val base = if (latest === initialRef &&
+                    current !== initialRef) current else latest
+                val replaced = SubscriptionSource.replace(
+                    base, fresh, group,
+                    aliases = setOfNotNull(
+                        SubscriptionSource
+                            .legacyGroupName(entry.url)
+                            .takeIf { it != group })).configs
+                save(replaced)
+                current = replaced
+                saveSubscriptionUrl(entry.url)
             }
         }
         if (prefs.getBoolean("auto_geo", false)) {
@@ -1459,7 +1574,9 @@ fun KavehApp() {
             startConnect(cfg)
         } else setStatus("اجازه VPN داده نشد", Screen.MAIN)
     }
-    fun importSubscription(url: String) {
+    fun importSubscription(urlIn: String) {
+        val url = urlIn.trim()
+        if (url.isEmpty()) return
         scope.launch {
             val fetched = withContext(Dispatchers.IO) {
                 fetchSubscription(url)
@@ -1479,7 +1596,9 @@ fun KavehApp() {
                 // so auto-update never chases a dead link the
                 // user merely tried once.
                 saveSubscriptionUrl(url)
-                subInfo = SubscriptionInfoParser.parse(header)
+                SubscriptionInfoParser.parse(header)?.let {
+                    subInfos = subInfos +
+                        (subscriptionGroupName(url) to it) }
                 applyHappFromSubscription(context, body,
                     fetched.routing, fetched.routingEnable,
                     subscriptionGroupName(url))
@@ -1520,8 +1639,9 @@ fun KavehApp() {
         if (result.resultCode == Activity.RESULT_OK && !text.isNullOrBlank()) {
             // Same subscription detection as paste: a QR holding
             // a subscription URL is a subscription, not one
-            // fake proxy config.
-            importPasted(text, "QR")
+            // fake proxy config. Plain configs land in the one
+            // Manual section, like every user-added config.
+            importPasted(text, "Manual")
         } else setStatus("اسکن QR انجام نشد", Screen.ADD)
     }
 
@@ -1529,6 +1649,11 @@ fun KavehApp() {
     // and manual selection can invalidate a running sweep.
     var testGeneration by remember { mutableStateOf(0) }
     var connectTestRunning by remember { mutableStateOf(false) }
+    // ANY section sweep (not only connect-best): a plain
+    // Test All used to be uncancellable and kept logging
+    // into accounts while the user manually connected.
+    var sweepRunning by remember { mutableStateOf(false) }
+    var testingLabel by remember { mutableStateOf<String?>(null) }
     /** The running connect-best/section sweep job, so a
      *  manual connect can JOIN its in-flight logins instead
      *  of racing them (same account, second login). */
@@ -1537,7 +1662,14 @@ fun KavehApp() {
     fun invalidateConnectTest() {
         testGeneration++
         connectTestRunning = false
+        sweepRunning = false
+        testingLabel = null
         connectTestProgress = ""
+        // Cancel the job too (generation alone let probes
+        // run to timeout); the reference stays until its
+        // finally so a manual full-connect can join the
+        // in-flight logins instead of racing them.
+        connectSweepJob?.cancel()
     }
     fun cancelConnectTest() {
         // Generation bump discards in-flight results; logins
@@ -1548,6 +1680,17 @@ fun KavehApp() {
     }
     var lastConnectTapId by remember { mutableStateOf<String?>(null) }
     var lastConnectTapMs by remember { mutableStateOf(0L) }
+    /** Card tap = SELECT only (Saeid 2026-12-23): never
+     *  auto-connect, never switch a live tunnel. Connecting
+     *  happens only from the connect button (selected
+     *  server) or the gold best-server button. A manual pick
+     *  during a best-server sweep cancels the sweep so it
+     *  cannot override the pick afterwards. */
+    fun selectOnly(cfg: ServerConfig) {
+        if (sweepRunning) invalidateConnectTest()
+        selectedId = cfg.key
+        prefs.edit().putString("selected", cfg.key).apply()
+    }
     fun connectTo(cfg: ServerConfig, deferred: Boolean = false) {
         // Double-tap guard: the same card tapped twice in
         // quick succession must not restart the connect.
@@ -1562,7 +1705,7 @@ fun KavehApp() {
         // our login while a test login to the same account
         // is still running can kick/fail both.
         val sweep = connectSweepJob
-        if (connectTestRunning) invalidateConnectTest()
+        if (sweepRunning) invalidateConnectTest()
         if (!deferred && sweep != null && sweep.isActive &&
                 TestPlan.isFullConnect(cfg.protocol)) {
             setStatus("صبر کن تست قبلی تموم شه، بعد وصل می‌شم…",
@@ -1613,9 +1756,9 @@ fun KavehApp() {
     }
     fun disconnect() {
         connectToken++ // cancel pending DoH-pin connect
-        // Disconnect during a connect-test sweep cancels it:
-        // the sweep must not reconnect right after.
-        if (connectTestRunning) invalidateConnectTest()
+        // Disconnect during any sweep cancels it: the
+        // sweep must not reconnect right after.
+        if (sweepRunning) invalidateConnectTest()
         pendingConnect = null; pendingConnectId = null
         lastConnectTapId = null
         clearLocationSpoof(context)
@@ -1903,7 +2046,8 @@ fun KavehApp() {
                     TestResultMerge.apply(cfg, r)))
             }
             setStatus(when {
-                r.ok -> "${cfg.displayLocation}: ${r.ms} ms " +
+                r.ok -> "${cfg.displayLocation}: " +
+                    (r.ms?.let { "$it ms " } ?: "زنده ") +
                     "(${r.detail})"
                 r.infraError ->
                     "تست انجام نشد (${r.detail})؛ سرور مرده حساب نشد"
@@ -1929,6 +2073,11 @@ fun KavehApp() {
         // Generation: a newer test run supersedes an older one;
         // stale results must never overwrite fresh ones.
         val generation = ++testGeneration
+        // Superseded sweep stops probing now, not at its
+        // next timeout (login race with the new sweep).
+        connectSweepJob?.cancel()
+        sweepRunning = true
+        testingLabel = label
         if (thenConnectBest) {
             connectTestRunning = true
             connectTestProgress = "0/${subset.size}"
@@ -2186,7 +2335,8 @@ fun KavehApp() {
                     tested, freshOkIds, selectedId)
                 setStatus(if (best != null)
                     "بهترین: ${best.displayLocation} — " +
-                        "${best.pingMs} ms " +
+                        (best.pingMs?.let { "$it ms " }
+                            ?: "زنده ") +
                         "(${HandshakeTester.testLabelFa(best)})"
                     else "هیچ سروری جواب نداد", Screen.MAIN)
                 if (thenConnectBest && best != null &&
@@ -2195,7 +2345,10 @@ fun KavehApp() {
                     // and not a manual cancellation.
                     lastConnectTapId = null
                     connectTestRunning = false
+                    sweepRunning = false
+                    testingLabel = null
                     connectTestProgress = ""
+                    connectSweepJob = null
                     connectTo(best)
                 }
             } catch (e: CancellationException) {
@@ -2208,9 +2361,10 @@ fun KavehApp() {
                 // Only the generation that owns the flag
                 // resets it; a superseded sweep must not
                 // clear a newer sweep's running state.
-                if (generation == testGeneration &&
-                    thenConnectBest) {
+                if (generation == testGeneration) {
                     connectTestRunning = false
+                    sweepRunning = false
+                    testingLabel = null
                     connectTestProgress = ""
                 }
                 if (connectSweepJob === sweepOuterJob)
@@ -2220,9 +2374,20 @@ fun KavehApp() {
         connectSweepJob = sweepOuterJob
     }
     fun testAll(thenConnectBest: Boolean, group: String? = null) {
+        // Section name is the normalized SOURCE: filtering
+        // by raw group missed legacy spellings
+        // ("PrivateVPN L2TP", Clipboard, blank) entirely.
         val subset = if (group == null) configs
-            else configs.filter { it.group == group }
+            else configs.filter {
+                ServerSections.sourceOf(it) == group }
         testSubset(subset, group, thenConnectBest)
+    }
+    /** Section Test All tap: same section again = cancel,
+     *  another section = supersede with its own sweep. */
+    fun onTestSection(list: List<ServerConfig>, label: String) {
+        if (sweepRunning && testingLabel == label)
+            cancelConnectTest()
+        else testSubset(list, label)
     }
 
     MaterialTheme(colorScheme = darkColorScheme(
@@ -2296,7 +2461,7 @@ fun KavehApp() {
                                 if (text.isNullOrBlank())
                                     setStatus("کلیپ‌بورد خالیه یا " +
                                         "خیلی بزرگه", Screen.ADD)
-                                else importPasted(text, "Clipboard")
+                                else importPasted(text, "Manual")
                             },
                             onSubscription = { url ->
                                 importSubscription(url.trim())
@@ -2374,11 +2539,23 @@ fun KavehApp() {
                                 connecting = connecting,
                                 connectTesting = connectTestRunning,
                                 connectTestProgress = connectTestProgress,
-                                leak = leak, subInfo = subInfo,
+                                leak = leak,
+                                subInfo = run {
+                                    val g = if (connected)
+                                        configs.firstOrNull {
+                                            it.key ==
+                                                VpnState
+                                                    .connectedConfigId }
+                                            ?.group
+                                        else selected?.group
+                                    g?.let { subInfos[it] }
+                                        ?: subInfos.values
+                                            .singleOrNull()
+                                },
                                 statusMsg = statusFor(Screen.MAIN),
                                 livePing = livePing,
                                 configs = configs,
-                                onSelect = { cfg -> connectTo(cfg) },
+                                onSelect = { cfg -> selectOnly(cfg) },
                                 onTestOne = { cfg ->
                                     testOneAndReport(cfg) },
                                 onAddAmnezia = { cfg ->
@@ -2419,7 +2596,9 @@ fun KavehApp() {
                                             Screen.MAIN)
                                     }
                                 },
-                                onTestGroup = { list, label -> testSubset(list, label) },
+                                onTestGroup = { list, label -> onTestSection(list, label) },
+                                testingLabel = testingLabel,
+                                selectedKey = selected?.key,
                                 onBest = {
                                     if (connectTestRunning)
                                         cancelConnectTest()
@@ -2429,8 +2608,9 @@ fun KavehApp() {
                             Tab.SERVERS -> ServersScreen(
                                 configs = configs, selectedId = selected?.key,
                                 onAdd = { screen = Screen.ADD },
-                                onSelect = { cfg -> connectTo(cfg) },
-                                onTestGroup = { list, label -> testSubset(list, label) },
+                                onSelect = { cfg -> selectOnly(cfg) },
+                                onTestGroup = { list, label -> onTestSection(list, label) },
+                                testingLabel = testingLabel,
                                 onTestOne = { cfg ->
                                     testOneAndReport(cfg) },
                                 onAddAmnezia = { cfg ->
@@ -2734,21 +2914,11 @@ private fun applyHappFromSubscription(
 }
 
 /** Each subscription gets its OWN section (Saeid
- *  2026-12-23), named by its host so two subs never merge. */
-private fun subscriptionGroupName(url: String): String {
-    val host = try {
-        java.net.URI(url.trim()).host?.lowercase()
-    } catch (e: Exception) { null }
-    // 8 hex of SHA-256: the old 4 hex of hashCode (16
-    // bits) collided for same-host subscriptions and
-    // merged their sections, deleting each other.
-    val tag = java.security.MessageDigest
-        .getInstance("SHA-256")
-        .digest(url.trim().toByteArray(Charsets.UTF_8))
-        .take(4).joinToString("") { "%02x".format(it) }
-    return if (host.isNullOrBlank()) "Subscription · $tag"
-        else "Subscription · $host · $tag"
-}
+ *  2026-12-23); identity lives in core SubscriptionSource
+ *  (host + SHA-256 tag of the exact URL) so it is unit
+ *  tested: two subs never merge or delete each other. */
+private fun subscriptionGroupName(url: String): String =
+    SubscriptionSource.groupName(url)
 
 private fun fetchSubscription(url: String): SubFetch {
     // Fragment may carry the token for US, but it is never
@@ -2869,6 +3039,13 @@ private fun HomeScreen(connected: Boolean, selected: ServerConfig?,
                        onAddAmnezia: (ServerConfig) -> Unit = {},
                        onDelete: (ServerConfig) -> Unit = {},
                        onTestGroup: (List<ServerConfig>, String) -> Unit = { _, _ -> },
+                       testingLabel: String? = null,
+                       // Real selection for card highlight:
+                       // [selected] shows the CONNECTED
+                       // config while connected, but tapping
+                       // another card must still visibly
+                       // select it (without switching).
+                       selectedKey: String? = selected?.key,
                        onToggle: () -> Unit, onBest: () -> Unit) {
     // LazyColumn for the whole page: the server list lives under
     // the Location/Ping/Speed boxes (Saeid asked for it here too,
@@ -2877,6 +3054,15 @@ private fun HomeScreen(connected: Boolean, selected: ServerConfig?,
     var homeFilterKey by rememberSaveable { mutableStateOf("") }
     val homeFilter = ServerFilters.resolve(
         configs, serverFilterFromKey(homeFilterKey))
+    // A chip whose protocol vanished falls back to the
+    // largest; forget the stale key so re-adding that
+    // protocol later does not yank the filter back.
+    LaunchedEffect(homeFilter, configs.isNotEmpty()) {
+        val requested = serverFilterFromKey(homeFilterKey)
+        if (configs.isNotEmpty() && homeFilter != null &&
+            requested != null && requested != homeFilter)
+            homeFilterKey = serverFilterKey(homeFilter)
+    }
     var homeSearch by rememberSaveable { mutableStateOf("") }
     var homeSortByPing by rememberSaveable { mutableStateOf(false) }
     val homeListState = androidx.compose.foundation.lazy
@@ -2986,6 +3172,54 @@ private fun HomeScreen(connected: Boolean, selected: ServerConfig?,
         }
         }
         Spacer(Modifier.height(16.dp))
+        // Two squares side by side directly under the Derafsh
+        // connect button (Saeid): live download / upload speed
+        // of this app (the tunnel traffic runs under our uid).
+        var downBps by remember { mutableStateOf(0L) }
+        var upBps by remember { mutableStateOf(0L) }
+        LaunchedEffect(connected) {
+            if (!connected) { downBps = 0; upBps = 0; return@LaunchedEffect }
+            val uid = android.os.Process.myUid()
+            var lastRx = android.net.TrafficStats.getUidRxBytes(uid)
+            var lastTx = android.net.TrafficStats.getUidTxBytes(uid)
+            var lastAt = System.currentTimeMillis()
+            while (true) {
+                delay(1000)
+                val rx = android.net.TrafficStats.getUidRxBytes(uid)
+                val tx = android.net.TrafficStats.getUidTxBytes(uid)
+                val now = System.currentTimeMillis()
+                val dt = (now - lastAt).coerceAtLeast(1)
+                if (rx >= 0 && lastRx >= 0)
+                    downBps = (rx - lastRx).coerceAtLeast(0) * 1000 / dt
+                if (tx >= 0 && lastTx >= 0)
+                    upBps = (tx - lastTx).coerceAtLeast(0) * 1000 / dt
+                lastRx = rx; lastTx = tx; lastAt = now
+            }
+        }
+        fun fmtSpeed(bps: Long): String = when {
+            bps >= 1024 * 1024 -> "%.1f MB/s".format(bps / 1048576.0)
+            bps >= 1024 -> "%.0f KB/s".format(bps / 1024.0)
+            else -> "$bps B/s"
+        }
+        Row(Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            listOf(Lang.t("دانلود", "Download") to downBps,
+                   Lang.t("آپلود", "Upload") to upBps).forEach { (label, bps) ->
+                Column(Modifier.weight(1f).aspectRatio(1.6f)
+                    .clip(RoundedCornerShape(18.dp)).background(NavyCard)
+                    .border(1.dp, Gold.copy(alpha = 0.6f),
+                        RoundedCornerShape(18.dp))
+                    .padding(14.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center) {
+                    Text(label, color = Muted, fontSize = 13.sp)
+                    Spacer(Modifier.height(6.dp))
+                    Text(fmtSpeed(bps), color = Gold, fontSize = 19.sp,
+                        fontWeight = FontWeight.Bold)
+                }
+            }
+        }
+        Spacer(Modifier.height(16.dp))
         Text(when {
                 connected -> "Connected"
                 connectTesting -> "در حال تست بخش‌ها… " +
@@ -3015,9 +3249,28 @@ private fun HomeScreen(connected: Boolean, selected: ServerConfig?,
             }
         }
         InfoBox(Lang.t("پینگ", "Ping")) {
-            Text(selected?.pingMs?.let { "\u2066$it ms\u2069" } ?: "—",
-                color = Gold, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-            if (selected != null && selected.pingMs != null)
+            // Same honesty as the card badge: only a fresh
+            // success is gold/live; a stale number is muted
+            // and labelled old, an error is the short error.
+            when (val badge = selected?.let {
+                    ServerCardBadge.state(it) }) {
+                is ServerCardBadge.State.Live -> Text(
+                    badge.pingMs?.let { "\u2066$it ms\u2069" }
+                        ?: "زنده",
+                    color = Gold, fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold)
+                is ServerCardBadge.State.StalePing -> Text(
+                    (badge.pingMs?.let { "\u2066$it ms\u2069" }
+                        ?: "—") + " (قدیمی)",
+                    color = Muted, fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold)
+                is ServerCardBadge.State.Error -> Text(
+                    badge.shortError, color = Color(0xFFF87171),
+                    fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                else -> Text("—", color = Gold, fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold)
+            }
+            if (selected != null)
                 Text(selected.displayProtocolLabel,
                     color = Muted, fontSize = 12.sp)
         }
@@ -3102,7 +3355,7 @@ private fun HomeScreen(connected: Boolean, selected: ServerConfig?,
                                     homeSortByPing)) {
                                 idx++
                                 for (c in section.configs) {
-                                    if (c.key == selected?.key) target = idx
+                                    if (c.key == selectedKey) target = idx
                                     idx++
                                 }
                             }
@@ -3118,24 +3371,12 @@ private fun HomeScreen(connected: Boolean, selected: ServerConfig?,
             val group = section.name
             val list = section.configs
             item(key = "home-group-$group") {
-                Row(Modifier.fillMaxWidth().padding(vertical = 8.dp)
-                    .clip(RoundedCornerShape(14.dp)).background(NavyCard)
-                    .padding(horizontal = 14.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically) {
-                    Text("$group  (${list.size})", color = Gold,
-                        fontWeight = FontWeight.Bold, fontSize = 15.sp,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f))
-                    Text("⚡️ Test All", color = Gold, fontSize = 13.sp,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.clip(RoundedCornerShape(10.dp))
-                            .background(GlassInner)
-                            .clickable { onTestGroup(list, group) }
-                            .padding(horizontal = 10.dp, vertical = 5.dp))
-                }
+                SectionHeader(group, list.size,
+                    onTestAll = { onTestGroup(list, group) },
+                    isTesting = testingLabel == group)
             }
             items(list, key = { "home-" + it.group + "|" + it.id }) { cfg ->
-                ConfigCard(cfg, cfg.key == selected?.key, onSelect,
+                ConfigCard(cfg, cfg.key == selectedKey, onSelect,
                     onTestOne, onAddAmnezia, onDelete)
             }
         }
@@ -3164,6 +3405,7 @@ private fun ServersScreen(configs: List<ServerConfig>, selectedId: String?,
                           onDelete: (ServerConfig) -> Unit,
                           onDeleteGroup: (Set<String>) -> Unit,
                           onTestGroup: (List<ServerConfig>, String) -> Unit = { _, _ -> },
+                          testingLabel: String? = null,
                              deadIds: Set<String> = emptySet(),
                           onDeleteDead: () -> Unit = {},
                           onDedupe: () -> Unit = {},
@@ -3175,6 +3417,12 @@ private fun ServersScreen(configs: List<ServerConfig>, selectedId: String?,
     var filterKey by rememberSaveable { mutableStateOf("") }
     val filter = ServerFilters.resolve(
         configs, serverFilterFromKey(filterKey))
+    LaunchedEffect(filter, configs.isNotEmpty()) {
+        val requested = serverFilterFromKey(filterKey)
+        if (configs.isNotEmpty() && filter != null &&
+            requested != null && requested != filter)
+            filterKey = serverFilterKey(filter)
+    }
     var search by rememberSaveable { mutableStateOf("") }
     var sortByPing by rememberSaveable { mutableStateOf(false) }
     val listState = androidx.compose.foundation.lazy
@@ -3247,7 +3495,7 @@ private fun ServersScreen(configs: List<ServerConfig>, selectedId: String?,
         if (deadIds.isNotEmpty()) {
             Spacer(Modifier.height(8.dp))
             Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
-                .background(Color(0x663A1626)).padding(14.dp),
+                .background(Color(0xEE3A1626)).padding(14.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween) {
                 Text("${deadIds.size} کانفیگ مرده پیدا شد",
@@ -3278,30 +3526,13 @@ private fun ServersScreen(configs: List<ServerConfig>, selectedId: String?,
                     sortByPing).forEach { section ->
                 val group = section.name
                 val list = section.configs
-                item {
-                    Row(Modifier.fillMaxWidth().padding(vertical = 8.dp)
-                        .clip(RoundedCornerShape(14.dp)).background(NavyCard)
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text("$group  (${list.size})", color = Gold,
-                            fontWeight = FontWeight.Bold, fontSize = 16.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f))
-                        Text("⚡️ Test All", color = Gold, fontSize = 13.sp,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier.clip(RoundedCornerShape(10.dp))
-                                .background(GlassInner)
-                                .clickable { onTestGroup(list, group) }
-                                .padding(horizontal = 10.dp, vertical = 5.dp))
-                        Text("پاک کردن همه", color = Color(0xFFF87171),
-                            fontSize = 13.sp,
-                            modifier = Modifier.clickable {
-                                confirmDeleteGroup =
-                                    group to list.map { it.key }.toSet() }
-                                .padding(6.dp))
-                    }
+                item(key = "servers-group-$group") {
+                    SectionHeader(group, list.size,
+                        onTestAll = { onTestGroup(list, group) },
+                        isTesting = testingLabel == group,
+                        onDeleteAll = {
+                            confirmDeleteGroup =
+                                group to list.map { it.key }.toSet() })
                 }
                 items(list, key = { it.group + "|" + it.id }) { cfg ->
                     ConfigCard(cfg, cfg.key == selectedId, onSelect, onTestOne,
@@ -3311,7 +3542,7 @@ private fun ServersScreen(configs: List<ServerConfig>, selectedId: String?,
         }
     }
     if (confirmDeleteDead) {
-        AlertDialog(
+        AlertDialog(containerColor = Navy,
             onDismissRequest = { confirmDeleteDead = false },
             title = { Text("پاک کردن کانفیگ‌های مرده؟") },
             text = { Text("${deadIds.size} کانفیگی که تو تست جواب ندادن " +
@@ -3327,7 +3558,7 @@ private fun ServersScreen(configs: List<ServerConfig>, selectedId: String?,
             })
     }
     confirmDeleteGroup?.let { (group, ids) ->
-        AlertDialog(
+        AlertDialog(containerColor = Navy,
             onDismissRequest = { confirmDeleteGroup = null },
             title = { Text("پاک کردن کانفیگ‌های این بخش؟") },
             text = { Text("${ids.size} کانفیگ نشون‌داده‌شده بخش «$group» پاک می‌شن. " +
@@ -3344,6 +3575,133 @@ private fun ServersScreen(configs: List<ServerConfig>, selectedId: String?,
     }
 }
 
+/**
+ * ONE section header for Home and Servers (Saeid
+ * 2026-12-23): one level, by source/subscription, and
+ * exactly one test-all button per section — this is the
+ * only place that button exists in the UI.
+ */
+@Composable
+private fun SectionHeader(group: String, count: Int,
+                          onTestAll: () -> Unit,
+                          onDeleteAll: (() -> Unit)? = null,
+                          isTesting: Boolean = false) {
+    Row(Modifier.fillMaxWidth().padding(vertical = 8.dp)
+        .clip(RoundedCornerShape(14.dp)).background(NavyCard)
+        .border(1.dp, Gold.copy(alpha = 0.35f),
+            RoundedCornerShape(14.dp))
+        .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        Text("$group  ($count)", color = Gold,
+            fontWeight = FontWeight.Bold, fontSize = 15.sp,
+            maxLines = 1, overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f))
+        Text(if (isTesting) "⚡️ در حال تست… لغو"
+            else "⚡️ Test All",
+            color = Gold, fontSize = 13.sp,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.clip(RoundedCornerShape(10.dp))
+                .background(GlassInner)
+                .border(1.dp, Gold.copy(alpha = 0.5f),
+                    RoundedCornerShape(10.dp))
+                .clickable { onTestAll() }
+                .padding(horizontal = 10.dp, vertical = 5.dp))
+        if (onDeleteAll != null) {
+            Spacer(Modifier.width(6.dp))
+            Text("پاک کردن همه", color = Color(0xFFF87171),
+                fontSize = 13.sp,
+                modifier = Modifier.clickable { onDeleteAll() }
+                    .padding(6.dp))
+        }
+    }
+}
+
+/** Mini golden Derafsh: four diagonal petals, four circles
+ *  between them, centre flower — Kaveh's own live mark. */
+@Composable
+private fun MiniDerafsh(sizeDp: Int = 18) {
+    Canvas(Modifier.size(sizeDp.dp)) {
+        val cx = size.width / 2f; val cy = size.height / 2f
+        val r = size.minDimension / 2f
+        val gold = Color(0xFFFFD23F)
+        for (angle in listOf(45f, 135f, 225f, 315f)) {
+            rotate(angle, Offset(cx, cy)) {
+                drawOval(gold,
+                    topLeft = Offset(cx + r * 0.34f, cy - r * 0.20f),
+                    size = Size(r * 0.62f, r * 0.40f))
+            }
+        }
+        for ((dx, dy) in listOf(0f to -1f, 0f to 1f,
+                -1f to 0f, 1f to 0f))
+            drawCircle(gold, r * 0.13f,
+                Offset(cx + dx * r * 0.66f, cy + dy * r * 0.66f))
+        drawCircle(gold, r * 0.20f, Offset(cx, cy))
+        drawCircle(Color(0xFF0D1730), r * 0.09f, Offset(cx, cy))
+    }
+}
+
+/**
+ * Live badge (Saeid 2026-12-23): golden Derafsh + glowing
+ * dot + «زنده» + the real measured ping. Distinctly
+ * Kaveh — no green tick. Only a fresh successful test
+ * earns it (ServerCardBadge); stale ping stays a muted
+ * number, error stays short red English, untested shows
+ * no number.
+ */
+@Composable
+private fun LiveBadge(cfg: ServerConfig) {
+    // Re-evaluate at freshness expiry: a card left on
+    // screen must stop claiming «زنده» after 30 minutes
+    // even if nothing else recomposes it.
+    var nowMs by remember(cfg.key,
+            cfg.params["last_tested_ms"]) {
+        mutableStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(cfg.key, cfg.params["last_tested_ms"]) {
+        val remaining = ServerCardBadge.freshRemainingMs(
+            cfg, System.currentTimeMillis())
+        if (remaining > 0) {
+            delay(remaining + 1_000)
+            nowMs = System.currentTimeMillis()
+        }
+    }
+    when (val state = ServerCardBadge.state(cfg, nowMs)) {
+        is ServerCardBadge.State.Live -> Row(
+            Modifier.clip(RoundedCornerShape(10.dp))
+                .background(GlassInner)
+                .border(1.dp, Gold.copy(alpha = 0.65f),
+                    RoundedCornerShape(10.dp))
+                .padding(horizontal = 10.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            MiniDerafsh(18)
+            Spacer(Modifier.width(6.dp))
+            // Glowing dot: soft halo + bright core.
+            Box(Modifier.size(12.dp),
+                contentAlignment = Alignment.Center) {
+                Box(Modifier.size(12.dp).clip(CircleShape)
+                    .background(Gold.copy(alpha = 0.30f)))
+                Box(Modifier.size(6.dp).clip(CircleShape)
+                    .background(Color(0xFFFFE27A)))
+            }
+            Spacer(Modifier.width(6.dp))
+            Text("زنده", color = Gold, fontSize = 13.sp,
+                fontWeight = FontWeight.Bold)
+            // Number only when a real RTT was measured.
+            state.pingMs?.let { ping ->
+                Spacer(Modifier.width(8.dp))
+                Text("$ping ms", color = Cream,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold)
+            }
+        }
+        is ServerCardBadge.State.StalePing ->
+            Pill(state.pingMs?.let { "$it ms" } ?: "— ms",
+                Muted)
+        is ServerCardBadge.State.Error ->
+            Pill(state.shortError, Color(0xFFF87171))
+        ServerCardBadge.State.Untested -> Pill("— ms", Muted)
+    }
+}
+
 @Composable
 private fun ConfigCard(cfg: ServerConfig, selected: Boolean,
                        onSelect: (ServerConfig) -> Unit,
@@ -3351,13 +3709,18 @@ private fun ConfigCard(cfg: ServerConfig, selected: Boolean,
                        onAddAmnezia: (ServerConfig) -> Unit,
                        onDelete: (ServerConfig) -> Unit,
                        ) {
-    var menu by remember { mutableStateOf(false) }
-    var confirmDelete by remember { mutableStateOf(false) }
+    // Keyed by config: a reused card slot must never carry
+    // an open menu/delete dialog onto another server.
+    var menu by remember(cfg.key) { mutableStateOf(false) }
+    var confirmDelete by remember(cfg.key) {
+        mutableStateOf(false) }
     Column(Modifier.fillMaxWidth().padding(vertical = 6.dp)
         .clip(RoundedCornerShape(18.dp)).background(NavyCard)
         .border(1.dp, if (selected) Gold
             else Gold.copy(alpha = 0.35f),
             RoundedCornerShape(18.dp))
+        // Tap = select only, never auto-connect (Saeid
+        // 2026-12-23); connect is the connect/best button.
         .clickable { onSelect(cfg) }.padding(16.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             if (cfg.countryCode == "IR") {
@@ -3381,14 +3744,16 @@ private fun ConfigCard(cfg: ServerConfig, selected: Boolean,
         }
         Spacer(Modifier.height(8.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Pill(cfg.pingMs?.let { "$it ms" }
-                ?: cfg.params["test_error"] ?: "— ms",
-                if (cfg.pingMs == null &&
-                    cfg.params["test_error"] != null)
-                    Color(0xFFF87171) else Gold)
-            Spacer(Modifier.width(8.dp))
-            // Ping only (Saeid 2026-12-22: speed test removed
-            // everywhere; the ms number IS the ping).
+            // Live badge / stale ping / short red error /
+            // untested (ServerCardBadge): the number is
+            // only ever a real measured ping. Ping only —
+            // no speed test anywhere (Saeid 2026-12-22).
+            LiveBadge(cfg)
+            if (selected) {
+                Spacer(Modifier.width(8.dp))
+                Text("انتخاب‌شده", color = Gold, fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold)
+            }
             Spacer(Modifier.weight(1f))
             Text("تست", color = Gold, fontSize = 14.sp,
                 modifier = Modifier.clickable { onTestOne(cfg) }.padding(6.dp))
@@ -3398,12 +3763,12 @@ private fun ConfigCard(cfg: ServerConfig, selected: Boolean,
             if (cfg.protocol == Protocol.WIREGUARD) {
                 MenuRow("Add Amnezia") { onAddAmnezia(cfg); menu = false }
             }
-            MenuRow("Connect") { onSelect(cfg); menu = false }
+            MenuRow("Select") { onSelect(cfg); menu = false }
             MenuRow("Delete") { confirmDelete = true; menu = false }
         }
     }
     if (confirmDelete) {
-        AlertDialog(
+        AlertDialog(containerColor = Navy,
             onDismissRequest = { confirmDelete = false },
             title = { Text("پاک کردن این سرور؟") },
             text = { Text("«${cfg.displayLocation}» پاک می‌شه. " +
@@ -3748,7 +4113,19 @@ private fun WarpScreen(
         val lic = license?.trim()?.takeIf { it.isNotEmpty() }
         if (cached != null && !reRegister &&
             !(lic != null && !cached.warpPlus &&
-                lic != cached.license)) return@withContext cached
+                lic != cached.license)) {
+            if (!cached.warpEnabled) {
+                val ok = WarpClient(hosts = pool.apiHosts)
+                    .enableWarp(cached.deviceId, cached.token)
+                if (ok) {
+                    val fixed = cached.copy(warpEnabled = true)
+                    withContext(Dispatchers.Main) {
+                        persistWg(fixed) }
+                    return@withContext fixed
+                }
+            }
+            return@withContext cached
+        }
         val result = WarpClient(hosts = pool.apiHosts)
             .registerWarp(lic)
         withContext(Dispatchers.Main) {
@@ -3764,8 +4141,19 @@ private fun WarpScreen(
                 else SecureConfigStore.decryptText(raw)
             MasqueAccount.fromJson(plain)
         }
-        if (cached != null && !reRegister)
+        if (cached != null && !reRegister) {
+            if (!cached.warpEnabled) {
+                val ok = WarpClient(hosts = pool.apiHosts)
+                    .enableWarp(cached.deviceId, cached.token)
+                if (ok) {
+                    val fixed = cached.copy(warpEnabled = true)
+                    withContext(Dispatchers.Main) {
+                        persistMq(fixed) }
+                    return@withContext fixed
+                }
+            }
             return@withContext cached
+        }
         val result = WarpClient(hosts = pool.apiHosts)
             .registerMasque()
         withContext(Dispatchers.Main) {
@@ -3873,7 +4261,7 @@ private fun WarpScreen(
                         if (r.ok) {
                             logProgress("AWG: کاندید " +
                                 "${i + 1} جواب داد " +
-                                "(${r.ms} ms)")
+                                (r.ms?.let { "($it ms)" } ?: "(زنده)"))
                             "wg" to node.copy(
                                 pingMs = r.ms,
                                 testLevel =
@@ -3897,7 +4285,7 @@ private fun WarpScreen(
                         if (r.ok) {
                             logProgress("MASQUE: کاندید " +
                                 "${i + 1} جواب داد " +
-                                "(${r.ms} ms)")
+                                (r.ms?.let { "($it ms)" } ?: "(زنده)"))
                             "mq" to node.copy(
                                 pingMs = r.ms,
                                 testLevel =
@@ -5277,8 +5665,8 @@ private fun ProviderScreen(statusMsg: String = "",
         if (selected.id == "surfshark" ||
             selected.id == "windscribe") {
             Text(if (selected.id == "surfshark")
-                    "لیست سرورای Surfshark پشت لاگین حسابه و عمومی " +
-                        "نیست؛ هاست رو دستی بزن، مثل " +
+                    "هاست رو خالی بذار تا همه سرورای Surfshark " +
+                        "با هم بیان؛ یا یه هاست دستی بزن، مثل " +
                         "at-vie.prod.surfshark.com"
                 else "لیست سرورای Windscribe پشت لاگین حسابه؛ هاست " +
                     "رو از صفحه‌ی ساخت کانفیگ OpenVPN بردار، مثل " +
@@ -5406,12 +5794,36 @@ private fun fetchProviderConfigs(providerId: String, username: String,
                         "privatevpn", base, username, password),
                     "لیست سرور PrivateVPN خونده نشد")            }
             "surfshark" -> {
-                val cfgs = ProviderImport.surfsharkManual(
-                    surfHost, username, password)
-                if (cfgs.isEmpty()) emptyList<ServerConfig>() to
-                    "هاست Surfshark درست نیست؛ مثل " +
-                        "at-vie.prod.surfshark.com بزن"
-                else cfgs to ""
+                // Blank host = bulk import from Surfshark's
+                // official OpenVPN bundle; a typed host keeps
+                // the single-server manual path.
+                if (surfHost.isBlank()) {
+                    val urls = ProviderImport.zipUrls["surfshark"]
+                        ?: emptyList()
+                    var lastError = ""
+                    val configs = urls.flatMap { url ->
+                        val (entries, err) =
+                            downloadZipOvpnEntries(url)
+                        if (err.isNotBlank()) lastError = err
+                        ProviderImport.fromOvpnEntries(
+                            "surfshark", "Surfshark", entries,
+                            username, password)
+                    }
+                    if (configs.isEmpty())
+                        emptyList<ServerConfig>() to
+                            lastError.ifBlank {
+                                "لیست سرور Surfshark نیومد؛ " +
+                                    "اینترنت رو چک کن" }
+                    else configs to lastError
+                } else {
+                    val cfgs = ProviderImport.surfsharkManual(
+                        surfHost, username, password)
+                    if (cfgs.isEmpty())
+                        emptyList<ServerConfig>() to
+                            "هاست Surfshark درست نیست؛ مثل " +
+                                "at-vie.prod.surfshark.com بزن"
+                    else cfgs to ""
+                }
             }
             "windscribe" -> {
                 val cfgs = ProviderImport.windscribeManual(
@@ -5739,7 +6151,7 @@ private fun CandidatePicker(
                             color = Muted, fontSize = 11.sp)
                     Text(cfg.displayProtocolLabel + " — " + when {
                             r == null -> "تست نشده"
-                            r.ok -> "${r.ms} ms"
+                            r.ok -> r.ms?.let { "$it ms" } ?: "زنده"
                             r.infraError -> "تست نشد"
                             else -> "جواب نداد" },
                         color = if (r?.ok == true) Gold else Muted,

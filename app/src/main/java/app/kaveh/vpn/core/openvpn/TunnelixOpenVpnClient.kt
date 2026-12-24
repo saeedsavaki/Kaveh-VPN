@@ -119,15 +119,30 @@ class TunnelixOpenVpnClient(
                     val retry = authRetryAllowed(
                         authFailures, profile.authUserPass, toggled)
                     if (!retry || closed.get()) break@remotes
-                    val wait = if (!profile.authUserPass) {
+                    // Toggle with/without credentials when the
+                    // other auth mode exists: no auth-user-pass
+                    // in the profile (Tunnelix VPN Gate shape),
+                    // OR a client cert is present. Kaveh's
+                    // profile builder inlines the Gate vpn/vpn
+                    // login as <auth-user-pass>, which flipped
+                    // authUserPass to true and silently killed
+                    // the toggle — SoftEther only does X.509
+                    // cert auth when username/password are
+                    // EMPTY, so a Gate relay rejecting the
+                    // password login never got the cert attempt
+                    // Tunnelix would have made.
+                    val toggle = authToggleAllowed(
+                        profile.authUserPass,
+                        profile.hasClientCert, toggled)
+                    val wait = if (toggle) {
                         toggled = true
                         sendCredentials = !sendCredentials
                         1500L
                     } else 4000L
                     log.w("OpenVPN: the server rejected the login – retrying in ${"%.1f".format(java.util.Locale.US, wait / 1000.0)} s" +
-                        if (profile.authUserPass) " (transient retry)"
+                        if (!toggle) " (transient retry)"
                         else if (sendCredentials) " (with username / password)"
-                        else " (without username / password)")
+                        else " (without username / password, certificate auth)")
                     try { Thread.sleep(wait) }
                     catch (_: InterruptedException) {
                         throw IOException("Cancelled") }
@@ -170,6 +185,19 @@ class TunnelixOpenVpnClient(
                                       toggled: Boolean): Boolean =
             authFailures < MAX_AUTH_SUBMISSIONS &&
                 (authUserPass || !toggled)
+
+        /** May the AUTH_FAILED retry flip credentials
+         *  on/off instead of resending the same login?
+         *  Yes once, when the other mode can authenticate:
+         *  profile without auth-user-pass (credentials came
+         *  from the app, Tunnelix Gate shape) or a client
+         *  certificate is present (SoftEther cert auth
+         *  requires empty username/password). */
+        internal fun authToggleAllowed(
+            authUserPass: Boolean,
+            hasClientCert: Boolean,
+            toggled: Boolean): Boolean =
+            !toggled && (!authUserPass || hasClientCert)
 
         /**
          * Structural + session validation of a hard-reset
@@ -263,15 +291,63 @@ class TunnelixOpenVpnClient(
                 // accepted a hard-reset-looking packet from
                 // anyone as proof the server is alive.
                 s.connect(addr, port)
-                s.soTimeout = timeoutMs / 2
                 val buf = ByteArray(2048)
-                repeat(2) {
-                    s.send(DatagramPacket(pkt, pkt.size))
-                    try {
-                        val dp = DatagramPacket(buf, buf.size); s.receive(dp)
-                        return check(buf.copyOf(dp.length))
-                    } catch (_: java.net.SocketTimeoutException) {
-                    } catch (_: java.net.PortUnreachableException) {}
+                val deadline = System.currentTimeMillis() +
+                    timeoutMs
+                // Fresh session id per attempt, timed from
+                // ITS send: reusing one packet meant a
+                // reply to attempt 1 arriving after the
+                // retransmit was timed from attempt 2
+                // (fake-low RTT) or from attempt 1
+                // (inflated). Invalid replies keep the
+                // wait going instead of failing the probe.
+                var attempt = 0
+                while (System.currentTimeMillis() < deadline &&
+                    attempt < 3) {
+                    attempt++
+                    val attemptSid = ByteArray(8)
+                        .also { rnd.nextBytes(it) }
+                    val attemptPlain = byteArrayOf(
+                        (P_HARD_RESET_CLIENT_V2 shl 3)
+                            .toByte()) + attemptSid +
+                        byteArrayOf(0, 0, 0, 0, 0)
+                    val attemptPkt = wrap?.wrap(attemptPlain)
+                        ?: attemptPlain
+                    val sentAt = System.nanoTime()
+                    s.send(DatagramPacket(attemptPkt,
+                        attemptPkt.size))
+                    val attemptDeadline =
+                        System.currentTimeMillis() +
+                            maxOf(500L,
+                                (deadline -
+                                    System.currentTimeMillis()) /
+                                    (4 - attempt))
+                    while (System.currentTimeMillis() <
+                        attemptDeadline) {
+                        s.soTimeout = maxOf(1L,
+                            attemptDeadline -
+                                System.currentTimeMillis())
+                            .toInt()
+                        try {
+                            val dp = DatagramPacket(buf,
+                                buf.size)
+                            s.receive(dp)
+                            val r = buf.copyOf(dp.length)
+                            val pp = if (wrap != null)
+                                wrap.unwrap(r) ?: continue
+                                else r
+                            if (probeReplyOk(pp, attemptSid))
+                                return ((System.nanoTime() -
+                                    sentAt) / 1_000_000)
+                                    .toInt().coerceAtLeast(1)
+                        } catch (_: java.net
+                            .SocketTimeoutException) {
+                            break
+                        } catch (_: java.net
+                            .PortUnreachableException) {
+                            break
+                        }
+                    }
                 }
             }
             throw IOException("No answer")
@@ -708,6 +784,10 @@ class TunnelixOpenVpnClient(
         private inner class KeyState(val id: Int) {
             var sendPid = 0
             val unacked = TreeMap<Int, Out>()
+            /** P_CONTROL payloads waiting for the previous
+             *  one to be acked (see sendCtl: SoftEther
+             *  drops out-of-order control packets). */
+            val ctlQueue = ArrayDeque<ByteArray>()
             var recvNext = 0
             val recvBuf = TreeMap<Int, Pair<Int, ByteArray>>()
             val toAck = ArrayList<Int>()
@@ -734,7 +814,11 @@ class TunnelixOpenVpnClient(
                 keyHandshakeStart = System.currentTimeMillis()
             } }
             exec.scheduleWithFixedDelay({ safe { timers() } }, 300, 300, TimeUnit.MILLISECONDS)
-            exec.schedule({ if (!established && !done.get()) fail(if (remoteSid == null) "No answer from the OpenVPN server at $remote" else "OpenVPN negotiation timed out") },
+            exec.schedule({ if (!established && !done.get()) fail(
+                if (remoteSid == null)
+                    "No answer from the OpenVPN server at $remote"
+                else "OpenVPN negotiation timed out " +
+                    "(stage: " + negotiationStage() + ")") },
                 (if (remote.tcp) cfg.connectTimeoutMs + 25000 else 30000).toLong(), TimeUnit.MILLISECONDS)
             exec.schedule({ if (remoteSid == null && !done.get()) fail("No answer from the OpenVPN server at $remote") }, 12, TimeUnit.SECONDS)
             ready.await()
@@ -971,12 +1055,49 @@ class TunnelixOpenVpnClient(
             return wrapper?.wrap(p) ?: p
         }
 
+        /** Send one reliable control packet. P_CONTROL is
+         *  serialized window=1 per key state: SoftEther's
+         *  OpenVPN clone has NO reorder buffer — it
+         *  processes a control packet only when its packet
+         *  id is greater than every id seen before
+         *  (MaxRecvPacketId) and silently drops the rest,
+         *  while still acking them. On lossy/reordering UDP
+         *  (Iran -> JP Gate relays) a later TLS chunk
+         *  overtaking an earlier one therefore deleted the
+         *  earlier chunk forever: acked, never delivered,
+         *  TLS/key-method stalled until negotiation
+         *  timeout even though the hard-reset ping and TLS
+         *  start looked fine. Real OpenVPN servers reorder
+         *  correctly; window=1 costs one RTT per 1100-byte
+         *  chunk during handshake/reneg only and is safe
+         *  for both. Resets are not queued (they start a
+         *  key state, nothing precedes them). */
         private fun sendCtl(ks: KeyState, op: Int, payload: ByteArray) {
+            if (op == P_CONTROL &&
+                ks.unacked.values.any { it.op == P_CONTROL }) {
+                ks.ctlQueue.addLast(payload)
+                return
+            }
+            sendCtlNow(ks, op, payload)
+        }
+
+        private fun sendCtlNow(ks: KeyState, op: Int,
+                               payload: ByteArray) {
             val pid = ks.sendPid++
             val o = Out(op, payload)
             ks.unacked[pid] = o
             o.sentAt = System.currentTimeMillis(); o.tries = 1
             sendRaw(buildCtl(ks, op, pid, payload))
+        }
+
+        /** Release the next queued P_CONTROL once the
+         *  in-flight one was acked. Called after every ack
+         *  batch and from timers() as a deadlock guard. */
+        private fun flushCtlQueue(ks: KeyState) {
+            if (ks.ctlQueue.isEmpty()) return
+            if (ks.unacked.values.any { it.op == P_CONTROL })
+                return
+            sendCtlNow(ks, P_CONTROL, ks.ctlQueue.removeFirst())
         }
 
         private fun flushAcks(ks: KeyState) {
@@ -1035,6 +1156,27 @@ class TunnelixOpenVpnClient(
                 if (ks.unacked.remove(a) != null) ackedNew = true
                 if (a == 0) { ks.ourResetAcked = true }
             }
+            if (n == 0 && (op == P_HARD_RESET_SERVER_V2 ||
+                    op == P_HARD_RESET_SERVER_V1 ||
+                    op == P_SOFT_RESET)) {
+                // SoftEther (VPN Gate) answers the reset
+                // with ackCount=0 and never ACKs our reset
+                // packet id. probeReplyOk accepts that, so
+                // ping said alive while maybeStartTls
+                // waited forever for ourResetAcked and
+                // negotiation timed out. The peer reset IS
+                // the answer to ours: mark it acked and
+                // stop retransmitting it (retransmits can
+                // reset the server session mid-TLS).
+                ks.ourResetAcked = true
+                ks.unacked.remove(0)
+                log.i("OpenVPN: peer reset ackCount=0 " +
+                    "(SoftEther); our reset treated as acked")
+            }
+            // Acks above may have retired the in-flight
+            // P_CONTROL: release the next queued chunk now,
+            // before any early return below can strand it.
+            flushCtlQueue(ks)
             if (op == P_ACK) {
                 // Only an ack that retires something new proves
                 // liveness; a replayed ack must not reset
@@ -1083,8 +1225,35 @@ class TunnelixOpenVpnClient(
             }
         }
 
+        /** Which negotiation stage stalled, for the timeout
+         *  log: reset/TLS/key/PUSH. */
+        private fun negotiationStage(): String {
+            val ks = keys[0] ?: return "no-key-state"
+            val stage = when {
+                !ks.peerResetSeen -> "waiting-peer-reset"
+                !ks.ourResetAcked -> "waiting-reset-ack"
+                ks.tls == null -> "tls-not-started"
+                !ks.keySent -> "tls-handshake"
+                !ks.keyDone -> "key-method"
+                pushParts.isEmpty() -> "waiting-push"
+                else -> "after-push"
+            }
+            // Control-channel state at the stall: unacked
+            // packet ids + queued chunks + next expected
+            // server id distinguish "server never acked"
+            // from "server acked, then went silent in IPC"
+            // (SoftEther sends nothing on non-auth IPC
+            // failure) in the next device log.
+            return stage + ", unacked=" +
+                ks.unacked.keys.joinToString("/") +
+                ", queued=" + ks.ctlQueue.size +
+                ", recvNext=" + ks.recvNext +
+                ", pushTries=" + pushTries
+        }
+
         private fun maybeStartTls(ks: KeyState) {
             if (ks.tls != null || !ks.ourResetAcked || !ks.peerResetSeen) return
+            log.i("OpenVPN: starting TLS (key ${ks.id})")
             val ctx = TunnelixPem.sslContext(profile.ca, profile.cert, profile.key, cfg.verifyCert,
                 if (ks.id == 0) log else null, profile.remoteCertTlsServer,
                 profile.verifyX509Name, profile.verifyX509Type)
@@ -1169,7 +1338,15 @@ class TunnelixOpenVpnClient(
             o.write(ByteArray(4)); o.write(2)
             o.write(ks.preMaster); o.write(ks.cr1); o.write(ks.cr2)
             val keysize = when { cipher.startsWith("AES-128") -> 128; cipher.startsWith("AES-192") -> 192; else -> 256 }
-            str("V4,dev-type tun,link-mtu 1559,tun-mtu 1500,proto ${if (remote.tcp) "TCPv4_CLIENT" else "UDPv4"},${if (cipher.endsWith("CBC")) "cipher $cipher,auth $auth,keysize $keysize," else ""}key-method 2,tls-client")
+            // cipher/auth/keysize ALWAYS in the options
+            // string: SoftEther's clone reads the data
+            // cipher only from here (it ignores IV_CIPHERS)
+            // and falls back to AES-128-CBC when absent, so
+            // an AEAD profile silently negotiated a CBC
+            // data channel the client never used. Real
+            // OpenVPN treats this as the fallback cipher
+            // under NCP, which is exactly our cipher.
+            str("V4,dev-type tun,link-mtu 1559,tun-mtu 1500,proto ${if (remote.tcp) "TCPv4_CLIENT" else "UDPv4"},cipher $cipher,auth $auth,keysize $keysize,key-method 2,tls-client")
             if (sendCredentials) {
                 val pass = profile.inlinePass ?: cfg.password
                 // Kaveh: static-challenge SCRV1 password+OTP shape.
@@ -1191,6 +1368,22 @@ class TunnelixOpenVpnClient(
         private fun sendPushRequest() {
             if (established || done.get()) return
             val ks = keys[0] ?: return
+            // A PUSH_REQUEST already in flight (unacked or
+            // queued behind window=1) is enough: stacking a
+            // fresh one every 2 s only queues stale copies
+            // that flush one RTT apart after the answer.
+            // Re-check in 2 s without burning a try; the
+            // reliable layer retransmits the in-flight one.
+            if (pushTries > 0 &&
+                (ks.ctlQueue.isNotEmpty() ||
+                    ks.unacked.values.any {
+                        it.op == P_CONTROL })) {
+                exec.schedule({ safe {
+                    if (!established && pushParts.isEmpty())
+                        sendPushRequest() } },
+                    2, TimeUnit.SECONDS)
+                return
+            }
             if (pushTries++ > 20) { fail("OpenVPN: the server did not send its configuration (PUSH_REPLY)"); return }
             ks.tls?.write("PUSH_REQUEST".toByteArray() + byteArrayOf(0))
             sendTls(ks)
@@ -1476,6 +1669,18 @@ class TunnelixOpenVpnClient(
                     o.tries++; o.sentAt = now; o.timeout = minOf(o.timeout * 2, 8000)
                     sendRaw(buildCtl(ks, o.op, pid, o.payload))
                 }
+                // Deadlock guard for window=1: a server that
+                // delays acks until it sees more control data
+                // must not strand the queue forever. After 3
+                // retransmits of the in-flight chunk (~14 s)
+                // send the next one anyway; the retransmit
+                // cap above still fails a truly dead channel.
+                if (ks.ctlQueue.isNotEmpty() &&
+                    ks.unacked.values.none {
+                        it.op == P_CONTROL && it.tries < 3 })
+                    sendCtlNow(ks, P_CONTROL,
+                        ks.ctlQueue.removeFirst())
+                else flushCtlQueue(ks)
                 if (ks.id != 0 && !ks.keyDone && now - ks.started > 60000) {
                     log.w("OpenVPN: renegotiation of key ${ks.id} timed out")
                     if (ks.id !in stale) stale += ks.id

@@ -326,13 +326,16 @@ class ProviderProtocolSelectionTest {
         // count may be 0 until hosts are published again.
         assertTrue(ProviderProtocolChoice.OPENCONNECT in
             ProviderProtocolSelection.choicesFor("privatevpn"))
-        assertFalse(ProviderProtocolChoice.OPENVPN_TCP in
+        // IPVanish TCP completed 2026-12-23 (official
+        // TCP/UDP 443+1194 on the same hosts).
+        assertTrue(ProviderProtocolChoice.OPENVPN_TCP in
             ProviderProtocolSelection.choicesFor("ipvanish"))
         assertTrue(ProviderProtocolChoice.L2TP in
             ProviderProtocolSelection.choicesFor("torguard"))
         assertFalse(ProviderProtocolChoice.L2TP in
             ProviderProtocolSelection.choicesFor("nordvpn"))
-        assertEquals(listOf(ProviderProtocolChoice.OPENVPN_UDP),
+        assertEquals(listOf(ProviderProtocolChoice.OPENVPN_UDP,
+                ProviderProtocolChoice.OPENVPN_TCP),
             ProviderProtocolSelection.choicesFor("surfshark"))
     }
 

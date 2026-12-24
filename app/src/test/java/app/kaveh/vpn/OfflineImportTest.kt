@@ -91,11 +91,16 @@ class OfflineImportTest {
     @Test fun ipVanishBundledWithInlinedCa() {
         val all = ProviderImport.bundledConfigs(
             "ipvanish", "IPVanish", "u", "p")
-        assertEquals(3619, all.size)
+        // 3619 official hosts x 4 official OpenVPN combos
+        // (UDP/TCP 443+1194, completed 2026-12-23).
+        assertEquals(3619 * 4, all.size)
         assertTrue(all.all { it.protocol == Protocol.OPENVPN &&
-            it.port == 443 &&
-            it.params["transport"] == "udp" &&
             it.host.endsWith(".ipvanish.com") })
+        assertEquals(
+            setOf("udp" to 443, "tcp" to 443,
+                "udp" to 1194, "tcp" to 1194),
+            all.map { it.params["transport"] to it.port }
+                .toSet())
         // CA inlined (official zip referenced an external file
         // that never exists on the phone).
         assertTrue(all.all { it.raw.contains("<ca>") &&
@@ -156,7 +161,9 @@ class OfflineImportTest {
         ovpn.firstOrNull { it.city == "ca-us100" }?.let {
             assertEquals("CA", it.countryCode) }
         assertTrue(ovpn.map { it.countryCode }.distinct().size > 40)
-        assertEquals(12, configs.count {
+        // 11 official Nord SOCKS5 hosts (san-francisco
+        // dropped from Nord's list, rechecked 2026-12-23).
+        assertEquals(11, configs.count {
             it.protocol == Protocol.SOCKS && it.port == 1080 })
     }
 
@@ -169,7 +176,7 @@ class OfflineImportTest {
             "windscribe", "Windscribe", "u", "p").isEmpty())
         assertTrue(ProviderImport.surfsharkManual(
             "at-vie.prod.surfshark.com", "u", "p").isNotEmpty())
-        assertEquals(3, ProviderImport.windscribeManual(
+        assertEquals(16, ProviderImport.windscribeManual(
             "fra-123.windscribe.com", "u", "p").size)
     }
 
@@ -221,7 +228,7 @@ class VpnGateOfflineTest {
 
     @Test fun tabOrderPreserved() {
         assertEquals(
-            listOf("SSTP", "L2TP", "OpenVPN UDP", "OpenVPN TCP"),
+            listOf("SSTP", "L2TP", "OpenVPN"),
             VpnGate.ORDER)
     }
 

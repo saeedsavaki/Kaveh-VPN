@@ -261,7 +261,13 @@ class TunnelixOvpnProfile(
                     }
                     "data-ciphers-fallback" -> if (v != null)
                         fallbackCipher = v.uppercase()
-                    "allow-compression" -> if (v?.lowercase() == "asym" && comp == null) comp = "stub"
+                    // allow-compression only PERMITS a pushed
+                    // compression; mapping asym->"stub" enabled
+                    // IV_COMP_STUB framing against servers that
+                    // never negotiated it (every VPN Gate
+                    // profile carries the line). Only explicit
+                    // comp-lzo/compress or a PUSH enables it.
+                    "allow-compression" -> if (v?.lowercase() == "no") comp = null
                     "http-proxy", "socks-proxy" -> warnings += "'${a[0]}' in the profile is ignored – use the app's upstream proxy setting"
                 }
             }

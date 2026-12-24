@@ -71,7 +71,10 @@ object ProviderCatalog {
         "los-angeles.us.socks.nordhold.net",
         "new-york.us.socks.nordhold.net",
         "phoenix.us.socks.nordhold.net",
-        "san-francisco.us.socks.nordhold.net",
+        // san-francisco.us.socks.nordhold.net dropped
+        // 2026-12-23: no longer in Nord's official SOCKS5
+        // list (support.nordvpn.com qBittorrent/uTorrent/
+        // Vuze/BitTorrent guides list these 11 hosts).
         "stockholm.se.socks.nordhold.net",
     )
 
@@ -262,14 +265,73 @@ object ProviderCatalog {
                          password: String): List<ServerConfig> =
         emptyList()
 
-    // IPVanish: L2TP/PPTP/SSTP/IPSec RETIRED (2022/2026) — must
-    // not be generated. IKEv2 exists (*.vpn.ipvanish.com) but
-    // Kaveh has no IKEv2 engine yet; SOCKS5 host list is separate
-    // and not fully published, so nothing extra is generated.
+    // IPVanish (official support.ipvanish.com, rechecked
+    // 2026-12-23): current protocols are WireGuard, OpenVPN
+    // and IKEv2 only. L2TP/PPTP/SSTP retired Oct 2022, IPSec
+    // retired Apr 2026 — must NOT be generated. IKEv2 exists
+    // but Kaveh has no IKEv2 engine yet. WireGuard is a
+    // per-account config generator behind login (import the
+    // .conf manually). SOCKS5 (23 hosts, *.socks.ipvanish.com
+    // :1080) needs SEPARATE generated proxy credentials from
+    // the account portal, so generating it with the account
+    // login would fabricate broken configs — not generated.
+    // OpenVPN: official configs.zip is UDP 443 only, but
+    // IPVanish allows OpenVPN TCP or UDP on ports 443 and
+    // 1194 on the same servers (support "Ports used for VPN
+    // Protocols" + router guides: protocol UDP or TCP, port
+    // 1194 or 443). Saeid 2026-12-23: complete every provider
+    // even if volume grows — so clone each official host to
+    // the other three official transport/port combos.
+    // Scramble obfuscation (port 3074) is app-only and our
+    // OpenVPN core has no scramble patch: not generated.
     private fun ipVanishExtra(base: List<ServerConfig>,
                               username: String,
-                              password: String): List<ServerConfig> =
-        emptyList()
+                              password: String): List<ServerConfig> {
+        val combos = listOf(
+            "tcp" to 443, "udp" to 1194, "tcp" to 1194)
+        return base.filter {
+            it.protocol == Protocol.OPENVPN &&
+                (it.params["transport"] ?: "udp")
+                    .lowercase().startsWith("udp") &&
+                it.host.endsWith(".ipvanish.com")
+        }.flatMap { src ->
+            combos.map { (transport, port) ->
+                src.copy(
+                    id = "ipvanish-openvpn-$transport-" +
+                        "${src.host}-$port",
+                    port = port,
+                    raw = rewriteOvpnRemote(
+                        src.raw, src.host, transport, port),
+                    params = src.params + mapOf(
+                        "provider_id" to "ipvanish",
+                        "username" to username,
+                        "password" to password,
+                        "transport" to transport))
+            }
+        }
+    }
+
+    /** Rewrite a raw .ovpn profile to another official
+     *  transport/port on the same host: proto line, remote
+     *  line (explicit transport arg), and drop
+     *  explicit-exit-notify (UDP-only; OpenVPN rejects it
+     *  on TCP). Everything else (CA, ciphers) is untouched. */
+    internal fun rewriteOvpnRemote(raw: String, host: String,
+                                   transport: String,
+                                   port: Int): String {
+        if (raw.isBlank()) return raw
+        var out = Regex("(?im)^\\s*-{0,2}proto\\s+\\S+.*$")
+            .replace(raw, "proto $transport")
+        out = Regex(
+            "(?im)^\\s*-{0,2}remote\\s+\\S+" +
+                "(?:\\s+\\d+)?(?:\\s+(?:tcp|udp)(?:-[a-z]+)?)?")
+            .replace(out, "remote $host $port $transport")
+        if (transport == "tcp")
+            out = Regex(
+                "(?im)^\\s*-{0,2}explicit-exit-notify.*\\R?")
+                .replace(out, "")
+        return out
+    }
 
     // ---- Bundled static catalog (offline import) ----
 

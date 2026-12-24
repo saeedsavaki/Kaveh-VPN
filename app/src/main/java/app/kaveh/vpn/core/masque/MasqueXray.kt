@@ -110,8 +110,12 @@ object MasqueXray {
         }
         val dns = cfg.dns.map { it.trim() }.filter { it.isNotEmpty() }
             .ifEmpty { listOf("1.1.1.1", "2606:4700:4700::1111") }
-        // Core requires MASQUE mtu in 1280..65535.
-        val mtu = cfg.mtu.coerceIn(1280, 65535)
+        // No "mtu" in settings: the core's documented
+        // masque outbound settings are address/port/
+        // remoteDNS only (Project X docs; v2rayNG emits
+        // exactly those). The undocumented field we used
+        // to emit was at best ignored; the TUN MTU is
+        // where cfg.mtu belongs (XrayConfigBuilder).
         val sni = cfg.effectiveSni()
         return buildString {
             append("{\"tag\":\"").append(esc(tag)).append("\",")
@@ -120,7 +124,6 @@ object MasqueXray {
             append("\"address\":\"").append(esc(cfg.host.trim()))
                 .append("\",")
             append("\"port\":").append(cfg.port).append(',')
-            append("\"mtu\":").append(mtu).append(',')
             append("\"remoteDNS\":[")
             append(dns.joinToString(",") { "\"${esc(it)}\"" })
             append("]},")

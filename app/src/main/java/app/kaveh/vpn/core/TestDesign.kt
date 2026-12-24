@@ -101,7 +101,31 @@ data class HandshakeResult(val ok: Boolean, val ms: Long?,
                                if (ok) null
                                else classifyTestError(detail),
                            val level: TestLevel =
-                               TestLevel.HANDSHAKE)
+                               TestLevel.HANDSHAKE,
+                           /** Server answered. [ms] is set ONLY
+                            * when it is one validated round
+                            * trip timed from send (IKE/WG/
+                            * OpenVPN-UDP) or real traffic
+                            * through the core; a multi-RTT
+                            * gate (SSTP/OpenConnect/SOCKS)
+                            * returns ok+alive with ms=null
+                            * instead of presenting its total
+                            * elapsed time as a ping number. */
+                           val alive: Boolean = ok) {
+    init {
+        require(ms == null || ms > 0) {
+            "ping ms must be a real positive RTT" }
+        require(!ok || alive) { "ok implies alive" }
+    }
+    companion object {
+        /** Alive, honestly unnumbered. */
+        fun aliveNoMs(detail: String,
+                      level: TestLevel =
+                          TestLevel.HANDSHAKE) =
+            HandshakeResult(true, null, detail,
+                level = level, alive = true)
+    }
+}
 
 object HandshakeTester {
 
@@ -231,12 +255,12 @@ object HandshakeTester {
             "Timeout")
     }
 
-    // L2TP and SSTP ping are cheap gates, NOT logins
-    // (Saeid: «وقتی اکانتا رو میاری تو صفحه چه نیازی به
-    // لاگین داری؟»). Full login only on connect. Only
-    // OpenConnect still authenticates in its test.
-    fun isFullConnectProtocol(p: Protocol): Boolean =
-        p == Protocol.OPENCONNECT
+    // Ping is a cheap gate, NOT a login, for every
+    // protocol (Saeid: «وقتی اکانتا رو میاری تو صفحه چه
+    // نیازی به لاگین داری؟»): L2TP IKE gate, SSTP Call
+    // Connect gate, OpenConnect TLS/HTTP gate. Full
+    // login only on connect.
+    fun isFullConnectProtocol(p: Protocol): Boolean = false
 
     /** Full-connect budget: the sweep's short phase timeouts
      *  (1.5s/3s) cannot contain DH + auth + IPCP. */
@@ -259,7 +283,7 @@ object HandshakeTester {
         Protocol.OPENVPN -> "پینگ OpenVPN"
         Protocol.SSTP -> "پینگ SSTP"
         Protocol.L2TP -> "پینگ L2TP"
-        Protocol.OPENCONNECT -> "اتصال کامل OpenConnect"
+        Protocol.OPENCONNECT -> "پینگ OpenConnect"
         Protocol.SOCKS -> "پینگ SOCKS5"
         Protocol.HTTP -> "پینگ HTTP"
         Protocol.MASQUE -> "پینگ MASQUE"
@@ -271,7 +295,7 @@ object HandshakeTester {
         Protocol.L2TP -> l2tpPing(config, timeoutMs)
         Protocol.OPENVPN -> openVpnProbe(config, timeoutMs)
         Protocol.SSTP -> sstpPing(config, timeoutMs)
-        Protocol.OPENCONNECT -> openConnectFullAuth(config,
+        Protocol.OPENCONNECT -> openConnectPing(config,
             timeoutMs)
         Protocol.WIREGUARD, Protocol.AMNEZIAWG ->
             wireGuardProbe(config, timeoutMs)
@@ -384,10 +408,16 @@ object HandshakeTester {
                 awg.applyHeaderProtection(prefix, msg, msg.size)
                 return prefix + msg
             }
+            // Budget floor: sweep phase-1 gives 1.5s, but
+            // junk/I-packets + handshake from Iran on a
+            // lossy UDP path needs a real window; a 750ms
+            // attempt window declared live AWG dead.
+            val budgetMs = timeoutMs.coerceIn(4_000, 10_000)
             val addr = resolveCached(config.host,
-                budgetMs = minOf(timeoutMs / 2, 2_000))
-            val ok = udpExchange(addr, config.port, timeoutMs,
-                attempts = 2,
+                budgetMs = minOf(budgetMs / 2, 2_000))
+            val rttMs = udpExchangeTimed(addr, config.port,
+                budgetMs,
+                attempts = 3,
                 beforeSend = { sock ->
                     for (tpl in awg.iPackets) {
                         val pkt = awg.renderCps(tpl, random)
@@ -415,8 +445,12 @@ object HandshakeTester {
                         isAwgResponse(resp, it, awg)
                     } == true
                 })
-            if (ok) HandshakeResult(true,
-                (System.nanoTime() - start) / 1_000_000,
+            if (rttMs != null) HandshakeResult(true,
+                // One validated handshake round trip timed
+                // from its send: DNS/junk/lost attempts are
+                // not ping (elapsed-from-start inflated it,
+                // and a retransmit reply could fake it low).
+                rttMs.coerceAtLeast(1),
                 "پینگ ${if (awg.isPlainWireGuard) "WireGuard"
                     else "AmneziaWG"} جواب داد")
             else HandshakeResult(false, null,
@@ -483,15 +517,16 @@ object HandshakeTester {
             val addr = resolveCached(host,
                 budgetMs = minOf(timeoutMs / 2, 2_000))
             var ourSession = ByteArray(8)
-            val ok = udpExchange(addr, port, timeoutMs, attempts = 2,
+            val rttMs = udpExchangeTimed(addr, port,
+                timeoutMs.coerceIn(3_000, 10_000), attempts = 3,
                 packetForAttempt = {
                     val pkt = openVpnHardReset()
                     ourSession = pkt.copyOfRange(1, 9)
                     pkt
                 },
                 validate = { isOpenVpnServerReply(it, ourSession) })
-            if (ok) HandshakeResult(true,
-                (System.nanoTime() - start) / 1_000_000,
+            if (rttMs != null) HandshakeResult(true,
+                rttMs.coerceAtLeast(1),
                 "پینگ OpenVPN UDP جواب داد")
             else HandshakeResult(false, null,
                 "سرور OpenVPN جواب نداد")
@@ -543,8 +578,9 @@ object HandshakeTester {
                 }
                 if (read == len &&
                     isOpenVpnServerReply(buf, ourSession))
-                    HandshakeResult(true,
-                        (System.nanoTime() - start) / 1_000_000,
+                    // TCP connect + reply is 2 RTTs; its
+                    // elapsed time is not a ping number.
+                    HandshakeResult.aliveNoMs(
                         "پینگ OpenVPN TCP جواب داد")
                 else HandshakeResult(false, null,
                     "جواب OpenVPN TCP نبود")
@@ -616,37 +652,59 @@ object HandshakeTester {
     fun sstpPing(config: ServerConfig,
                  timeoutMs: Int): HandshakeResult {
         val port = if (config.port == 0) 443 else config.port
-        val budgetMs = timeoutMs.coerceIn(1_000, 8_000)
-        val start = System.nanoTime()
-        val addr = try {
-            resolveCached(config.host,
-                budgetMs = minOf(budgetMs / 2, 2_000))
+        // Budget floor: TCP+TLS+HTTP+CallConnect is 3-4
+        // RTTs; sweep phase-1's 1.5s from Iran declared
+        // live SSTP servers dead (A17: no SSTP ping at
+        // all). Same floor family as the other gates.
+        val budgetMs = timeoutMs.coerceIn(6_000, 12_000)
+        val deadline = deadlineFrom(budgetMs)
+        val addrs = try {
+            resolveCachedAll(config.host,
+                budgetMs = minOf(budgetMs / 3, 2_000))
         } catch (e: Exception) {
             return HandshakeResult(false, null,
-                e.message ?: "آدرس سرور SSTP پیدا نشد")
+                "DNS: " + (e.message
+                    ?: "آدرس سرور SSTP پیدا نشد"))
         }
+        // Stage log kept: the failure detail must say
+        // WHICH stage died (TCP/TLS-cert/HTTP/Call
+        // Connect), not a generic "no answer".
+        val stages = mutableListOf<String>()
         val client = app.kaveh.vpn.core.ppp.SstpClient(
             host = config.host,
             port = port,
             username = "", password = "",
             protect = { sock -> protectTcp?.invoke(sock) },
-            connectAddress = addr,
-            log = { },
+            connectAddresses = addrs,
+            log = { stages += it },
             onIpConfig = { },
             onIpPacket = { },
             onClosed = { },
         )
         return try {
-            val elapsedMs = (System.nanoTime() - start) /
-                1_000_000
-            client.probe((budgetMs - elapsedMs)
-                .coerceAtLeast(1).toInt())
-            HandshakeResult(true,
-                (System.nanoTime() - start) / 1_000_000,
+            // probe() returns the Call Connect Request->Ack
+            // round trip: one validated pair on the connect
+            // path, a real ping number (the multi-RTT total
+            // is never presented as ping).
+            val rttMs = client.probe(remainingMs(deadline))
+            HandshakeResult(true, rttMs.coerceAtLeast(1),
                 "پینگ SSTP جواب داد؛ ورود به حساب در پینگ تست نشد")
         } catch (e: Exception) {
+            val stage = when {
+                e is javax.net.ssl.SSLHandshakeException ||
+                    e is java.security.cert
+                        .CertificateException ->
+                    "TLS/cert"
+                stages.any { "Call Connect" in it } ->
+                    "CallConnect"
+                stages.any { "HTTP response" in it } ->
+                    "HTTP"
+                stages.any { "TLS up" in it } -> "HTTP"
+                else -> "TCP/TLS"
+            }
             HandshakeResult(false, null,
-                e.message ?: "سرور SSTP جواب نداد")
+                "$stage: " + (e.message
+                    ?: "سرور SSTP جواب نداد"))
         } finally {
             try { client.close() } catch (ignored: Exception) { }
         }
@@ -658,36 +716,432 @@ object HandshakeTester {
                         timeoutMs: Int): HandshakeResult =
         sstpPing(config, timeoutMs)
 
-    // ---- OpenConnect: TLS + HTTPS (stage-1 only) ----
-    fun openConnectProbe(host: String, port: Int, timeoutMs: Int):
-            HandshakeResult {
-        val start = System.nanoTime()
-        val deadline = deadlineFrom(timeoutMs)
-        return try {
-            val addr = resolveCached(host,
-                budgetMs = minOf(timeoutMs / 2, 2_000))
-            tlsSocket(host, port, remainingMs(deadline), addr)
-                .use { sock ->
-                val safeHost = host.filter { it > ' ' }
-                val req = "GET / HTTP/1.1\r\nHost: $safeHost\r\n" +
-                    "User-Agent: AnyConnect\r\n" +
-                    "Connection: close\r\n\r\n"
-                sock.outputStream.write(
-                    req.toByteArray(Charsets.US_ASCII))
-                sock.outputStream.flush()
-                val status = readStatusLine(sock, deadline)
-                if (httpStatusCode(status) != null)
-                    HandshakeResult(true,
-                    (System.nanoTime() - start) / 1_000_000,
-                    "سرور OpenConnect جواب داد؛ ورود به حساب در پینگ تست نشد")
-                else HandshakeResult(false, null,
-                    "سرور OpenConnect جواب نداد")
-            }
-        } catch (e: Exception) {
-            HandshakeResult(false, null,
-                "OpenConnect جواب نداد")
+    // ---- OpenConnect: ping gate only, NO login ----
+    /** Family first-request shapes for the ping gate: the
+     *  EXACT first step connect walks for that family
+     *  (method, path, headers, user-agent, body), stopping
+     *  before any credential is sent. The old shapes were
+     *  invented approximations — GP pinged GET login.esp
+     *  (connect POSTs prelogin.esp), Pulse pinged
+     *  welcome.cgi (connect does an IF-T/TLS upgrade on /),
+     *  F5 pinged /my.policy (connect GETs / and follows
+     *  redirects), nc omitted X-Transcend-Version/X-Pad and
+     *  used a different user-agent — so gateways that
+     *  connect fine answered the ping with a web page or a
+     *  redirect the gate then rejected (A17 vc262: no
+     *  OpenConnect ping at all). Ping = connect's first
+     *  step, or it proves nothing. */
+    internal fun ocPingShapes(family: String,
+                              host: String, port: Int):
+            List<OcPingShape> = when (family) {
+        "gp" -> {
+            // GpEngine order: portal prelogin first, direct
+            // gateway prelogin as fallback. Empty form body,
+            // same query (host-id is a fresh UUID in connect;
+            // a fixed probe id is fine, it carries no account).
+            val q = "?kerberos-support=yes&tmp=tmp" +
+                "&clientVer=4100&host-id=kaveh-ping" +
+                "&clientos=Windows" +
+                "&os-version=Microsoft%20Windows%2011%20Pro%20%2C%2064-bit" +
+                "&ipv6-support=yes&default-browser=0"
+            val markers = listOf("prelogin-response",
+                "globalprotect", "prelogin")
+            listOf(
+                OcPingShape("POST",
+                    "/global-protect/prelogin.esp$q", "",
+                    markers, userAgent = "PAN GlobalProtect",
+                    contentType =
+                        "application/x-www-form-urlencoded"),
+                OcPingShape("POST",
+                    "/ssl-vpn/prelogin.esp$q", "",
+                    markers, userAgent = "PAN GlobalProtect",
+                    contentType =
+                        "application/x-www-form-urlencoded"))
+        }
+        "pulse" -> listOf(OcPingShape("GET", "/", null,
+            listOf("if-t/tls", "dana", "pulse", "ivanti"),
+            userAgent = "Pulse-Secure/22.2.1.1295",
+            headers = listOf(
+                "Content-Type" to "EAP",
+                "Upgrade" to "IF-T/TLS 1.0",
+                "Connection" to "Upgrade",
+                "Content-Length" to "0")))
+        "f5" -> listOf(OcPingShape("GET", "/", null,
+            listOf("my.policy", "big-ip", "f5",
+                "auth_form", "mrhsession"),
+            userAgent = "Mozilla/5.0 (Linux; Android 13) " +
+                "AppleWebKit/537.36 (KHTML, like Gecko) " +
+                "Chrome/120.0 Mobile Safari/537.36"))
+        else -> {
+            val body = "<?xml version=\"1.0\" " +
+                "encoding=\"UTF-8\"?>" +
+                "<config-auth client=\"vpn\" type=\"init\" " +
+                "aggregate-auth-version=\"2\">" +
+                "<version who=\"vpn\">v5.01</version>" +
+                "<device-id>linux-64</device-id>" +
+                "<group-access>https://$host" +
+                (if (port == 443) "" else ":$port") +
+                "/</group-access></config-auth>"
+            // NcEngine.authHeaders, byte for byte incl. X-Pad.
+            val padLen = (64 - ((body.length + 320) % 64)) % 64
+            listOf(OcPingShape("POST", "/", body,
+                listOf("config-auth", "aggregate-auth"),
+                userAgent = "Open AnyConnect VPN Agent v5.01",
+                contentType = "application/xml; charset=utf-8",
+                headers = listOf(
+                    "X-Transcend-Version" to "1",
+                    "X-Aggregate-Auth" to "1",
+                    "X-AnyConnect-Platform" to "linux-64",
+                    "X-Pad" to "0".repeat(maxOf(padLen, 1)))))
         }
     }
+
+    /** First shape only (back-compat for tests/callers). */
+    internal fun ocPingRequest(family: String,
+                               host: String, port: Int):
+            OcPingShape = ocPingShapes(family, host, port)
+                .first()
+
+    internal data class OcPingShape(
+        val method: String, val path: String,
+        val body: String?, val markers: List<String>,
+        val userAgent: String = "AnyConnect",
+        val contentType: String? = null,
+        val headers: List<Pair<String, String>> =
+            emptyList())
+
+    /** A ping-gate HTTP answer counts only when the
+     *  status is a gateway-ish answer AND (a family
+     *  marker is present OR the status is an auth/
+     *  upgrade answer a plain web root would not give
+     *  to this request). 101 is the Pulse IF-T/TLS
+     *  upgrade accept. A random HTTPS site answering 200
+     *  with no marker is not proof. Redirects are
+     *  followed by the caller (connect follows them too)
+     *  and judged at the final answer. */
+    internal fun ocPingAccepted(status: Int?,
+                                headAndBody: String,
+                                markers: List<String>):
+            Boolean {
+        if (status == null) return false
+        if (status == 101) return true
+        val text = headAndBody.lowercase()
+        if (markers.any { it in text }) return true
+        return status in setOf(401, 403, 407)
+    }
+
+    /** Redirect target for the ping gate: same-host
+     *  https only, exactly the NcEngine rule (credentials
+     *  never follow a downgrade; the ping sends none, but
+     *  the verdict must match connect's path). Returns
+     *  the path to request next, or null to stop. */
+    internal fun ocPingRedirectPath(status: Int?,
+                                    location: String?,
+                                    host: String,
+                                    port: Int): String? {
+        if (status !in setOf(301, 302, 303, 307, 308))
+            return null
+        val loc = location?.trim().orEmpty()
+        if (loc.isEmpty()) return null
+        if (loc.startsWith("/")) return loc
+        val uri = try { java.net.URI(loc) }
+            catch (e: Exception) { return null }
+        if (!uri.scheme.equals("https", true)) return null
+        if (!uri.host.equals(host, true)) return null
+        val uriPort = if (uri.port == -1) 443 else uri.port
+        if (uriPort != port) return null
+        val path = uri.rawPath?.takeIf { it.isNotEmpty() }
+            ?: "/"
+        return if (uri.rawQuery != null)
+            "$path?${uri.rawQuery}" else path
+    }
+
+    /** TLS (hostname-verified, same as connect) + the
+     *  family first request, no login. Tries every
+     *  resolved address and every family shape (GP
+     *  portal then gateway) inside one budget; follows
+     *  same-host redirects like connect; failure detail
+     *  names the stage (DNS/TCP-TLS/HTTP). The returned
+     *  ms is the validated request->answer round trip. */
+    fun openConnectPing(config: ServerConfig,
+                        timeoutMs: Int): HandshakeResult {
+        val port = if (config.port == 0) 443 else config.port
+        val family = app.kaveh.vpn.core.openconnect
+            .OcEngines.normalize(config.params["ocProtocol"]
+                ?: "") ?: return HandshakeResult(false, null,
+                "پروتکل OpenConnect تو کانفیگ شناخته نشد",
+                infraError = true)
+        if (!OpenConnectHost.isValid(config.host))
+            return HandshakeResult(false, null,
+                "آدرس سرور OpenConnect نامعتبره")
+        val budgetMs = timeoutMs.coerceIn(6_000, 12_000)
+        val deadline = deadlineFrom(budgetMs)
+        val addrs = try {
+            resolveCachedAll(config.host,
+                budgetMs = minOf(budgetMs / 3, 2_000))
+        } catch (e: Exception) {
+            return HandshakeResult(false, null,
+                "DNS: آدرس سرور OpenConnect پیدا نشد")
+        }
+        val shapes = ocPingShapes(family, config.host, port)
+        var lastDetail = "TCP/TLS: OpenConnect جواب نداد"
+        for ((i, addr) in addrs.withIndex()) {
+            for (shape in shapes) {
+                val left = remainingMs(deadline)
+                if (left <= 200) break
+                val share = maxOf(2_000,
+                    left / maxOf(1, (addrs.size - i) *
+                        shapes.size))
+                val attemptDeadline =
+                    System.currentTimeMillis() +
+                        minOf(left, share)
+                try {
+                    val (answer, rttMs) = ocPingOnce(
+                        config.host, port, addr, shape,
+                        attemptDeadline)
+                    val status = httpStatusCode(
+                        answer.lineSequence()
+                            .firstOrNull() ?: "")
+                    if (ocPingAccepted(status, answer,
+                            shape.markers))
+                        return HandshakeResult(true,
+                            rttMs.coerceAtLeast(1),
+                            "پینگ OpenConnect جواب داد؛ ورود " +
+                                "به حساب در پینگ تست نشد")
+                    lastDetail = "HTTP: جواب OpenConnect " +
+                        "نبود (${status ?: "نامشخص"})"
+                } catch (e: Exception) {
+                    lastDetail = when {
+                        e is javax.net.ssl
+                            .SSLHandshakeException ->
+                            "TLS/cert: گواهی سرور " +
+                                "OpenConnect تأیید نشد"
+                        else -> "TCP/TLS: OpenConnect " +
+                            "جواب نداد"
+                    }
+                    if (e is javax.net.ssl
+                            .SSLHandshakeException)
+                        return HandshakeResult(false, null,
+                            lastDetail)
+                }
+            }
+        }
+        return HandshakeResult(false, null, lastDetail)
+    }
+
+    /** One ping attempt on one address: TLS + request,
+     *  following same-host redirects (max 3, like
+     *  NcEngine) on fresh connections to the SAME
+     *  resolved address. Returns head+bounded body of
+     *  the final answer and its request->answer RTT.
+     *  The body read is bounded by Content-Length /
+     *  chunked framing / 16KB and by the attempt
+     *  deadline; a keep-alive gateway that sent a
+     *  complete small answer is judged on that answer,
+     *  never discarded for not reaching an arbitrary
+     *  byte count (the old >512-byte rule hung until
+     *  timeout and threw the valid answer away). */
+    private fun ocPingOnce(host: String, port: Int,
+                           addr: InetAddress,
+                           shape: OcPingShape,
+                           attemptDeadline: Long):
+            Pair<String, Long> {
+        var path = shape.path
+        var method = shape.method
+        var body = shape.body
+        var redirects = 0
+        while (true) {
+            val left = remainingMs(attemptDeadline)
+            val answer = tlsSocket(host, port, left, addr)
+                .use { sock ->
+                    val safeHost = host.filter { it > ' ' }
+                    val hostHeader = if (port == 443)
+                        safeHost else "$safeHost:$port"
+                    val bodyBytes = body
+                        ?.toByteArray(Charsets.UTF_8)
+                    val req = buildString {
+                        append("$method $path HTTP/1.1\r\n")
+                        append("Host: $hostHeader\r\n")
+                        append("User-Agent: " +
+                            "${shape.userAgent}\r\n")
+                        append("Accept: */*\r\n")
+                        append("Accept-Encoding: identity\r\n")
+                        for ((k, v) in shape.headers)
+                            append("$k: $v\r\n")
+                        if (shape.contentType != null &&
+                            shape.headers.none {
+                                it.first.equals(
+                                    "Content-Type", true) })
+                            append("Content-Type: " +
+                                "${shape.contentType}\r\n")
+                        if (bodyBytes != null &&
+                            shape.headers.none {
+                                it.first.equals(
+                                    "Content-Length", true) })
+                            append("Content-Length: " +
+                                "${bodyBytes.size}\r\n")
+                        if (shape.headers.none {
+                                it.first.equals(
+                                    "Connection", true) })
+                            append("Connection: close\r\n")
+                        append("\r\n")
+                    }
+                    val sentAt = System.nanoTime()
+                    sock.outputStream.write(
+                        req.toByteArray(Charsets.US_ASCII))
+                    if (bodyBytes != null)
+                        sock.outputStream.write(bodyBytes)
+                    sock.outputStream.flush()
+                    val text = readHttpAnswer(sock,
+                        attemptDeadline)
+                    val rtt = (System.nanoTime() - sentAt) /
+                        1_000_000
+                    text to rtt
+                }
+            val head = answer.first
+                .substringBefore("\r\n\r\n")
+            val status = httpStatusCode(
+                head.lineSequence().firstOrNull() ?: "")
+            val location = head.lineSequence().drop(1)
+                .firstOrNull {
+                    it.startsWith("Location:", true) }
+                ?.substringAfter(':')?.trim()
+            val next = if (redirects < 3)
+                ocPingRedirectPath(status, location,
+                    host, port) else null
+            if (next == null) return answer
+            redirects++
+            path = next
+            if (status == 303 ||
+                ((status == 301 || status == 302) &&
+                    method == "POST")) {
+                method = "GET"; body = null
+            }
+        }
+    }
+
+    /** Read one HTTP answer: head to CRLFCRLF, then the
+     *  body per Content-Length / chunked / close, capped
+     *  at 16KB total and by [attemptDeadline]. A timeout
+     *  AFTER a complete head returns what arrived (the
+     *  marker/status judgement runs on it) instead of
+     *  discarding a valid gateway answer. */
+    private fun readHttpAnswer(sock: Socket,
+                               attemptDeadline: Long):
+            String {
+        val inp = java.io.BufferedInputStream(
+            sock.inputStream)
+        val buf = java.io.ByteArrayOutputStream()
+        fun readByte(): Int {
+            sock.soTimeout = remainingMs(attemptDeadline)
+            return inp.read()
+        }
+        // Head.
+        var matched = 0
+        val end = byteArrayOf(13, 10, 13, 10)
+        try {
+            while (buf.size() < 16_384) {
+                val b = readByte()
+                if (b < 0) break
+                buf.write(b)
+                matched = if (b.toByte() == end[matched])
+                    matched + 1
+                else if (b == 13) 1 else 0
+                if (matched == 4) break
+            }
+        } catch (e: java.net.SocketTimeoutException) {
+            if (buf.size() == 0) throw e
+            return buf.toString(Charsets.ISO_8859_1.name())
+        }
+        val headText = buf.toString(Charsets.ISO_8859_1.name())
+        if (!headText.contains("\r\n\r\n")) return headText
+        val headers = headText.substringBefore("\r\n\r\n")
+            .lineSequence().drop(1).mapNotNull { line ->
+                val c = line.indexOf(':')
+                if (c <= 0) null else line.substring(0, c)
+                    .trim().lowercase() to
+                    line.substring(c + 1).trim()
+            }.toMap()
+        val status = httpStatusCode(
+            headText.lineSequence().firstOrNull() ?: "")
+        if (status == 101 || status == 204 ||
+            status == 304) return headText
+        try {
+            when {
+                headers["transfer-encoding"]
+                    ?.contains("chunked", true) == true -> {
+                    while (buf.size() < 16_384) {
+                        // Chunk size line.
+                        val line = StringBuilder()
+                        while (true) {
+                            val b = readByte()
+                            if (b < 0) return buf.toString(
+                                Charsets.ISO_8859_1.name())
+                            if (b == 10) break
+                            if (b != 13) line.append(
+                                b.toChar())
+                        }
+                        val size = line.toString()
+                            .substringBefore(';').trim()
+                            .toIntOrNull(16) ?: break
+                        if (size == 0) break
+                        var leftChunk = size
+                        while (leftChunk > 0 &&
+                            buf.size() < 16_384) {
+                            sock.soTimeout =
+                                remainingMs(attemptDeadline)
+                            val chunk = ByteArray(
+                                minOf(leftChunk, 4096))
+                            val n = inp.read(chunk)
+                            if (n < 0) return buf.toString(
+                                Charsets.ISO_8859_1.name())
+                            buf.write(chunk, 0, n)
+                            leftChunk -= n
+                        }
+                        // Trailing CRLF after the chunk.
+                        readByte(); readByte()
+                    }
+                }
+                headers["content-length"] != null -> {
+                    var leftBody = headers["content-length"]
+                        ?.toIntOrNull() ?: 0
+                    while (leftBody > 0 &&
+                        buf.size() < 16_384) {
+                        sock.soTimeout =
+                            remainingMs(attemptDeadline)
+                        val chunk = ByteArray(
+                            minOf(leftBody, 4096))
+                        val n = inp.read(chunk)
+                        if (n < 0) break
+                        buf.write(chunk, 0, n)
+                        leftBody -= n
+                    }
+                }
+                else -> {
+                    // Close-delimited: read to EOF/cap.
+                    while (buf.size() < 16_384) {
+                        sock.soTimeout =
+                            remainingMs(attemptDeadline)
+                        val chunk = ByteArray(4096)
+                        val n = inp.read(chunk)
+                        if (n < 0) break
+                        buf.write(chunk, 0, n)
+                    }
+                }
+            }
+        } catch (e: java.net.SocketTimeoutException) {
+            // Complete head already in hand: judge it.
+        }
+        return buf.toString(Charsets.ISO_8859_1.name())
+    }
+
+    /** Back-compat host/port probe (nc family shape). */
+    fun openConnectProbe(host: String, port: Int,
+                         timeoutMs: Int): HandshakeResult =
+        openConnectPing(ServerConfig(
+            id = "probe", name = host,
+            protocol = Protocol.OPENCONNECT,
+            host = host, port = port), timeoutMs)
 
     /** OpenVPN test entry: a profile with tls-auth/tls-crypt
      *  (or a static key) drops unauthenticated hard-resets by
@@ -744,7 +1198,11 @@ object HandshakeTester {
                     .TunnelixOpenVpnClient.probe(
                         remote.host, remote.port, remote.tcp,
                         budget.coerceAtLeast(200), profile, protector)
-                return HandshakeResult(true, ms.toLong(),
+                return if (remote.tcp)
+                    HandshakeResult.aliveNoMs(
+                        "OpenVPN جواب داد؛ ورود به حساب در تست بررسی نشد")
+                else HandshakeResult(true,
+                    ms.toLong().coerceAtLeast(1),
                     "OpenVPN جواب داد؛ ورود به حساب در تست بررسی نشد")
             } catch (e: Exception) {
                 last = HandshakeResult(false, null,
@@ -874,8 +1332,8 @@ return protectUdp?.invoke(socket) ?: true
                     "Timeout",
                     errorKind = TestErrorKind.Timeout,
                     level = TestLevel.FULL_CONNECTION)
-                call.value == true -> HandshakeResult(true,
-                    (System.nanoTime() - start) / 1_000_000,
+                call.value == true -> HandshakeResult
+                    .aliveNoMs(
                     "ورود OpenConnect موفق بود (احراز هویت " +
                         "واقعی، بدون ساخت تونل)",
                     level = TestLevel.FULL_CONNECTION)
@@ -1059,6 +1517,13 @@ return protectUdp?.invoke(socket) ?: true
     internal fun l2tpPingAttempts(portBudgetMs: Int): Int =
         if (portBudgetMs >= 1_200) 3 else 2
 
+    /** Median of ping samples (even count: lower middle,
+     *  never an average that invents a value). */
+    internal fun medianMs(samples: List<Long>): Long {
+        val sorted = samples.sorted()
+        return sorted[(sorted.size - 1) / 2]
+    }
+
     private fun ikeReachabilityGate(host: String,
                                     timeoutMs: Int = 4_000):
             HandshakeResult {
@@ -1077,12 +1542,14 @@ return protectUdp?.invoke(socket) ?: true
             return HandshakeResult(false, null,
                 "آدرس سرور L2TP پیدا نشد")
         }
-        val ckyI = ByteArray(8).also { SecureRandom().nextBytes(it) }
-        val (msg1, _) = L2tpClient.buildMainModeMsg1(ckyI)
         for (port in listOf(500, 4500)) {
-            var notify: Int? = null
-            val packet = if (port == 4500) ByteArray(4) + msg1
-                else msg1
+            // Fresh cookie per attempt, only that attempt's
+            // reply counts (IkePingProbe): retransmitting one
+            // fixed packet while timing from the last send
+            // let a late reply to attempt 1 pose as a few-ms
+            // RTT (Saeid's A17 log 2026-12-23: Miami 3 ms
+            // from Iran).
+            val probe = IkePingProbe(port)
             // Per-port budget from the caller's timeout: a
             // fixed 600ms gate declared slow-but-alive
             // servers dead while connect (2.5s waits) worked.
@@ -1092,30 +1559,45 @@ return protectUdp?.invoke(socket) ?: true
             val rttMs = udpExchangeTimed(addr, port,
                 portBudgetMs,
                 attempts = l2tpPingAttempts(portBudgetMs),
-                packetForAttempt = { packet },
-                validate = { resp ->
-                    val body = if (port == 4500 &&
-                        resp.size > 4 &&
-                        resp.copyOf(4).all { it == 0.toByte() })
-                        resp.copyOfRange(4, resp.size) else resp
-                    when (ikeMsg1Verdict(body, ckyI)) {
-                        IkeVerdict.SA -> true
-                        IkeVerdict.NOTIFY -> {
-                            notify = L2tpClient
-                                .errorNotifyTypeOf(body)
-                            true // refusal is final
-                        }
-                        IkeVerdict.IGNORE -> false
-                    }
-                })
-            if (notify != null) return HandshakeResult(false,
-                null, L2tpClient.IkeRefusedException(notify!!)
+                packetForAttempt = { probe.packetForAttempt() },
+                validate = { probe.validate(it) })
+            if (probe.notify != null) return HandshakeResult(false,
+                null, L2tpClient.IkeRefusedException(probe.notify!!)
                     .message ?: "سرور L2TP اتصال را رد کرد")
-            if (rttMs != null) return HandshakeResult(true,
-                // ONLY the successful attempt's round trip:
-                // DNS time and a failed UDP-500 wait before
-                // the 4500 success are not ping.
-                rttMs, "پینگ L2TP")
+            if (rttMs != null) {
+                // Multi-sample: up to 2 extra msg1 samples
+                // on the SAME port inside the remaining
+                // budget, median reported. One sample from
+                // a far server is noise (loss/jitter); extra
+                // samples are bounded by ~3x the first RTT
+                // each and by the overall deadline, so Test
+                // All does not slow down materially. Still
+                // msg1 only, fresh cookie per sample, no
+                // login. DNS time and a failed UDP-500 wait
+                // before a 4500 success are not ping.
+                val samples = mutableListOf(rttMs)
+                while (samples.size < 3) {
+                    val left = remainingMs(deadline)
+                    val budget = minOf(left.toLong(),
+                        maxOf(500L, rttMs * 3)).toInt()
+                    if (budget < 200) break
+                    val extra = udpExchangeTimed(addr, port,
+                        budget, attempts = 1,
+                        packetForAttempt = {
+                            probe.packetForAttempt() },
+                        validate = { probe.validate(it) })
+                        ?: break
+                    // A Notify refusal also ends the
+                    // exchange (validate returns true for
+                    // it): it is NOT an SA round trip and
+                    // must never enter the median as a
+                    // ping sample.
+                    if (probe.notify != null) break
+                    samples += extra
+                }
+                return HandshakeResult(true,
+                    medianMs(samples).coerceAtLeast(1), "پینگ L2TP")
+            }
         }
         return HandshakeResult(false, null,
             "Timeout")
@@ -1142,6 +1624,55 @@ return protectUdp?.invoke(socket) ?: true
             11 -> if (L2tpClient.errorNotifyTypeOf(resp) != null)
                 IkeVerdict.NOTIFY else IkeVerdict.IGNORE
             else -> IkeVerdict.IGNORE
+        }
+    }
+
+    /**
+     * One port's IKE ping attempts. EVERY attempt gets a
+     * fresh initiator cookie — same [L2tpClient
+     * .buildMainModeMsg1] bytes connect sends, only the
+     * cookie differs — and [validate] accepts only a reply
+     * carrying the CURRENT attempt's cookie. The old gate
+     * built one packet/cookie and retransmitted it while
+     * [udpExchangeTimed] timed from the LAST send, so a
+     * reply to attempt 1 arriving just after a retransmit
+     * was accepted with a fake few-ms RTT (Saeid's A17 log
+     * 2026-12-23: «بهترین: Miami — 3 ms (پینگ L2TP)» from
+     * Iran, impossible). A late reply to an earlier attempt
+     * is now ignored and the wait continues for the current
+     * attempt's own reply, so the measured RTT is that
+     * attempt's real round trip. Still msg1 only, no login.
+     */
+    internal class IkePingProbe(private val port: Int) {
+        var notify: Int? = null
+            private set
+        private var currentCky: ByteArray = ByteArray(0)
+
+        fun packetForAttempt(): ByteArray {
+            var cky: ByteArray
+            do {
+                cky = ByteArray(8).also {
+                    SecureRandom().nextBytes(it) }
+            } while (cky.contentEquals(currentCky))
+            currentCky = cky
+            val msg1 = L2tpClient.buildMainModeMsg1(cky).first
+            return if (port == 4500) ByteArray(4) + msg1
+                else msg1
+        }
+
+        fun validate(resp: ByteArray): Boolean {
+            val body = if (port == 4500 && resp.size > 4 &&
+                resp.copyOf(4).all { it == 0.toByte() })
+                resp.copyOfRange(4, resp.size) else resp
+            return when (HandshakeTester.ikeMsg1Verdict(
+                    body, currentCky)) {
+                HandshakeTester.IkeVerdict.SA -> true
+                HandshakeTester.IkeVerdict.NOTIFY -> {
+                    notify = L2tpClient.errorNotifyTypeOf(body)
+                    true // refusal is final
+                }
+                HandshakeTester.IkeVerdict.IGNORE -> false
+            }
         }
     }
 
@@ -1304,10 +1835,11 @@ return protectUdp?.invoke(socket) ?: true
                              start: Long,
                              okDetail: String):
             HandshakeResult {
-        val target = "www.gstatic.com".toByteArray()
-        val req = byteArrayOf(5, 1, 0, 3,
-            target.size.toByte()) + target +
-            byteArrayOf(0x01, 0xbb.toByte()) // 443
+        // IP-literal target (1.1.1.1:443): a domain target
+        // made the verdict depend on the proxy's DNS,
+        // which many SS/SOCKS servers do not relay.
+        val req = byteArrayOf(5, 1, 0, 1, 1, 1, 1, 1,
+            0x01, 0xbb.toByte()) // 443
         sock.outputStream.write(req)
         sock.outputStream.flush()
         val head = readFully(sock, 4, deadline)
@@ -1330,8 +1862,7 @@ return protectUdp?.invoke(socket) ?: true
         if (readFully(sock, addrLen + 2, deadline) == null)
             return HandshakeResult(false, null,
                 "جواب SOCKS5 ناقص بود")
-        return HandshakeResult(true,
-            (System.nanoTime() - start) / 1_000_000, okDetail)
+        return HandshakeResult.aliveNoMs(okDetail)
     }
 
     private fun readFully(sock: Socket, n: Int,
@@ -1387,17 +1918,15 @@ return protectUdp?.invoke(socket) ?: true
                                 Charsets.UTF_8))
                     "Proxy-Authorization: Basic $token\r\n"
                 } else ""
-                val req = "CONNECT www.gstatic.com:443 " +
+                val req = "CONNECT 1.1.1.1:443 " +
                     "HTTP/1.1\r\n" +
-                    "Host: www.gstatic.com:443\r\n" +
+                    "Host: 1.1.1.1:443\r\n" +
                     authHeader + "\r\n"
                 it.outputStream.write(req.toByteArray())
                 it.outputStream.flush()
                 val status = readStatusLine(it, deadline)
                 when (httpStatusCode(status)) {
-                    200 -> HandshakeResult(true,
-                        (System.nanoTime() - start) /
-                            1_000_000,
+                    200 -> HandshakeResult.aliveNoMs(
                         if (user.isNotBlank())
                             "ورود پروکسی HTTP و اتصال واقعی " +
                                 "موفق بود"
@@ -1442,10 +1971,19 @@ return protectUdp?.invoke(socket) ?: true
             beforeSend, packetForAttempt, validate) != null
 
     /** Like [udpExchange] but returns the round-trip time
-     *  of the SUCCESSFUL attempt (last send -> validated
+     *  of the SUCCESSFUL attempt (its send -> validated
      *  reply), or null. Time spent on earlier lost attempts
-     *  is not part of the ping number. */
-    private fun udpExchangeTimed(addr: InetAddress, port: Int,
+     *  is not part of the ping number — which is only honest
+     *  if each attempt's packet is uniquely identifiable and
+     *  [validate] binds the reply to the CURRENT attempt
+     *  (WireGuard: fresh initiator; OpenVPN: fresh session
+     *  id; IKE: fresh cookie via [IkePingProbe]). As a
+     *  guard for any caller that retransmits identical
+     *  bytes, an identical packet is timed from its FIRST
+     *  send (Karn's algorithm): a reply to the first send
+     *  arriving after a retransmit can then never report
+     *  an RTT smaller than the real round trip. */
+    internal fun udpExchangeTimed(addr: InetAddress, port: Int,
                             timeoutMs: Int, attempts: Int,
                             beforeSend: (DatagramSocket) -> Unit = {},
                             packetForAttempt: (Int) -> ByteArray,
@@ -1455,6 +1993,8 @@ return protectUdp?.invoke(socket) ?: true
         DatagramSocket().use { sock ->
             if (protectUdp?.invoke(sock) == false) return null
             sock.connect(addr, port)
+            var prevPacket: ByteArray? = null
+            var firstSentNs = 0L
             for (attempt in 0 until attempts) {
                 val remaining = deadline - System.currentTimeMillis()
                 if (remaining <= 0) break
@@ -1463,7 +2003,11 @@ return protectUdp?.invoke(socket) ?: true
                 // peer never asked for twice.
                 if (attempt == 0) beforeSend(sock)
                 val sendPacket = packetForAttempt(attempt)
-                val sentNs = System.nanoTime()
+                if (prevPacket == null ||
+                    !sendPacket.contentEquals(prevPacket)) {
+                    firstSentNs = System.nanoTime()
+                    prevPacket = sendPacket
+                }
                 sock.send(DatagramPacket(sendPacket, sendPacket.size,
                     addr, port))
                 val windowEnd = System.currentTimeMillis() +
@@ -1480,8 +2024,9 @@ return protectUdp?.invoke(socket) ?: true
                         break // timeout or ICMP unreachable
                     }
                     if (validate(buf.copyOf(resp.length)))
-                        return (System.nanoTime() - sentNs) /
-                            1_000_000
+                        return ((System.nanoTime() -
+                            firstSentNs) / 1_000_000)
+                            .coerceAtLeast(1)
                 }
             }
         }
@@ -1494,12 +2039,16 @@ return protectUdp?.invoke(socket) ?: true
         return try {
             val addr = resolveCached(host,
                 budgetMs = minOf(timeoutMs / 2, 2_000))
+            val t0 = System.nanoTime()
             Socket().use {
                 protectTcp?.invoke(it)
                 it.connect(InetSocketAddress(addr, port), timeoutMs)
             }
+            // Single SYN/SYN-ACK round trip, timed from
+            // connect (DNS excluded): an honest RTT.
             HandshakeResult(true,
-                (System.nanoTime() - start) / 1_000_000, "پینگ جواب داد")
+                ((System.nanoTime() - t0) / 1_000_000)
+                    .coerceAtLeast(1), "پینگ جواب داد")
         } catch (e: Exception) {
             HandshakeResult(false, null, "سرور جواب نداد")
         }
@@ -1510,13 +2059,10 @@ return protectUdp?.invoke(socket) ?: true
         val start = System.nanoTime()
         return try {
             tlsSocket(host, port, timeoutMs).use { }
-            HandshakeResult(true,
-                (System.nanoTime() - start) / 1_000_000,
-                "پینگ جواب داد")
+            HandshakeResult.aliveNoMs("پینگ جواب داد")
         } catch (e: Exception) {
             val answered = e is javax.net.ssl.SSLException
-            if (answered) HandshakeResult(true,
-                (System.nanoTime() - start) / 1_000_000,
+            if (answered) HandshakeResult.aliveNoMs(
                 "TLS answered")
             else HandshakeResult(false, null, e.javaClass.simpleName)
         }

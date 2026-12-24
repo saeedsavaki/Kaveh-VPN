@@ -29,9 +29,9 @@ data class AwgParams(
      *  They occupy bytes 1..3 of the 4-byte header field of
      *  every packet, so they only combine with the standard
      *  H1..H4 = 1,2,3,4 magics (validate() enforces it); junk
-     *  train and I-packets are unaffected. Default off: DPI
-     *  recognises WARP by client_id, so the node builder only
-     *  writes reserved on explicit opt-in. */
+     *  train and I-packets are unaffected. WARP node
+     *  builders write reserved by default: without it
+     *  Cloudflare handshakes but passes no data (vc262). */
     val reserved: ByteArray? = null,
     val headerProtectionKey: ByteArray? = null,
     val contentPadding: IntRange = 0..0,

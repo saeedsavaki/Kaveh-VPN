@@ -46,6 +46,15 @@ data class ServerConfig(
     val usedBytes: Long = 0,
     val avgSpeedMbps: Double? = null,
     val sessions: Int = 0,
+    /** Last test verdict, separate from [pingMs]: true =
+     *  server answered (with or without an honest RTT
+     *  number), false = tested dead, null = untested.
+     *  A multi-round-trip probe (SSTP Call Connect,
+     *  OpenConnect gate, SOCKS auth) proves liveness but
+     *  its elapsed time is NOT a ping, so it records
+     *  alive=true with pingMs=null instead of inventing
+     *  a number. UI shows alive-without-number as such. */
+    val alive: Boolean? = null,
 ) {
     /** Composite identity: same link (same id) in two
      *  sections is TWO configs (different credentials can

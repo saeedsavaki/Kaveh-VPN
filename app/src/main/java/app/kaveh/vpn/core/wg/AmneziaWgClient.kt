@@ -45,6 +45,10 @@ class AmneziaWgClient(
     private val onIpConfig: (WgIpConfig) -> Unit = {},
     private val onIpPacket: (ByteArray) -> Unit = {},
     private val onClosed: (String) -> Unit = {},
+    /** Handshake retransmit interval (WireGuard
+     *  REKEY_TIMEOUT, 5s). Test hook only: production
+     *  always uses the spec default. */
+    private val handshakeRetryMs: Long = REKEY_TIMEOUT_MS,
 ) {
     @Volatile var closed = false; private set
     @Volatile var bytesIn = 0L; private set
@@ -111,7 +115,56 @@ class AmneziaWgClient(
     @Volatile private var lastReceiveMs = 0L
     @Volatile private var lastHandshakeMs = 0L
     @Volatile private var handshakeSentMs = 0L
+    /** Retransmit delay for the outstanding handshake:
+     *  REKEY_TIMEOUT + random 0..333ms jitter (reference
+     *  WireGuard behaviour; a fixed 5.000s cadence is a
+     *  DPI fingerprint and synchronises retries). */
+    @Volatile private var nextRetryDelayMs: Long =
+        handshakeRetryMs
     @Volatile private var awaitingResponse = false
+
+    /** Stage-log diagnostics for the current handshake
+     *  episode (one connect, or one rekey): how many
+     *  initiations went out, when the episode started, and
+     *  what came back. A silent 24s "connecting…" with no
+     *  Log-tab line (A17, 2026-12-23) is what these exist
+     *  to prevent. Counts only — never keys or packet
+     *  contents. */
+    @Volatile private var handshakeAttempts = 0
+    @Volatile private var episodeStartMs = 0L
+    @Volatile private var invalidPacketsThisEpisode = 0
+    @Volatile private var invalidResponsesThisEpisode = 0
+    @Volatile private var cookiesThisEpisode = 0
+    @Volatile private var invalidDiagLogsThisEpisode = 0
+
+    private fun resetEpisodeDiag() {
+        handshakeAttempts = 0
+        episodeStartMs = 0L
+        invalidPacketsThisEpisode = 0
+        invalidResponsesThisEpisode = 0
+        cookiesThisEpisode = 0
+        invalidDiagLogsThisEpisode = 0
+    }
+
+    private fun fmtSec(ms: Long): String {
+        val tenths = ms.coerceAtLeast(0) / 100
+        return "${tenths / 10}.${tenths % 10}"
+    }
+
+    private fun episodeElapsedSec(): String =
+        if (episodeStartMs == 0L) "0.0"
+        else fmtSec(System.currentTimeMillis() - episodeStartMs)
+
+    /** Invalid/unrelated packet log, capped per episode:
+     *  anyone can spray UDP at the socket, and an uncapped
+     *  line per packet would flood the Log tab. The count
+     *  still lands in the timeout reason. */
+    private fun logInvalidPacket(what: String) {
+        if (invalidDiagLogsThisEpisode >=
+            MAX_INVALID_PACKET_LOGS) return
+        invalidDiagLogsThisEpisode++
+        log("AmneziaWG: $what (t=${episodeElapsedSec()}s)")
+    }
 
     private val keepaliveSec: Int =
         (config.params["persistentKeepalive"]?.toIntOrNull()
@@ -136,7 +189,7 @@ class AmneziaWgClient(
     private var lastCookieResendMs = 0L
     private var cookieResendsThisEpisode = 0
 
-    fun connect(timeoutMs: Int = 30_000) {
+    fun connect(timeoutMs: Int = CONNECT_TIMEOUT_MS) {
         require(staticPriv.size == 32) {
             "کلید خصوصی AmneziaWG تو کانفیگ نیست" }
         require(peerPub.size == 32) {
@@ -151,6 +204,16 @@ class AmneziaWgClient(
                 "کلید اشتراکی (PresharedKey) AmneziaWG تو " +
                     "کانفیگ خرابه؛ باید ۳۲ بایت base64 باشه")
         awg.validate()?.let { throw IllegalStateException(it) }
+        // WARP node built by an old version without the
+        // client_id reserved bytes: Cloudflare handshakes
+        // but passes no data, which looked like a dead
+        // server. Name it and point at regeneration
+        // (new nodes carry reserved by default).
+        if (config.isWarpGenerated && awg.reserved == null)
+            throw IllegalStateException(
+                "این سرور WARP قدیمیه و client_id نداره؛ " +
+                    "بدون اون ترافیک رد نمی‌شه. از بخش WARP " +
+                    "دوباره سرور بساز.")
         if (awg.unsupportedParams.isNotEmpty())
             log("AmneziaWG: این پارامترها پشتیبانی نمی‌شن و " +
                 "نادیده گرفته شدن: " +
@@ -171,13 +234,36 @@ class AmneziaWgClient(
     private fun connectInner(timeoutMs: Int) {
         // Deadline starts before DNS: a filtered resolver
         // used to block far past timeoutMs.
-        val deadline = System.currentTimeMillis() + timeoutMs
+        val startMs = System.currentTimeMillis()
+        val deadline = startMs + timeoutMs
+        resetEpisodeDiag()
+        var packetsReceived = 0
+        log("AmneziaWG: شروع اتصال به ${config.host}:" +
+            "${config.port} (تایم‌اوت ${fmtSec(timeoutMs.toLong())}s)")
         if (fakeTransport == null) {
-            val addr = resolveEndpoint()
+            log("AmneziaWG: در حال حل آدرس ${config.host} …")
+            val dnsStartMs = System.currentTimeMillis()
+            val addr = try {
+                resolveEndpoint()
+            } catch (e: Exception) {
+                log("AmneziaWG: حل آدرس سرور نشد بعد از " +
+                    "${System.currentTimeMillis() - dnsStartMs}ms: " +
+                    (e.message ?: e.javaClass.simpleName))
+                throw e
+            }
+            // Resolved IP masked: the Log tab gets shared
+            // in bug reports, the full server IP does not
+            // need to ride along.
+            log("AmneziaWG: آدرس سرور حل شد: " +
+                "${maskEndpointIp(addr.hostAddress ?: "")}:" +
+                "${config.port} " +
+                "(${System.currentTimeMillis() - dnsStartMs}ms)")
             serverAddr = addr
             val sock = DatagramSocket()
             if (!protect(sock)) {
                 try { sock.close() } catch (e: Exception) { }
+                log("AmneziaWG: سوکت از تونل جدا نشد؛ " +
+                    "اتصال لغو شد")
                 throw IllegalStateException(
                     "سوکت AmneziaWG از تونل جدا نشد؛ " +
                         "اتصال لغو شد")
@@ -192,22 +278,68 @@ class AmneziaWgClient(
         sendHandshake()
         while (!closed && transport == null) {
             val remaining = deadline - System.currentTimeMillis()
-            if (remaining <= 0) throw IllegalStateException(
-                "سرور AmneziaWG جواب نداد؛ آدرس/پورت یا " +
-                    "پارامترهای Amnezia رو چک کن")
+            if (remaining <= 0) {
+                val reason = connectTimeoutReason(
+                    timeoutMs, packetsReceived)
+                log(reason)
+                throw IllegalStateException(reason)
+            }
             val pkt = receive(minOf(500, remaining.toInt())
                 .coerceAtLeast(50))
-            if (pkt != null) handlePacket(pkt)
+            if (pkt != null) {
+                packetsReceived++
+                handlePacket(pkt)
+            }
+            if (transport == null && !closed &&
+                handshakeAttempts >= MAX_CONNECT_ATTEMPTS &&
+                System.currentTimeMillis() - handshakeSentMs >=
+                nextRetryDelayMs) {
+                val reason = connectTimeoutReason(
+                    timeoutMs, packetsReceived)
+                log(reason)
+                throw IllegalStateException(reason)
+            }
             if (transport == null && !closed &&
                 System.currentTimeMillis() - handshakeSentMs >=
-                REKEY_TIMEOUT_MS && remaining > 1000) {
-                log("AmneziaWG: تلاش دوباره برای اتصال")
+                nextRetryDelayMs && remaining > 1000) {
+                log("AmneziaWG: هنوز پاسخ هندشیک نیامده " +
+                    "(تلاش $handshakeAttempts انجام شد، " +
+                    "t=${episodeElapsedSec()}s)؛ " +
+                    "هندشیک دوباره فرستاده می‌شه")
                 sendHandshake()
             }
         }
-        if (closed) throw IllegalStateException("cancelled")
+        if (closed) {
+            log("AmneziaWG: اتصال لغو شد (تلاش " +
+                "$handshakeAttempts، t=${episodeElapsedSec()}s)")
+            throw IllegalStateException("cancelled")
+        }
         onIpConfig(parsedIpConfig ?: ipConfig())
-        log("AmneziaWG وصل شد")
+        log("AmneziaWG وصل شد (تلاش $handshakeAttempts، " +
+            "${fmtSec(System.currentTimeMillis() - startMs)}s)")
+    }
+
+    /** Final timeout reason, logged and thrown: attempts,
+     *  and whether the server stayed completely silent
+     *  (address/port/UDP filtering) or answered with
+     *  packets that were not a valid handshake response
+     *  (keys or Amnezia parameters mismatch). Keeps the
+     *  «جواب نداد» wording the error classifier keys on. */
+    private fun connectTimeoutReason(
+        timeoutMs: Int, packetsReceived: Int,
+    ): String {
+        val base = "سرور AmneziaWG جواب نداد؛ تایم‌اوت بعد " +
+            "از ${fmtSec(timeoutMs.toLong())}s و " +
+            "$handshakeAttempts تلاش؛ "
+        return if (packetsReceived == 0) base +
+            "هیچ پکتی از سرور نرسید — آدرس/پورت اشتباه، " +
+            "سرور خاموش، یا UDP فیلتر/بسته‌ست"
+        else base + "$packetsReceived پکت از سرور رسید ولی " +
+            "پاسخ معتبر هندشیک نبود (پاسخ نامعتبر: " +
+            "$invalidResponsesThisEpisode، پکت نامربوط: " +
+            "$invalidPacketsThisEpisode، کوکی: " +
+            "$cookiesThisEpisode) — کلیدها یا پارامترهای " +
+            "Amnezia (H/S/J) با سرور نمی‌خونه"
     }
 
     /** Blocking inbound pump after connect(). */
@@ -292,7 +424,7 @@ class AmneziaWgClient(
             // though a handshake is outstanding).
             if (!force && awaitingResponse &&
                 System.currentTimeMillis() - handshakeSentMs <
-                REKEY_TIMEOUT_MS) return
+                nextRetryDelayMs) return
             sendHandshakeLocked(includeJunk = !cookieRetry)
         }
     }
@@ -301,6 +433,13 @@ class AmneziaWgClient(
         // A scheduled (non-cookie) initiation starts a new
         // episode for the cookie-resend cap.
         if (includeJunk) cookieResendsThisEpisode = 0
+        // Fresh rekey episode (tunnel up, no handshake
+        // outstanding): restart the stage-log counters so
+        // attempts read 1, 2, … per episode. Connect resets
+        // in connectInner; retries and cookie resends have
+        // awaitingResponse set and keep counting.
+        if (transport != null && !awaitingResponse)
+            resetEpisodeDiag()
         val staticPub = X25519.publicFromPrivate(staticPriv)
         val init = WgInitiator(
             staticPriv, staticPub, peerPub,
@@ -339,11 +478,24 @@ class AmneziaWgClient(
             inHandshakeSend = false
         }
         handshakeSentMs = System.currentTimeMillis()
+        nextRetryDelayMs = handshakeRetryMs +
+            handshakeJitterMs(handshakeRetryMs, fastRandom)
         awaitingResponse = true
         lastSendMs = handshakeSentMs
+        handshakeAttempts++
+        if (handshakeAttempts == 1)
+            episodeStartMs = handshakeSentMs
+        log("AmneziaWG: هندشیک فرستاده شد (تلاش " +
+            "$handshakeAttempts، t=${episodeElapsedSec()}s" +
+            (if (includeJunk) "" else "، با کوکی سرور") + ")")
     }
 
     private fun handlePacket(pkt: ByteArray) {
+        // Set when the packet is handshake-shaped (response
+        // or cookie magic/size match) but fails validation;
+        // logged at the fallthrough below so a packet that
+        // still decrypts as transport data is not mislabelled.
+        var diagInvalid: String? = null
         // Handshake response / cookie handling is serialized
         // with sendHandshake: the initiator a response is
         // matched against cannot be swapped mid-check.
@@ -374,11 +526,19 @@ class AmneziaWgClient(
                     initiator = null
                     lastHandshakeMs = now
                     lastReceiveMs = now
+                    log("AmneziaWG: پاسخ هندشیک سرور رسید و " +
+                        "معتبر بود (تلاش $handshakeAttempts، " +
+                        "t=${episodeElapsedSec()}s)")
                     // Spec: initiator sends a keepalive first
                     // so the responder can confirm the session.
                     sendKeepalive()
                     return
                 }
+                // Response-shaped but rejected (sender index,
+                // mac1 or AEAD): keys/params mismatch, not a
+                // silent server. Counted for the timeout
+                // reason, logged at the fallthrough.
+                diagInvalid = "response"
             }
             // Cookie reply? Only while a response is actually
             // outstanding; at any other time it is stray or
@@ -387,6 +547,7 @@ class AmneziaWgClient(
                     pkt, awg.s3, awg.h3, 3, 64)?.let { cookie ->
                 if (initiator?.processCookieReply(cookie)
                         == true) {
+                    cookiesThisEpisode++
                     savedCookie = initiator?.exportCookieWithTime()
                     val now = System.currentTimeMillis()
                     if (!cookieResendAllowed(now,
@@ -397,13 +558,16 @@ class AmneziaWgClient(
                         // retransmit still carries mac2.
                         // No train leaves on an attacker's
                         // schedule.
-                        log("AmneziaWG: کوکی گرفته شد ولی " +
-                            "تلاش دوباره محدود شد")
+                        log("AmneziaWG: کوکی سرور رسید ولی " +
+                            "تلاش دوباره محدود شد " +
+                            "(t=${episodeElapsedSec()}s)")
                         return
                     }
                     lastCookieResendMs = now
                     cookieResendsThisEpisode++
-                    log("AmneziaWG: کوکی سرور گرفته شد، تلاش دوباره")
+                    log("AmneziaWG: کوکی سرور رسید، هندشیک با " +
+                        "کوکی دوباره فرستاده می‌شه " +
+                        "(t=${episodeElapsedSec()}s)")
                     // Initiation-only resend with mac2,
                     // cookie carried to the new initiator.
                     // force: a handshake is outstanding by
@@ -413,6 +577,7 @@ class AmneziaWgClient(
                         cookieRetry = true)
                     return
                 }
+                if (diagInvalid == null) diagInvalid = "cookie"
             }
         }
         // Transport data (current or previous keypair).
@@ -467,7 +632,32 @@ class AmneziaWgClient(
                 }
             }
         }
-        // Anything else: junk/other peer, drop silently.
+        // Anything else is dropped. While a handshake is
+        // outstanding it is still diagnostic gold — the
+        // difference between "server silent" and "server
+        // answering garbage" — so count it and log (capped)
+        // instead of the old silent drop. Unrelated packets
+        // are only logged before the tunnel is up: during a
+        // rekey they are usually just data that failed
+        // decrypt under the old keypair.
+        if (awaitingResponse) {
+            when (diagInvalid) {
+                "response" -> {
+                    invalidResponsesThisEpisode++
+                    logInvalidPacket("پاسخ هندشیک رسید ولی " +
+                        "معتبر نبود (کلیدها/پارامترها نمی‌خونه)")
+                }
+                "cookie" -> {
+                    invalidPacketsThisEpisode++
+                    logInvalidPacket("پکت کوکی رسید ولی معتبر نبود")
+                }
+                else -> if (transport == null) {
+                    invalidPacketsThisEpisode++
+                    logInvalidPacket("پکت نامربوط رسید " +
+                        "(${pkt.size} بایت) و نادیده گرفته شد")
+                }
+            }
+        }
     }
 
     /** Strip S prefix, undo header protection, validate magic
@@ -540,7 +730,7 @@ class AmneziaWgClient(
             return
         }
         if (awaitingResponse &&
-            now - handshakeSentMs >= REKEY_TIMEOUT_MS) {
+            now - handshakeSentMs >= nextRetryDelayMs) {
             // Rekey attempt budget: keys older than reject-after
             // with no response = dead peer, stop pretending.
             if (transport != null &&
@@ -805,8 +995,17 @@ class AmneziaWgClient(
         }
     }
 
+    /** Same normalisation import and the ping probe accept
+     *  (url-safe alphabet, missing padding): the strict
+     *  decoder rejected keys the probe had just validated,
+     *  so test said alive and connect said "key missing"
+     *  for the same config. */
     private fun b64(s: String?): ByteArray = try {
-        Base64.getDecoder().decode((s ?: "").trim())
+        val norm = (s ?: "").trim()
+            .replace('-', '+').replace('_', '/')
+        if (norm.isEmpty()) ByteArray(0)
+        else Base64.getDecoder().decode(
+            norm + "=".repeat((4 - norm.length % 4) % 4))
     } catch (e: Exception) { ByteArray(0) }
 
     companion object {
@@ -882,7 +1081,47 @@ class AmneziaWgClient(
                     nowMs - lastResendMs >= COOKIE_RESEND_MIN_MS)
 
         const val REKEY_TIMEOUT_MS = 5_000L
+        /** Connect budget near the reference: ~100s /
+         *  20 handshake attempts (5s + jitter each).
+         *  User cancel stays immediate: close() closes
+         *  the socket and the connect loop checks
+         *  [closed] every receive slice (<=500ms). */
+        const val CONNECT_TIMEOUT_MS = 100_000
+        const val MAX_CONNECT_ATTEMPTS = 20
+        const val MAX_JITTER_MS = 333L
+
+        /** Random 0..333ms retransmit jitter, scaled
+         *  down for the small retry intervals tests use
+         *  so timing tests stay deterministic-ish. */
+        internal fun handshakeJitterMs(
+            retryMs: Long,
+            random: java.util.Random,
+        ): Long {
+            val cap = minOf(MAX_JITTER_MS, retryMs / 15)
+            return if (cap <= 0) 0
+                else random.nextInt(cap.toInt() + 1).toLong()
+        }
         const val REKEY_AFTER_MS = 120_000L
         const val REJECT_AFTER_MS = 180_000L
+
+        /** Detailed invalid-packet log lines per handshake
+         *  episode; further packets only bump the counter
+         *  reported in the timeout reason. */
+        const val MAX_INVALID_PACKET_LOGS = 5
+
+        /** Resolved endpoint IP for the stage log, masked:
+         *  IPv4 keeps two octets, IPv6 the first group,
+         *  anything else collapses to "*". Enough to see
+         *  DNS landed somewhere sane, not enough to leak
+         *  the server address into a shared log. */
+        internal fun maskEndpointIp(ip: String): String {
+            val v4 = ip.split('.')
+            if (v4.size == 4 && v4.all {
+                    val n = it.toIntOrNull()
+                    n != null && n in 0..255 })
+                return "${v4[0]}.${v4[1]}.*.*"
+            if (':' in ip) return ip.substringBefore(':') + ":*"
+            return "*"
+        }
     }
 }

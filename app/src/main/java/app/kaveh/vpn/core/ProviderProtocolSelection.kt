@@ -59,10 +59,14 @@ object ProviderProtocolSelection {
             "pia" -> listOf(
                 ProviderProtocolChoice.OPENVPN_UDP,
                 ProviderProtocolChoice.OPENVPN_TCP)
-            // No IPVanish TCP choice: no official TCP list is
-            // published, so it would import zero.
+            // IPVanish TCP: official configs.zip is UDP 443
+            // only, but IPVanish allows OpenVPN TCP/UDP on
+            // 443+1194 on the same hosts (support.ipvanish
+            // .com, rechecked 2026-12-23); ProviderCatalog
+            // clones the official hosts to those combos.
             "ipvanish" -> listOf(
-                ProviderProtocolChoice.OPENVPN_UDP)
+                ProviderProtocolChoice.OPENVPN_UDP,
+                ProviderProtocolChoice.OPENVPN_TCP)
             "torguard" -> listOf(
                 ProviderProtocolChoice.OPENVPN_UDP,
                 ProviderProtocolChoice.OPENVPN_TCP,
@@ -73,7 +77,12 @@ object ProviderProtocolSelection {
                 ProviderProtocolChoice.OPENVPN_UDP,
                 ProviderProtocolChoice.OPENVPN_TCP,
                 ProviderProtocolChoice.SOCKS5)
-            "surfshark" -> listOf(ProviderProtocolChoice.OPENVPN_UDP)
+            // Surfshark manual/bulk generates UDP 1194 and
+            // TCP 1443; TCP was missing here, so the TCP
+            // config could never be selected (2026-12-23).
+            "surfshark" -> listOf(
+                ProviderProtocolChoice.OPENVPN_UDP,
+                ProviderProtocolChoice.OPENVPN_TCP)
             "windscribe" -> listOf(
                 ProviderProtocolChoice.OPENVPN_UDP,
                 ProviderProtocolChoice.OPENVPN_TCP)
