@@ -183,19 +183,34 @@ class PulseEngine(
         val sock = socket ?: throw OcException("Pulse: اتصال برقرار نیست")
         if (!tunnelReady) throw OcException("Pulse: تونل آماده نیست")
         var lastRx = System.currentTimeMillis()
+        var silenceWarned = false
         try {
             sock.soTimeout = 5_000
             while (!explicitClose.get() && !closed) {
                 val pkt = try {
                     nextPacket()
                 } catch (e: SocketTimeoutException) {
-                    if (System.currentTimeMillis() - lastRx > silenceTimeoutMs) {
+                    // No known Pulse DPD upstream (unverified
+                    // against a real server): warn once at
+                    // half the silence window so the log
+                    // shows the stall before the close.
+                    val silentMs =
+                        System.currentTimeMillis() - lastRx
+                    if (!silenceWarned &&
+                        silentMs > silenceTimeoutMs / 2) {
+                        silenceWarned = true
+                        cb.log("Pulse: ${silentMs / 1000} " +
+                            "ثانیه پاسخی از سرور نیومده؛ " +
+                            "اگه ادامه بده اتصال بسته می‌شه")
+                    }
+                    if (silentMs > silenceTimeoutMs) {
                         notifyClosedOnce("اتصال Pulse قطع شد (مدت زیادی پاسخی از سرور نیامد)")
                         return
                     }
                     continue
                 }
                 lastRx = System.currentTimeMillis()
+                silenceWarned = false
                 when {
                     pkt.vendorLow24 == PulseWire.VENDOR_JUNIPER && pkt.type == PulseWire.TYPE_DATA -> {
                         if (OcUtil.ipVersion(pkt.payload) != 0) {

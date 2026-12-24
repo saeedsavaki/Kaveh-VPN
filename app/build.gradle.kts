@@ -18,8 +18,8 @@ android {
         // Base versionCode; per-ABI splits override it below as
         // base * 10 + abiCode. Base 25 (2026-12-23 PPP TUN
         // IPv6-leak fix round): armv7=251, arm64=252, universal=250.
-        versionCode = 33
-        versionName = "0.5-beta"
+        versionCode = 35
+        versionName = "0.6-beta"
         // Only these two ABIs ship; keeps x86/x86_64 native libs (from the
         // Xray/OpenVPN AARs) out of the universal APK.
         ndk { abiFilters += listOf("armeabi-v7a", "arm64-v8a") }
@@ -102,7 +102,7 @@ androidComponents {
             val abi = output.filters
                 .firstOrNull { it.filterType.name == "ABI" }?.identifier
             val abiCode = abiVersionCodes[abi] ?: 0
-            output.versionCode.set(33 * 10 + abiCode)
+            output.versionCode.set(35 * 10 + abiCode)
         }
     }
 }

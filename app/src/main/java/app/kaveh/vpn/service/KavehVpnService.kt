@@ -203,6 +203,18 @@ internal object AlwaysOnPolicy {
     fun isAlwaysOnAction(action: String?): Boolean =
         action == null ||
             action == android.net.VpnService.SERVICE_INTERFACE
+    /** Wait-for-network cap after reboot / network loss:
+     *  data can take a while to come up; one check at 2.5s
+     *  used to give up forever (Claude 2026-12-24). */
+    const val NET_WAIT_CAP_MS = 60_000L
+    const val NET_WAIT_STEP_MS = 3_000L
+    fun shouldWaitForNetwork(netsEmpty: Boolean,
+            waitedMs: Long): Boolean =
+        netsEmpty && waitedMs < NET_WAIT_CAP_MS
+    /** Key-lifetime expiry (IKE/GP): reconnect instead of
+     *  blackholing under a dead SA. Marker in the reason. */
+    fun isKeyExpiry(reason: String): Boolean =
+        reason.contains("پایان عمر کلید")
 }
 
 /** Foreground notification text by phase: it used to say
@@ -380,8 +392,13 @@ class KavehVpnService : VpnService() {
         val seq = latestCommandSeq.incrementAndGet()
         // Manual start/stop supersedes any pending
         // network-reconnect check from a dead session.
-        if (!AlwaysOnPolicy.isAlwaysOnAction(action))
+        if (!AlwaysOnPolicy.isAlwaysOnAction(action)) {
             netReconnectToken.incrementAndGet()
+            // Manual start/stop ends any always-on session:
+            // a later manual failure must not alert as
+            // always-on (Claude 2026-12-24).
+            alwaysOnSession = false
+        }
         try {
             commandExecutor.execute {
                 when {
@@ -423,7 +440,24 @@ class KavehVpnService : VpnService() {
      *  lockdown on, Android keeps blocking until the user
      *  connects or turns lockdown off, and the alert says
      *  exactly that instead of silently blackholing. */
-    private fun handleAlwaysOn(seq: Int) {
+    private fun handleAlwaysOn(seq: Int,
+            waitStartMs: Long = System.currentTimeMillis()) {
+        // After reboot the network may not be up yet:
+        // wait (capped) instead of failing once forever.
+        if (!hasUnderlyingNetwork() &&
+            VpnState.phase == VpnPhase.IDLE &&
+            AlwaysOnPolicy.shouldWaitForNetwork(true,
+                System.currentTimeMillis() - waitStartMs)) {
+            AppLog.add("Always-on: شبکه هنوز بالا نیومده؛ " +
+                "صبر می‌کنم")
+            netHandler.postDelayed({
+                if (seq == latestCommandSeq.get()) try {
+                    commandExecutor.execute {
+                        handleAlwaysOn(seq, waitStartMs) }
+                } catch (_: Exception) { }
+            }, AlwaysOnPolicy.NET_WAIT_STEP_MS)
+            return
+        }
         val prefs = getSharedPreferences("kaveh",
             Context.MODE_PRIVATE)
         val ref = prefs.getString(
@@ -441,23 +475,58 @@ class KavehVpnService : VpnService() {
                 AppLog.add("Always-on: اتصال فعلی سر جاشه")
                 return
             }
-            AlwaysOnPolicy.Decision.FAIL_SAFE -> {
-                val msg = "Always-on روشنه ولی کانفیگ قبلی " +
+            AlwaysOnPolicy.Decision.FAIL_SAFE -> alwaysOnFailSafe(
+                seq, "Always-on روشنه ولی کانفیگ قبلی " +
                     "پیدا نشد؛ کاوه رو باز کن و دستی وصل شو. " +
                     "اگه «مسدود کردن اتصال بدون VPN» روشنه، " +
-                    "تا وصل نشی اینترنت گوشی بسته می‌مونه"
-                AppLog.add(msg)
-                VpnState.setError(msg)
-                postAlertNotification(msg)
-                stopTunnel(); stopSelfIfLatest(seq)
-            }
+                    "تا وصل نشی اینترنت گوشی بسته می‌مونه")
             AlwaysOnPolicy.Decision.RECONNECT -> {
                 alwaysOnSession = true
                 AppLog.add("Always-on: وصل شدن دوباره به " +
                     "آخرین کانفیگ")
-                handleStart(startIntent(this, cfg!!), seq)
+                // startIntent can throw for an invalid
+                // stored config (chain/WG rules): crash
+                // here left lockdown blocking everything
+                // with no alert (Claude 2026-12-24).
+                try {
+                    handleStart(startIntent(this, cfg!!), seq)
+                } catch (e: Exception) {
+                    alwaysOnFailSafe(seq,
+                        "Always-on: کانفیگ قبلی معتبر نیست (" +
+                        CoreLogMask.mask(e.message
+                            ?: e.javaClass.simpleName) +
+                        ")؛ کاوه رو باز کن و دستی وصل شو. " +
+                        "اگه «مسدود کردن اتصال بدون VPN» " +
+                        "روشنه، تا وصل نشی اینترنت گوشی " +
+                        "بسته می‌مونه")
+                }
             }
         }
+    }
+
+    /** Callback map, or synchronous active-network check
+     *  (callback can lag service start after reboot). */
+    private fun hasUnderlyingNetwork(): Boolean {
+        if (nets.isNotEmpty()) return true
+        return runCatching {
+            val cm = getSystemService(
+                android.net.ConnectivityManager::class.java)
+            val n = cm.activeNetwork ?: return false
+            val c = cm.getNetworkCapabilities(n)
+                ?: return false
+            c.hasCapability(android.net.NetworkCapabilities
+                .NET_CAPABILITY_INTERNET) &&
+                c.hasCapability(android.net.NetworkCapabilities
+                    .NET_CAPABILITY_NOT_VPN)
+        }.getOrDefault(false)
+    }
+
+    private fun alwaysOnFailSafe(seq: Int, msg: String) {
+        alwaysOnSession = false
+        AppLog.add(msg)
+        VpnState.setError(msg)
+        postAlertNotification(msg)
+        stopTunnel(); stopSelfIfLatest(seq)
     }
 
     /** Standalone alert (not the foreground notification):
@@ -2494,12 +2563,23 @@ class KavehVpnService : VpnService() {
                 ?.let { runCatching { Protocol.valueOf(it) }
                     .getOrNull() }
                 ?.let { EngineRouter.engineFor(it) }
+            val keyExpiry = AlwaysOnPolicy.isKeyExpiry(reason)
             val checkNet = failIntent != null &&
-                NetworkChangePolicy.shouldCheckNetReconnect(
+                (NetworkChangePolicy.shouldCheckNetReconnect(
                     failKind,
                     wasConnected || sessionReachedConnected,
                     sessionProxyMode,
-                    consecutiveNetReconnects)
+                    consecutiveNetReconnects) ||
+                    // IKE/GP key lifetime: reconnect with a
+                    // fresh SA instead of dying (minimum
+                    // fix; not full IKE SA rekey).
+                    (keyExpiry &&
+                        (wasConnected ||
+                            sessionReachedConnected) &&
+                        !sessionProxyMode &&
+                        consecutiveNetReconnects <
+                            NetworkChangePolicy
+                                .MAX_CONSECUTIVE_NET_RECONNECTS))
             val failAtMs = System.currentTimeMillis()
             val failSessionNet = sessionNetwork
             val failSeq = sessionCommandSeq
@@ -2542,7 +2622,7 @@ class KavehVpnService : VpnService() {
                     startForeground(NOTIF_ID, buildNotification())
                     if (checkNet) scheduleNetReconnectCheck(
                         failIntent!!, failAtMs, failSessionNet,
-                        failSeq)
+                        failSeq, force = keyExpiry)
                     else if (alwaysOnSession)
                         postAlertNotification(
                             "اتصال Always-on برقرار نشد؛ " +
@@ -2557,7 +2637,8 @@ class KavehVpnService : VpnService() {
                     startForeground(NOTIF_ID,
                         buildNotification())
                     scheduleNetReconnectCheck(failIntent!!,
-                        failAtMs, failSessionNet, failSeq)
+                        failAtMs, failSessionNet, failSeq,
+                        force = keyExpiry)
                 } else {
                     if (alwaysOnSession)
                         postAlertNotification(
@@ -2576,7 +2657,8 @@ class KavehVpnService : VpnService() {
                 // change turns out to have happened.
                 startForeground(NOTIF_ID, buildNotification())
                 scheduleNetReconnectCheck(failIntent!!,
-                    failAtMs, failSessionNet, failSeq)
+                    failAtMs, failSessionNet, failSeq,
+                    force = keyExpiry)
             } else {
                 if (alwaysOnSession)
                     postAlertNotification(
@@ -2598,13 +2680,27 @@ class KavehVpnService : VpnService() {
     private fun scheduleNetReconnectCheck(intent: Intent,
             failAtMs: Long,
             failSessionNet: android.net.Network?,
-            seq: Int) {
+            seq: Int, force: Boolean = false,
+            waitStartMs: Long = System.currentTimeMillis()) {
         val token = netReconnectToken.get()
         val wait = NetworkChangePolicy.reconnectWaitMs(
             System.currentTimeMillis(), lastAutoReconnectMs)
         val delay = maxOf(2_500L, wait)
         netHandler.postDelayed({
             if (token != netReconnectToken.get()) return@postDelayed
+            // No network up yet (data slow after WiFi loss):
+            // keep waiting, capped, instead of one failed
+            // chance (Claude 2026-12-24).
+            if (AlwaysOnPolicy.shouldWaitForNetwork(
+                    !hasUnderlyingNetwork(),
+                    System.currentTimeMillis() - waitStartMs) &&
+                VpnState.phase == VpnPhase.IDLE) {
+                AppLog.add("شبکه هنوز بالا نیومده؛ برای " +
+                    "اتصال دوباره صبر می‌کنم")
+                scheduleNetReconnectCheck(intent, failAtMs,
+                    failSessionNet, seq, force, waitStartMs)
+                return@postDelayed
+            }
             val changed = NetworkChangePolicy
                 .networkChangedAround(
                     lastNetEventMs, failAtMs,
@@ -2614,12 +2710,12 @@ class KavehVpnService : VpnService() {
                     underlyingChanged = underlying != null &&
                         failSessionNet != null &&
                         underlying != failSessionNet)
-            if (!changed ||
+            if ((!changed && !force) ||
                 VpnState.phase == VpnPhase.CONNECTED ||
                 VpnState.phase == VpnPhase.CONNECTING) {
                 if (!killSwitchHeld &&
                     VpnState.phase == VpnPhase.IDLE) {
-                    if (alwaysOnSession && !changed)
+                    if (alwaysOnSession && !changed && !force)
                         postAlertNotification(
                             "اتصال Always-on برقرار نشد؛ " +
                                 "کاوه رو باز کن و دستی وصل شو")
@@ -2630,7 +2726,9 @@ class KavehVpnService : VpnService() {
             }
             consecutiveNetReconnects++
             lastAutoReconnectMs = System.currentTimeMillis()
-            AppLog.add("شبکه عوض شد؛ اتصال دوباره" +
+            AppLog.add((if (force)
+                "پایان عمر کلید؛ اتصال دوباره با کلید تازه"
+                else "شبکه عوض شد؛ اتصال دوباره") +
                 if (killSwitchOn()) ""
                 else " (kill switch خاموشه؛ حین وصل دوباره " +
                     "ترافیک مستقیم می‌ره)")
@@ -2901,7 +2999,9 @@ class KavehVpnService : VpnService() {
             15_000L
         private const val CHANNEL = "kaveh_vpn"
         private const val NOTIF_ID = 1
-        private const val ALERT_NOTIF_ID = 2
+        // 2 was AutoConnectService's foreground id: alerts
+        // overwrote it (Claude 2026-12-24). 3 is unused.
+        private const val ALERT_NOTIF_ID = 3
 
         /**
          * Background-safe service start: startForegroundService

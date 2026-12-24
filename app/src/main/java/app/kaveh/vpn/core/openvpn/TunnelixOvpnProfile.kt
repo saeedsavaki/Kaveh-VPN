@@ -70,6 +70,9 @@ class TunnelixOvpnProfile(
      *  advertise exactly that list — the legacy/fallback
      *  cipher is NOT added back (downgrade). */
     val dataCiphersRestricted: Boolean = false,
+    /** pull-filter rules in profile order:
+     *  (accept|ignore|reject, prefix). First match wins. */
+    val pullFilters: List<Pair<String, String>> = emptyList(),
 ) {
     val firstRemote get() = remotes.first()
     val hasClientCert get() = cert != null && key != null
@@ -151,6 +154,7 @@ class TunnelixOvpnProfile(
             val dhcpDns = ArrayList<String>()
             val dhcpDomains = ArrayList<String>()
             var blockIpv6 = false
+            val pullFilters = ArrayList<Pair<String, String>>()
             fun prefixOf(mask: String?): Int? {
                 if (mask == null) return null
                 if (!mask.contains('.')) return mask.toIntOrNull()?.takeIf { it in 0..32 }
@@ -278,6 +282,15 @@ class TunnelixOvpnProfile(
                     // profile carries the line). Only explicit
                     // comp-lzo/compress or a PUSH enables it.
                     "allow-compression" -> if (v?.lowercase() == "no") comp = null
+                    "pull-filter" -> {
+                        val act = v?.lowercase()
+                        val pat = a.getOrNull(2)
+                        if (act in listOf("accept", "ignore",
+                                "reject") && !pat.isNullOrEmpty())
+                            pullFilters += act!! to pat
+                        else warnings +=
+                            "'pull-filter $v' is invalid and ignored"
+                    }
                     "http-proxy", "socks-proxy" -> warnings += "'${a[0]}' in the profile is ignored – use the app's upstream proxy setting"
                 }
             }
@@ -381,7 +394,19 @@ class TunnelixOvpnProfile(
                 staticChallenge = staticChallenge, dhcpDns = dhcpDns.distinct(),
                 dhcpSearchDomains = dhcpDomains.distinct(), blockIpv6 = blockIpv6,
                 dataCiphersRestricted = restricted,
+                pullFilters = pullFilters,
             )
+        }
+
+        /** pull-filter decision for one pushed option:
+         *  first prefix match wins; no match = accept.
+         *  Pure, tested. */
+        fun pullFilterDecision(
+                filters: List<Pair<String, String>>,
+                option: String): String {
+            for ((act, pat) in filters)
+                if (option.startsWith(pat)) return act
+            return "accept"
         }
 
         /** Parses an "OpenVPN Static key V1" block (hex) into its 256 bytes. */

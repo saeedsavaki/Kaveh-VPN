@@ -943,9 +943,15 @@ fun KavehApp() {
     }
     var prevConfigGroups by remember {
         mutableStateOf<Set<String>?>(null) }
+    var prevSstpHosts by remember {
+        mutableStateOf<Set<String>?>(null) }
     LaunchedEffect(configsLoaded) {
         if (configsLoaded && prevConfigGroups == null)
             prevConfigGroups = configs.map { it.group }.toSet()
+        if (configsLoaded && prevSstpHosts == null)
+            prevSstpHosts = configs
+                .filter { it.protocol == Protocol.SSTP }
+                .map { it.host.lowercase() }.toSet()
     }
 
     // Single sequential save queue: one consumer writes in
@@ -1021,6 +1027,26 @@ fun KavehApp() {
                 if (subInfos.keys.any { it in removed })
                     subInfos = subInfos.filterKeys {
                         it !in removed }
+            }
+        }
+        // VPN Gate SSTP cert pin: deleting the server must
+        // clear its TOFU pin, else a rotated cert is
+        // rejected forever and re-adding never re-trusts
+        // (Claude 2026-12-24). Only hosts no longer present.
+        val newSstpHosts = list
+            .filter { it.protocol == Protocol.SSTP }
+            .map { it.host.lowercase() }.toSet()
+        val prevHosts = prevSstpHosts
+        prevSstpHosts = newSstpHosts
+        if (prevHosts != null) {
+            val gone = prevHosts - newSstpHosts
+            if (gone.isNotEmpty()) {
+                val ed = prefs.edit()
+                gone.forEach {
+                    ed.remove("sstp_gate_pin_" + it) }
+                ed.apply()
+                AppLog.add("پین گواهی SSTP برای " +
+                    "${gone.size} سرور حذف‌شده پاک شد")
             }
         }
         // Prune stale references: a deleted selected/dead id
@@ -7744,7 +7770,9 @@ private fun AutoConnectAppsRow(prefs: android.content.SharedPreferences) {
                     fontSize = 16.sp)
                 Text("برنامه‌های انتخابی رو باز کنی خودش وصل می‌شه، " +
                     "ببندی بعد چند ثانیه قطع می‌کنه. نیاز به اجازه " +
-                    "Usage Access داره تا بفهمه کدوم برنامه جلوئه.",
+                    "Usage Access داره تا بفهمه کدوم برنامه جلوئه. " +
+                    "بعد از ریبوت خودش شروع می‌شه؛ اگه گوشی نذاشت، " +
+                    "بعد از ریبوت یک بار اپ را باز کن.",
                     color = Muted, fontSize = 12.sp)
             }
             Switch(checked = enabled, onCheckedChange = { on ->
