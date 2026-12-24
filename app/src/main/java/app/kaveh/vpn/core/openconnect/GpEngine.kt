@@ -739,16 +739,24 @@ class GpEngine(
                     "بسته شد")
                 return
             }
-            // Monitor ping needs both addresses; the dead
-            // check must run regardless (Claude 2026-12-24:
-            // missing gw/ip disabled DPD entirely).
-            if (cfg != null && cfg.gwAddress != null && cfg.ip.addr != null) {
+            // Monitor ping needs both addresses; gw falls
+            // back to the resolved gateway IP exactly like
+            // tryEsp/sendMonitorPing (bug 13: gwAddress
+            // null + gatewayIpv4 present sent NO pings and
+            // the 35s silence check killed a live idle
+            // tunnel). Death only when pings were actually
+            // sent and unanswered.
+            val pingPossible = cfg != null &&
+                (cfg.gwAddress ?: gatewayIpv4) != null &&
+                cfg.ip.addr != null
+            if (pingPossible) {
                 if (now - lastInboundMs >= 10_000 && now - lastDpdMs >= 10_000) {
                     lastDpdMs = now
-                    sendMonitorPing(sock, state, cfg, (now / 1000).toInt() and 0xffff)
+                    sendMonitorPing(sock, state, cfg!!, (now / 1000).toInt() and 0xffff)
                 }
             }
-            if (lastInboundMs > 0 && now - lastInboundMs > 35_000) {
+            if (GpProto.espDpdDead(now, lastInboundMs,
+                    lastDpdMs, pingPossible)) {
                 notifyClosedOnce("GlobalProtect: تونل ESP جواب نمی‌دهد (DPD)")
                 return
             }
@@ -1256,6 +1264,15 @@ class GpEngine(
 // =========================================================================
 
 internal object GpProto {
+    /** ESP DPD death: silence >35s AND monitor pings
+     *  were possible and sent since the last inbound.
+     *  Idle silence with no ping path is not death. */
+    fun espDpdDead(nowMs: Long, lastInboundMs: Long,
+                   lastPingMs: Long,
+                   pingPossible: Boolean): Boolean =
+        pingPossible && lastInboundMs > 0 &&
+            lastPingMs > lastInboundMs &&
+            nowMs - lastInboundMs > 35_000
 
     // ---- data ----
 

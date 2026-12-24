@@ -15,7 +15,10 @@ object UpdateCheck {
     // newest). parseLatest picks the maximum version.
     const val LATEST_URL =
         "https://api.github.com/repos/saeedsavaki/Kaveh-VPN/releases?per_page=30"
-    const val CURRENT = "0.4-beta"
+    // Bug 38: no hardcoded current version; callers
+    // pass the installed versionName. Kept only as a
+    // last-resort default for pure tests.
+    const val CURRENT = "0.6-beta"
 
     data class Release(val tag: String, val url: String)
 
@@ -123,6 +126,50 @@ object LocationSpoof {
 }
 
 object DohPin {
+    // Bug 28: cache DoH answers per host (5 min) so
+    // test and connect pin the SAME IPs, and a dead
+    // first IP can fall through to the next.
+    private val cache =
+        java.util.concurrent.ConcurrentHashMap<
+            String, Pair<Long, List<String>>>()
+
+    internal fun cached(host: String, nowMs: Long):
+            List<String>? {
+        val e = cache[host.lowercase()] ?: return null
+        return if (nowMs - e.first <= 300_000) e.second
+            else null
+    }
+
+    internal fun store(host: String, ips: List<String>,
+                       nowMs: Long) {
+        if (ips.isNotEmpty())
+            cache[host.lowercase()] = nowMs to ips
+    }
+
+    /** Resolve via cache then DoH; blocking, IO thread. */
+    fun resolve(host: String): List<String> {
+        cached(host, System.currentTimeMillis())
+            ?.let { return it }
+        val ips = ResilientFetch.resolveViaDoh(host)
+        store(host, ips, System.currentTimeMillis())
+        return ips
+    }
+
+    /** First TCP-reachable IP (bug 28: first DoH IP may
+     *  be dead/filtered); falls back to first. Blocking. */
+    fun firstReachable(ips: List<String>, port: Int,
+                       timeoutMs: Int = 1500): String? {
+        if (ips.size <= 1) return ips.firstOrNull()
+        for (ip in ips.take(3)) {
+            try {
+                java.net.Socket().use { s ->
+                    s.connect(java.net.InetSocketAddress(
+                        ip, port), timeoutMs) }
+                return ip
+            } catch (e: Exception) { }
+        }
+        return ips.firstOrNull()
+    }
     fun isIpLiteral(host: String): Boolean =
         Regex("""^\d{1,3}(\.\d{1,3}){3}$""").matches(host) ||
             host.contains(':')

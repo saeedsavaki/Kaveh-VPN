@@ -81,6 +81,17 @@ object DeltaAndroid {
     private const val MAX_CANDIDATE_RELEASES = 30
     private const val PREFS = "delta_update"
     private const val KEY_HIGHEST_SEEN = "highest_seen_vc"
+    internal const val MAX_VC_JUMP = 10_000L
+
+    /** Clamp a stored highest-seen into
+     *  [installed, installed+MAX_VC_JUMP] (bug 43). */
+    internal fun clampHighestSeen(stored: Long,
+            installedVc: Long): Long =
+        // Beyond the jump cap = poisoned/corrupt: reset
+        // to installed so legit updates flow again.
+        if (stored > installedVc + MAX_VC_JUMP)
+            installedVc
+        else stored.coerceAtLeast(installedVc)
     private val downloadInFlight =
         java.util.concurrent.atomic.AtomicBoolean(false)
     private val DOWNLOAD_HOSTS = DeltaUpdateLogic.DEFAULT_ALLOWED_HOSTS +
@@ -143,7 +154,10 @@ object DeltaAndroid {
             }
             val prefs = context.getSharedPreferences(
                 PREFS, Context.MODE_PRIVATE)
-            val highestSeen = maxOf(
+            // Bug 43: cap/clamp highest-seen so one
+            // poisoned huge vc cannot block all future
+            // updates forever.
+            val highestSeen = clampHighestSeen(
                 prefs.getLong(KEY_HIGHEST_SEEN, 0L),
                 installed.versionCode)
             var best: UpdateSession? = null
@@ -187,7 +201,9 @@ object DeltaAndroid {
                 }
             }
             if (best != null &&
-                best.versionCode > highestSeen) {
+                best.versionCode > highestSeen &&
+                best.versionCode <=
+                    installed.versionCode + MAX_VC_JUMP) {
                 // Persist highest ever offered: a later
                 // lower offer is a rollback, not an update.
                 prefs.edit().putLong(KEY_HIGHEST_SEEN,

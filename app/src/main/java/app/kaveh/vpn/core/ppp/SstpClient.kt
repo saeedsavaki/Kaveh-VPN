@@ -166,6 +166,15 @@ class SstpClient(
      *  Every throw path closes the socket/streams (no fd leak),
      *  and closing before IPCP is a failure, never a success. */
     fun connect(timeoutMs: Int = 30_000) {
+        // Bug 17: Gate self-signed TOFU is only safe with
+        // the PUBLIC vpn/vpn pair. Private credentials to
+        // an unverifiable *.opengw.net host = MITM steals
+        // the MS-CHAPv2 exchange on first connect.
+        if (!gateCredsAllowed(host, username, password))
+            throw IllegalStateException(
+                "این سرور VPN Gate گواهی قابل بررسی نداره؛ " +
+                "فقط با یوزر/پسورد عمومی vpn وصل می‌شه. " +
+                "پسورد خصوصی رو بهش نمی‌فرستم")
         try {
             connectInternal(timeoutMs)
         } catch (e: Exception) {
@@ -1086,6 +1095,13 @@ class SstpClient(
         private const val READ_TIMEOUT_MS = 5_000
 
         /** VPN Gate relay DDNS host (public relays only). */
+        /** Only public creds may ride the Gate
+         *  self-signed fallback. Pure, tested. */
+        internal fun gateCredsAllowed(host: String,
+                user: String, pass: String): Boolean =
+            !isVpnGateHost(host) ||
+                (user == "vpn" && pass == "vpn")
+
         internal fun isVpnGateHost(host: String): Boolean {
             val h = host.trim().lowercase().trimEnd('.')
             return h == "opengw.net" ||

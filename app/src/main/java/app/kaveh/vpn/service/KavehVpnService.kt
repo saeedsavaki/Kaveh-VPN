@@ -58,6 +58,28 @@ internal object KillSwitchPolicy {
         killSwitchOn && (wasConnected || blackholeHeld)
 }
 
+/** Private DNS strict mode (bug 21): mode=hostname with a
+ *  specifier. DoT :853 then bypasses the TUN DNS answer;
+ *  the builder routes tun :853 to proxy and the service
+ *  warns. Pure, tested. */
+internal object PrivateDnsPolicy {
+    fun isStrict(mode: String?, specifier: String?): Boolean =
+        mode == "hostname" && !specifier.isNullOrBlank()
+}
+
+/** Health verdict (bug 22): an IP-literal URL succeeding
+ *  proves the outbound, NOT DNS. A hostname URL must
+ *  succeed for a green verdict, else broken DNS was
+ *  masked by the 1.1.1.1 trace URL. Pure, tested. */
+internal object HealthVerdictPolicy {
+    fun isIpLiteralHost(host: String): Boolean =
+        host.matches(Regex("^\\d{1,3}(\\.\\d{1,3}){3}$")) ||
+            ':' in host
+    fun verdictOk(results: List<Pair<String, Boolean>>):
+            Boolean = results.any { (host, ok) ->
+        ok && !isIpLiteralHost(host) }
+}
+
 /** Proxy mode runs the Xray core with NO TUN: the fd handed to
  *  the core is always 0, never a held blackhole/TUN fd (the
  *  core reading the blackhole competed with the drain thread
@@ -285,6 +307,13 @@ class KavehVpnService : VpnService() {
      *  a TUN can be up during a first-ever CONNECTING attempt
      *  that then fails auth, and that must release. */
     @Volatile private var sessionReachedConnected = false
+    /** Switch away from a connected/held tunnel: the new
+     *  session has not reached CONNECTED yet, but a failure
+     *  must still hold the blackhole (vc362 bug 1: Xray
+     *  installTun cleared killSwitchHeld before startup()
+     *  marked connected, so a failed switch leaked direct).
+     *  Cleared only by markConnected / manual stop. */
+    @Volatile private var heldFromPrevious = false
     /** Current session is proxy-mode (no TUN by the user's
      *  choice): a failure must never build a route-all
      *  blackhole TUN the user never asked for. */
@@ -537,11 +566,15 @@ class KavehVpnService : VpnService() {
         try {
             val nm = getSystemService(
                 NotificationManager::class.java) ?: return
+            // Separate HIGH channel: the foreground
+            // channel is LOW and createNotificationChannel
+            // never upgrades an existing channel, so
+            // lockdown alerts were silent (bug 4).
             nm.createNotificationChannel(NotificationChannel(
-                CHANNEL, "Kaveh VPN",
-                NotificationManager.IMPORTANCE_DEFAULT))
+                ALERT_CHANNEL, "Kaveh alerts",
+                NotificationManager.IMPORTANCE_HIGH))
             nm.notify(ALERT_NOTIF_ID,
-                Notification.Builder(this, CHANNEL)
+                Notification.Builder(this, ALERT_CHANNEL)
                     .setContentTitle("Kaveh")
                     .setContentText(text)
                     .setStyle(Notification.BigTextStyle()
@@ -560,6 +593,26 @@ class KavehVpnService : VpnService() {
                     .setSmallIcon(
                         app.kaveh.vpn.R.drawable.derafsh)
                     .build())
+        } catch (e: Exception) { }
+    }
+
+    /** Private DNS strict warning (bug 21): DoT :853 is
+     *  routed to proxy by the builder, but the user should
+     *  know their strict resolver now rides the tunnel
+     *  (and may be slow/blocked at the exit). */
+    private fun warnPrivateDnsStrict() {
+        try {
+            val mode = android.provider.Settings.Global
+                .getString(contentResolver,
+                    "private_dns_mode")
+            val spec = android.provider.Settings.Global
+                .getString(contentResolver,
+                    "private_dns_specifier")
+            if (PrivateDnsPolicy.isStrict(mode, spec))
+                AppLog.add("Private DNS گوشی روی حالت " +
+                    "سخت‌گیرانه‌ست ($spec)؛ کوئری‌های " +
+                    "DoT از داخل تونل می‌رن. اگه DNS " +
+                    "کند شد Private DNS رو خاموش/خودکار کن")
         } catch (e: Exception) { }
     }
 
@@ -610,10 +663,24 @@ class KavehVpnService : VpnService() {
                 lastStart = Intent(intent)
                 val gen = ++generation
                 sessionReachedConnected = false
+                heldFromPrevious = holdBlackhole
                 sessionProxyMode = proxyMode
                 if (holdBlackhole) {
                     killSwitchHeld = true
-                    establishBlackholeLocked(gen)
+                    if (!establishBlackholeLocked(gen)) {
+                        // Result was ignored: the kept old
+                        // TUN (split routes!) stayed while
+                        // the UI claimed blocked. Keep the
+                        // held flag so any failure re-holds,
+                        // and say so loudly.
+                        AppLog.add("Kill switch: سیاه‌چاله " +
+                            "حین سوییچ ساخته نشد؛ اگه اتصال " +
+                            "جدید هم نشه ترافیک بسته می‌مونه")
+                        postAlertNotification(
+                            "Kill switch: بستن ترافیک حین " +
+                            "سوییچ سرور نشد؛ اگه اتصال جدید " +
+                            "برقرار نشه ترافیک بسته می‌مونه")
+                    }
                 }
                 VpnState.clearError()
                 VpnState.setConnecting(reqId)
@@ -740,6 +807,8 @@ class KavehVpnService : VpnService() {
             if (gen != generation) false
             else {
                 sessionReachedConnected = true
+                heldFromPrevious = false
+                killSwitchHeld = false
                 sessionNetwork = underlying
                 consecutiveNetReconnects = 0
                 // Identity only for always-on reconnect;
@@ -807,10 +876,14 @@ class KavehVpnService : VpnService() {
             return
         }
         underlying = best.key
-        if (VpnState.phase != VpnPhase.CONNECTED || firstPick)
-            return
+        if (VpnState.phase != VpnPhase.CONNECTED) return
+        // First pick AFTER connected (callback lagged
+        // markConnected, underlying was null there) must
+        // still call setUnderlyingNetworks (bug 8); only
+        // the reconnect logic is skipped for a first pick.
         if (!sessionProxyMode) runCatching {
             setUnderlyingNetworks(arrayOf(best.key)) }
+        if (firstPick) return
         if (intent == null) return
         if (!NetworkChangePolicy.shouldReconnect(
                 kind, connected = true,
@@ -863,6 +936,11 @@ class KavehVpnService : VpnService() {
         // second pref read that can disagree with the JSON.
         val proxyMode = intent.getBooleanExtra(EXTRA_PROXY_MODE,
             prefs.getBoolean("proxy_mode", false))
+        // Activate THIS core's health pass only now that
+        // it is really starting (bug 24).
+        intent.getStringExtra(EXTRA_HEALTH_PASS)?.let {
+            VpnState.activateHealthPass(it) }
+        warnPrivateDnsStrict()
         try {
             XrayEnv.init(this)
         } catch (e: Exception) {
@@ -1127,12 +1205,25 @@ class KavehVpnService : VpnService() {
         run {
             val urls = trafficTestUrls(prefs)
             var lastReason: String? = null
+            var ipOnlyOk = false
             for (url in urls) {
                 if (gen != generation) return true
                 val probe = VpnState
                     .measureActiveDelayDetailed(url)
                 if (gen != generation) return true
                 val ms = probe.ms ?: -1L
+                if (ms > 0 && HealthVerdictPolicy
+                        .isIpLiteralHost(
+                            java.net.URL(url).host)) {
+                    // IP answered but no hostname has yet:
+                    // DNS may still be dead (bug 22). Keep
+                    // probing hostname URLs.
+                    ipOnlyOk = true
+                    AppLog.add("چک ترافیک: آی‌پی مستقیم " +
+                        "جواب داد ولی هنوز اسم دامنه‌ای " +
+                        "جواب نداده؛ DNS مشکوکه")
+                    continue
+                }
                 if (ms > 0) {
                     // Gen check + state write atomic: a
                     // check-then-set race let a stale probe
@@ -1158,7 +1249,10 @@ class KavehVpnService : VpnService() {
                     (probe.detail?.let { " " +
                         CoreLogMask.mask(it) } ?: ""))
             }
-            val reason = lastReason ?: "نامشخص"
+            val reason = if (ipOnlyOk)
+                "آی‌پی مستقیم جواب می‌ده ولی اسم دامنه " +
+                    "حل نمی‌شه؛ DNS تونل خرابه"
+                else lastReason ?: "نامشخص"
             synchronized(this@KavehVpnService) {
                 if (gen != generation) return true
                 VpnState.setTraffic(false, null, reason)
@@ -1211,6 +1305,7 @@ class KavehVpnService : VpnService() {
                 Context.MODE_PRIVATE)
             val urls = trafficTestUrls(prefs)
             var lastError: String? = null
+            var ipOnlyOk = false
             for (url in urls) {
                 if (gen != generation) return true
                 try {
@@ -1224,6 +1319,16 @@ class KavehVpnService : VpnService() {
                     val code = conn.responseCode
                     conn.disconnect()
                     if (gen != generation) return true
+                    if ((code == 204 || (code in 200..299 &&
+                        !url.contains("generate_204"))) &&
+                        HealthVerdictPolicy.isIpLiteralHost(
+                            java.net.URL(url).host)) {
+                        ipOnlyOk = true
+                        AppLog.add("چک ترافیک $label: آی‌پی " +
+                            "جواب داد ولی اسم دامنه نه؛ " +
+                            "DNS مشکوکه")
+                        continue
+                    }
                     if (code == 204 || (code in 200..299 &&
                         !url.contains("generate_204"))) {
                         val ms = System.currentTimeMillis() - t0
@@ -1264,8 +1369,11 @@ class KavehVpnService : VpnService() {
                 "tunWrite=$tunWritePackets " +
                 (l2tp?.dataStats() ?: sstp?.dataStats()
                     ?: "no ppp client"))
-            val reason = lastError?.let {
-                CoreLogMask.mask(it) } ?: "نامشخص"
+            val reason = if (ipOnlyOk)
+                "آی‌پی مستقیم جواب می‌ده ولی اسم دامنه " +
+                    "حل نمی‌شه؛ DNS تونل خرابه"
+                else lastError?.let {
+                    CoreLogMask.mask(it) } ?: "نامشخص"
             synchronized(this@KavehVpnService) {
                 if (gen != generation) return true
                 VpnState.setTraffic(false, null, reason)
@@ -1687,7 +1795,11 @@ class KavehVpnService : VpnService() {
                 val old = tunFd
                 tunFd = fd
                 tunInstallSeq++
-                if (!isBlackhole) killSwitchHeld = false
+                // NOT clearing killSwitchHeld here: a real
+                // TUN installed before the engine proves
+                // CONNECTED (Xray startup callback) must
+                // keep the held verdict until markConnected,
+                // or a failed switch leaks direct (bug 1).
                 runCatching {
                     val pfd = fd.fileDescriptor
                     val flags = android.system.Os.fcntlInt(
@@ -2592,7 +2704,7 @@ class KavehVpnService : VpnService() {
             if (!sessionProxyMode &&
                 KillSwitchPolicy.shouldHold(killSwitchOn(),
                     wasConnected || sessionReachedConnected,
-                    killSwitchHeld)) {
+                    killSwitchHeld || heldFromPrevious)) {
                 if (sessionReachedConnected)
                     recordSessionEndLocked()
                 sessionConfigId = null
@@ -2868,7 +2980,10 @@ class KavehVpnService : VpnService() {
             amnezia != null || ssRelay != null ||
             killSwitchHeld
         running = false
-        if (!keepTun) killSwitchHeld = false
+        if (!keepTun) {
+            killSwitchHeld = false
+            heldFromPrevious = false
+        }
         if (wasRunning && sessionReachedConnected)
             recordSessionEndLocked()
         sessionConfigId = null
@@ -2923,6 +3038,13 @@ class KavehVpnService : VpnService() {
     }
 
     override fun onDestroy() {
+        // Invalidate every delayed check (net-reconnect,
+        // always-on wait, network pick): they used to fire
+        // after destroy and resurrect/stop a new instance
+        // (bug 9).
+        netReconnectToken.incrementAndGet()
+        latestCommandSeq.incrementAndGet()
+        netHandler.removeCallbacksAndMessages(null)
         runCatching {
             getSystemService(android.net.ConnectivityManager::class.java)
                 .unregisterNetworkCallback(netCallback)
@@ -2989,6 +3111,7 @@ class KavehVpnService : VpnService() {
         const val EXTRA_WG_ALLOWED = "wg_allowed"
         const val EXTRA_WG_MTU = "wg_mtu"
         const val EXTRA_PROXY_MODE = "proxy_mode"
+        const val EXTRA_HEALTH_PASS = "health_pass"
         const val EXTRA_SS_RELAY_HOST = "ss_relay_host"
         const val EXTRA_SS_RELAY_PORT = "ss_relay_port"
         const val EXTRA_SS_RELAY_OBFS_HOST = "ss_relay_obfs_host"
@@ -2998,6 +3121,7 @@ class KavehVpnService : VpnService() {
         private const val TRAFFIC_CHECK_MIN_RETRY_MS =
             15_000L
         private const val CHANNEL = "kaveh_vpn"
+        private const val ALERT_CHANNEL = "kaveh_alerts"
         private const val NOTIF_ID = 1
         // 2 was AutoConnectService's foreground id: alerts
         // overwrote it (Claude 2026-12-24). 3 is unused.
@@ -3124,6 +3248,8 @@ class KavehVpnService : VpnService() {
                     })
                     putExtra(EXTRA_PROXY_MODE, prefs.getBoolean(
                         "proxy_mode", false))
+                    val healthPass = VpnState.mintHealthPass()
+                    putExtra(EXTRA_HEALTH_PASS, healthPass)
                     putExtra(EXTRA_XRAY_JSON, XrayConfigBuilder.build(
                         config,
                         fragment = fragment,
@@ -3136,7 +3262,9 @@ class KavehVpnService : VpnService() {
                         // Only generate/store the sharing
                         // password when sharing is actually on.
                         sharingPass = if (prefs.getBoolean(
-                                "connection_sharing", false))
+                                "connection_sharing", false) ||
+                            prefs.getBoolean(
+                                "proxy_mode", false))
                             sharingPassword(prefs) else "",
                         dnsServer = prefs.getString(
                             "dns_server", "1.1.1.1") ?: "1.1.1.1",
@@ -3154,7 +3282,7 @@ class KavehVpnService : VpnService() {
                         // other app can ride 10809 straight
                         // to the proxy outbound.
                         healthUser = "kaveh-health",
-                        healthPass = VpnState.newHealthPass()))
+                        healthPass = healthPass))
                 }
             }
 
@@ -3260,6 +3388,14 @@ object VpnState {
      *  service only). The Settings toggle may send
      *  ACTION_STOP for it only while this is true. */
     @Volatile var killSwitchHeld: Boolean = false
+        set(value) {
+            val changed = field != value
+            field = value
+            // Blackhole release while phase stays IDLE
+            // produced no setConnected transition, so
+            // widget/tile kept showing Kill switch (bug 6).
+            if (changed) pushUiState()
+        }
     /** App context for widget/tile/controls pushes on state
      *  transitions; set by the service and MainActivity. */
     @Volatile var appContext: Context? = null
@@ -3336,14 +3472,22 @@ object VpnState {
      *  by the service only. */
     @Volatile var activeController: CoreController? = null
     @Volatile private var healthPass: String = ""
-    fun newHealthPass(): String {
+    /** Mint WITHOUT activating (bug 24): building a
+     *  startIntent while a live core runs used to rotate
+     *  the pass, breaking the live core's health auth.
+     *  The pass rides the intent extra and is activated
+     *  only when that core actually starts. */
+    fun mintHealthPass(): String {
         val chars = "abcdefghjkmnpqrstuvwxyz23456789"
         val rnd = java.security.SecureRandom()
-        healthPass = (1..16).map {
+        return (1..16).map {
             chars[rnd.nextInt(chars.length)]
         }.joinToString("")
-        return healthPass
     }
+    fun activateHealthPass(pass: String) {
+        if (pass.isNotBlank()) healthPass = pass
+    }
+    internal fun healthPassForTest(): String = healthPass
 
     /** Outcome of one health probe, with the exact stage
      *  that failed. Live A17 2026-12-23: MASQUE:4443 and a

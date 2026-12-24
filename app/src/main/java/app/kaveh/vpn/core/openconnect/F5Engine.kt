@@ -87,6 +87,19 @@ class F5Engine(
         private const val MAX_REDIRECTS = 6
         private const val ECHO_IDLE_MS = 20_000L
         private const val DEAD_RX_MS = 75_000L
+
+        /** Echo interval from the server idle timeout
+         *  (bug 20): idle_session_timeout was parsed and
+         *  ignored; a 30s idle gateway killed the tunnel
+         *  between 20s echoes. Echo at idle/3, capped
+         *  1s..20s. Pure, tested. */
+        internal fun echoIntervalMs(
+                idleTimeoutSec: Int?): Long {
+            val idle = idleTimeoutSec?.takeIf { it > 0 }
+                ?: return ECHO_IDLE_MS
+            return (idle * 1000L / 3)
+                .coerceIn(1_000L, ECHO_IDLE_MS)
+        }
     }
 
     private val closeOnce = AtomicBoolean(false)
@@ -248,7 +261,8 @@ class F5Engine(
             } catch (_: SocketTimeoutException) {
                 val now = System.currentTimeMillis()
                 session.tick(now)
-                if (now - lastTx >= ECHO_IDLE_MS) {
+                if (now - lastTx >= echoIntervalMs(
+                        xmlConfig?.idleSessionTimeoutSec)) {
                     try { session.sendEchoRequest(); lastTx = now }
                     catch (_: Exception) {}
                 }

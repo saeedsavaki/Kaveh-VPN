@@ -328,6 +328,7 @@ object ConfigParser {
         // SCY=, HopInterval=, UserName=).
         "net", "tls", "aid", "scy", "hopInterval", "username",
         "detour", "dialerProxy", "socksVersion", "maxEarlyData",
+        "disable_sni", "disableSni",
         "earlyDataHeaderName"
     ).associateBy { it.lowercase() }
 
@@ -560,10 +561,14 @@ object ConfigParser {
     // Internal bookkeeping params must never be injectable
     // from a link query (a crafted link could fake a fresh
     // ping, hide itself, or plant headers).
+    // detour/dialerProxy deliberately NOT reserved
+    // (bug 23): dropping them from a link query dialed
+    // direct past the intended hop. Keeping them is
+    // fail-closed — the builder rejects in Persian.
     private val RESERVED_PARAMS = setOf(
         "test_error", "last_tested_ms", "originalhost",
         "unsupportedreasonfa", "headersjson", "pingms",
-        "ping_ms", "test_kind", "detour", "dialerproxy")
+        "ping_ms", "test_kind")
 
     /** Marker structuredConfig puts in the synthetic raw
      *  when the real params are unsupported/detour: the raw
@@ -999,6 +1004,8 @@ object ConfigParser {
         val queryParts = params.entries
             .filter { it.value.isNotBlank() &&
                 it.key.lowercase() !in RESERVED_PARAMS &&
+                it.key.lowercase() !in setOf(
+                    "detour", "dialerproxy") &&
                 it.key !in setOf("userinfo", "id", "password",
                     "username", "method") }
             .map {
@@ -1146,6 +1153,18 @@ object ConfigParser {
                 .takeIf { it.isNotBlank() }
                 ?.let { params["unsupportedReasonFa"] =
                     "گواهی سفارشی این کانفیگ رو کاوه نمی‌تونه اعمال کنه؛ وصل نمی‌شه." }
+            // Bug 31: certificate_path/key_path dropped.
+            if (scalarString(tls["certificate_path"])
+                    .isNotBlank() ||
+                scalarString(tls["key_path"]).isNotBlank() ||
+                scalarString(tls["key"]).isNotBlank())
+                params["unsupportedReasonFa"] =
+                    "گواهی/کلید فایلی (certificate_path) " +
+                    "این کانفیگ رو کاوه نمی‌تونه اعمال " +
+                    "کنه؛ وصل نمی‌شه."
+            if (boolString(scalarString(
+                    tls["disable_sni"])))
+                params["disable_sni"] = "1"
             if (realityOn) {
                 scalarString(reality!!["public_key"])
                     .takeIf { it.isNotBlank() }
@@ -1238,8 +1257,15 @@ object ConfigParser {
 
         if (type == "wireguard") {
             // Endpoint shape (peers[]) and legacy outbound shape.
-            val peer = (o["peers"] as? List<*>)
-                ?.firstOrNull() as? Map<String, Any?>
+            val peerList = (o["peers"] as? List<*>)
+                .orEmpty()
+            if (peerList.size > 1)
+                params["parseWarningFa"] =
+                    "این کانفیگ WireGuard چند peer داره؛ " +
+                    "کاوه فقط اولی رو می‌شناسه و شبکه‌های " +
+                    "بقیه peerها از تونل رد نمی‌شن"
+            val peer = peerList
+                .firstOrNull() as? Map<String, Any?>
             val host = peer?.let { scalarString(it["address"]) }
                 ?.takeIf { it.isNotBlank() } ?: f("server")
             val port = peer?.let {
@@ -1685,6 +1711,14 @@ object ConfigParser {
                 "amnezia-wg-option روی این نوع کانفیگ Clash پشتیبانی نمی‌شه؛ وصل نمی‌شه."
         f("encryption").takeIf { it.isNotBlank() }
             ?.let { params["encryption"] = it }
+        if (f("certificate-path", "certificate_path",
+                "ca", "cert", "key-path").isNotBlank() &&
+            params["unsupportedReasonFa"] == null)
+            params["unsupportedReasonFa"] =
+                "گواهی فایلی این کانفیگ رو کاوه نمی‌تونه " +
+                "اعمال کنه؛ وصل نمی‌شه."
+        if (boolString(f("disable-sni", "disable_sni")))
+            params["disable_sni"] = "1"
         // ech-opts: enable + config-list (flattened keys).
         if (boolString(f("enable")) &&
             f("config-list", "config").isNotBlank())
@@ -1969,6 +2003,7 @@ object ConfigParser {
             ServerConfig? {
         var section = ""
         var peerSeen = false
+        var peerCount = 0
         var name = ""
         val iface = mutableMapOf<String, String>()
         val peer = mutableMapOf<String, String>()
@@ -1995,7 +2030,8 @@ object ConfigParser {
                 section = when {
                     sec == "interface" -> "interface"
                     sec == "peer" && !peerSeen -> {
-                        peerSeen = true; "peer" }
+                        peerSeen = true; peerCount++; "peer" }
+                    sec == "peer" -> { peerCount++; "skip" }
                     else -> "skip"
                 }
                 continue
@@ -2047,6 +2083,10 @@ object ConfigParser {
             "mtu" to iface["mtu"].orEmpty(),
             "persistentKeepalive" to
                 peer["persistentkeepalive"].orEmpty())
+        if (peerCount > 1) params["parseWarningFa"] =
+            "این کانفیگ WireGuard چند peer داره؛ کاوه " +
+            "فقط اولی رو می‌شناسه و شبکه‌های بقیه " +
+            "peerها از تونل رد نمی‌شن"
         // Reserved (WARP client-id bytes) may sit in either
         // section; it used to be dropped from .conf imports.
         (peer["reserved"] ?: iface["reserved"])

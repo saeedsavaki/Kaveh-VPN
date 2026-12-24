@@ -2353,9 +2353,15 @@ class L2tpClient(
             return saOk && natT
         }
 
+        /** Default IKE SA lifetime when the responder
+         *  omits it (bug 19): 8h, the common gateway
+         *  default; assuming infinite left a dead SA. */
+        internal const val DEFAULT_IKE_LIFETIME_SEC = 28800
+
         internal fun ikeExpiryDelayMs(lifetimeSec: Int?,
                 establishedMs: Long, nowMs: Long): Long? {
-            val life = lifetimeSec ?: return null
+            val life = lifetimeSec
+                ?: DEFAULT_IKE_LIFETIME_SEC
             if (establishedMs <= 0L) return null
             val effSec = life.coerceAtLeast(120).toLong()
             val marginSec = minOf(60L, effSec / 10)

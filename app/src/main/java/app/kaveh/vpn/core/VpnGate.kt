@@ -320,7 +320,7 @@ object VpnGate {
      * from CSV, split by its proto line into UDP/TCP tabs.
      */
     fun configsFor(rows: List<Row>, tab: String,
-                   limit: Int = 50,
+                   limit: Int = 100,
                    sort: Sort = Sort.PING): List<ServerConfig> {
         // Japan only (Saeid 2026-12-22: other countries
         // are not good).

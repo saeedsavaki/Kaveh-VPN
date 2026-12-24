@@ -245,9 +245,12 @@ object OpenVpnProfile {
         // pull-filter ignore/reject redirect-gateway is
         // the profile's split intent too: appending our
         // own redirect-gateway would defeat it.
-        val pullRejectsRedirect = Regex(
-            "(?im)^\\s*-{0,2}pull-filter\\s+(ignore|reject)\\s+\"?redirect-gateway")
-            .containsMatchIn(withCa)
+        val pullFilters = app.kaveh.vpn.core.openvpn
+            .TunnelixOvpnProfile.pullFiltersOf(withCa)
+        val pullRejectsRedirect = app.kaveh.vpn.core
+            .openvpn.TunnelixOvpnProfile.pullFilterDecision(
+                pullFilters,
+                "redirect-gateway def1 ipv6") != "accept"
         var withRoutes = if (pullRejectsRedirect ||
             Regex("(?im)^\\s*-{0,2}(redirect-gateway|route-nopull)\\b")
                 .containsMatchIn(withCa)) withCa
@@ -281,8 +284,9 @@ object OpenVpnProfile {
         // its own; pushed DNS still wins at runtime.
         if (!Regex("(?im)^\\s*-{0,2}dhcp-option\\s+DNS\\b")
                 .containsMatchIn(withRoutes) &&
-            !Regex("(?im)^\\s*-{0,2}pull-filter\\s+(ignore|reject)\\s+\"?dhcp-option")
-                .containsMatchIn(withRoutes))
+            app.kaveh.vpn.core.openvpn.TunnelixOvpnProfile
+                .pullFilterDecision(pullFilters,
+                    "dhcp-option DNS 1.1.1.1") == "accept")
             withRoutes = withRoutes.trimEnd() +
                 "\ndhcp-option DNS 1.1.1.1\n" +
                 "dhcp-option DNS 8.8.8.8\n"

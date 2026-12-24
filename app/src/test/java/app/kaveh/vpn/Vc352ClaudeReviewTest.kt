@@ -39,7 +39,9 @@ class Vc352ClaudeReviewTest {
         assertTrue(L2tpClient.ikeExpiryDelayMs(
             3600, t0, t0 + 3600_000L)!! < 0)
         // No lifetime said -> null.
-        assertNull(L2tpClient.ikeExpiryDelayMs(null, t0, t0))
+        // vc362 bug 19: absent lifetime defaults to 8h.
+        assertEquals((28800L - 60) * 1000,
+            L2tpClient.ikeExpiryDelayMs(null, t0, t0))
         assertNull(L2tpClient.ikeExpiryDelayMs(3600, 0, t0))
         // Bogus tiny lifetime floored to 120s, margin 12s.
         assertEquals(108_000L, L2tpClient.ikeExpiryDelayMs(

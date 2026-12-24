@@ -1530,7 +1530,12 @@ class TunnelixOpenVpnClient(
                     "ifconfig-ipv6" -> ip6 = a.getOrNull(1)
                     "topology" -> topology = a.getOrNull(1) ?: topology
                     "route-gateway" -> gw = a.getOrNull(1)
-                    "dhcp-option" -> when (a.getOrNull(1)?.uppercase()) {
+                    // route-nopull: pushed dhcp-option is
+                    // ignored too (bug 16); profile DNS
+                    // still applies below.
+                    "dhcp-option" -> if (profile.routeNopull)
+                        log.w("OpenVPN: route-nopull, pushed dhcp-option ignored")
+                    else when (a.getOrNull(1)?.uppercase()) {
                         "DNS", "DNS6" -> if (a.size > 2) {
                             if (isIpLiteral(a[2])) dns += a[2]
                             else log.w("OpenVPN: pushed DNS '${a[2]}' is not an IP literal – ignored")

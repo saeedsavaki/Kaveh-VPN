@@ -83,10 +83,11 @@ class AutoConnectBootWorker(context: Context,
             val nm = applicationContext.getSystemService(
                 NotificationManager::class.java)
             nm?.createNotificationChannel(NotificationChannel(
-                "kaveh_vpn", "Kaveh VPN",
-                NotificationManager.IMPORTANCE_DEFAULT))
-            nm?.notify(3, Notification.Builder(
-                applicationContext, "kaveh_vpn")
+                "kaveh_alerts", "Kaveh alerts",
+                NotificationManager.IMPORTANCE_HIGH))
+            // Id 4: 3 is the service ALERT id (bug 5).
+            nm?.notify(4, Notification.Builder(
+                applicationContext, "kaveh_alerts")
                 .setContentTitle("Kaveh")
                 .setContentText(text)
                 .setStyle(Notification.BigTextStyle()

@@ -241,8 +241,9 @@ class VpnGateOfflineTest {
         val l2tp = VpnGate.configsFor(rows, "L2TP")
         val udp = VpnGate.configsFor(rows, "OpenVPN UDP")
         val tcp = VpnGate.configsFor(rows, "OpenVPN TCP")
-        assertEquals(50, sstp.size)
-        assertEquals(50, l2tp.size)
+        // vc362: cap raised 50 -> 100 (snapshot bound).
+        assertEquals(51, sstp.size)
+        assertEquals(51, l2tp.size)
         assertEquals(9, udp.size)  // Japan only (Saeid)
         assertEquals(42, tcp.size)  // Japan only (Saeid)
         assertTrue(sstp.all { it.protocol == Protocol.SSTP &&

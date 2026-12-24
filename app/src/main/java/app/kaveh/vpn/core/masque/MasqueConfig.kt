@@ -389,6 +389,13 @@ data class MasqueConfig(
                         "MASQUE: vhttp نامعتبره: ${q["vhttp"]}")
                 },
                 sni = q["sni"]?.takeIf { it.isNotBlank() },
+            // Bug 31: dns= was dropped.
+            dns = q["dns"]?.split(',', ';', ' ')
+                ?.map { it.trim() }
+                ?.filter { it.isNotEmpty() }
+                ?.takeIf { it.isNotEmpty() }
+                ?: listOf("1.1.1.1",
+                    "2606:4700:4700::1111"),
                 disableSni = q["disable_sni"] in
                     setOf("1", "true", "yes"),
                 mtu = q["mtu"]?.toIntOrNull() ?: 1280,

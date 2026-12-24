@@ -471,21 +471,42 @@ object ShakeSwitch {
     /** Pure detector: feed (timestampMs, gForce, screenOn) samples. */
     class Detector(private val thresholdG: Float = STRONG_SHAKE_G) {
         private var firstShakeAt: Long? = null
+        private var dipStartMs: Long? = null
         private var dipped = false
+        private var refractoryUntilMs = 0L
         /** Returns true exactly when second strong shake lands.
-         *  Requires a dip below threshold between shakes, so one
-         *  long shake (many strong samples) cannot count as two. */
+         *  Bug 11: one LONG shake oscillates above/below
+         *  threshold many times and counted as two. Now the
+         *  dip must be a sustained quiet (>=150ms below
+         *  threshold) and after firing a 1s refractory
+         *  swallows the tail of the same motion. */
         fun onSample(nowMs: Long, gForce: Float, screenOn: Boolean): Boolean {
             if (!screenOn) return false
-            if (gForce < thresholdG) {
-                if (firstShakeAt != null) dipped = true
+            if (nowMs < refractoryUntilMs) {
+                if (gForce < thresholdG) {
+                    if (dipStartMs == null) dipStartMs = nowMs
+                } else dipStartMs = null
                 return false
             }
+            if (gForce < thresholdG) {
+                if (firstShakeAt != null) {
+                    if (dipStartMs == null) dipStartMs = nowMs
+                    if (nowMs - dipStartMs!! >= 150) dipped = true
+                }
+                return false
+            }
+            // Quiet duration counts up to this strong
+            // sample too (sparse sensor samples).
+            if (dipStartMs != null &&
+                nowMs - dipStartMs!! >= 150) dipped = true
+            dipStartMs = null
             val first = firstShakeAt
             return if (first != null && dipped &&
                 nowMs - first <= SHAKE_WINDOW_MS &&
                 nowMs - first > 250) {
-                firstShakeAt = null; dipped = false; true
+                firstShakeAt = null; dipped = false
+                refractoryUntilMs = nowMs + 1_000
+                true
             } else if (first == null ||
                 nowMs - first > SHAKE_WINDOW_MS) {
                 firstShakeAt = nowMs; dipped = false; false
@@ -554,6 +575,20 @@ object RankingMerge {
         Protocol.SHADOWSOCKS, Protocol.HYSTERIA2)
 
     fun isXrayFamily(p: Protocol): Boolean = p in XRAY_FAMILY
+
+    /** Dial-identity equality (bug 32): a ranking
+     *  result measured with old credentials must not
+     *  land on a rotated config. Test fields excluded. */
+    fun dialIdentitySame(a: ServerConfig,
+                         b: ServerConfig): Boolean {
+        if (a.protocol != b.protocol || a.host != b.host ||
+            a.port != b.port) return false
+        val ignore = setOf("test_error", "last_tested_ms",
+            "pingms", "ping_ms")
+        fun norm(c: ServerConfig) = c.params
+            .filterKeys { it.lowercase() !in ignore }
+        return norm(a) == norm(b)
+    }
 
     fun merge(cfg: ServerConfig, r: HandshakeResult,
               nowMs: Long = System.currentTimeMillis()):
