@@ -75,7 +75,8 @@
 فایل‌های بزرگ تو ریپو نیستن. قبل از بیلد اینا رو بذار سر جاشون:
 
 - هسته‌ی Xray: فایل `libv2ray.aar` تو پوشه‌ی `app/libs/`
-- فایل‌های geo: نسخه‌ی کامل `geoip.dat` و `geosite.dat` از FDeghy تو پوشه‌ی `app/src/main/assets/` هستن و داخل APK فشرده (deflate) می‌شن.
+- فایل‌های geo: نسخه‌ی کامل `geoip.dat` و `geosite.dat` از FDeghy رو دانلود کن و تو پوشه‌ی `app/src/main/assets/` بذار؛ داخل APK فشرده (deflate) می‌شن. بدون اینا تست‌های geo اسکیپ می‌شن.
+- کاتالوگ آفلاین پروایدرها (`provider-catalog.bin`) و اسنپ‌شات VPN Gate (`vpngate-snapshot.bin`) توی خود ریپو هستن (`app/src/main/assets/`) و نباید پاک بشن؛ بدون کاتالوگ، ایمپورت آفلاین اکانت پروایدرها خالیه.
 
 ## لایسنس
 

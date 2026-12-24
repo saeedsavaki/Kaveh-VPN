@@ -569,10 +569,14 @@ object XrayConfigBuilder {
         // proxy BEFORE geo/private-direct, so strict
         // resolver traffic cannot leak direct or ride
         // the LAN-direct rule to a local resolver.
-        if (dnsInboundTags != null &&
-            "tun" in dnsInboundTags)
+        // Same inbound scope as port 53: tun-only left
+        // proxyMode/sharing SOCKS DoT to fall into the
+        // direct tail (DNS leak).
+        if (dnsInboundTags != null)
             rules += "{\"type\": \"field\", " +
-                "\"inboundTag\": [\"tun\"], " +
+                "\"inboundTag\": [" +
+                dnsInboundTags.joinToString(", ") {
+                    "\"$it\"" } + "], " +
                 "\"network\": \"tcp\", " +
                 "\"port\": \"853\", " +
                 "\"outboundTag\": \"proxy\"}"
@@ -739,6 +743,32 @@ object XrayConfigBuilder {
             "xhttp", "grpc", "kcp", "quic", "hysteria")
     }
 
+    internal fun ipv6InCidr(ip: String,
+            cidr: String): Boolean {
+        val parts = cidr.split('/')
+        if (parts.size != 2 || ':' !in parts[0])
+            return false
+        val prefix = parts[1].toIntOrNull() ?: return false
+        if (prefix !in 0..128) return false
+        fun bytes(a: String): ByteArray? = try {
+            val b = java.net.InetAddress.getByName(a)
+                .address
+            if (b.size == 16) b else null
+        } catch (e: Exception) { null }
+        val ipB = bytes(ip) ?: return false
+        val netB = bytes(parts[0]) ?: return false
+        var bits = prefix
+        for (i in 0 until 16) {
+            if (bits <= 0) break
+            val take = minOf(8, bits)
+            val mask = (0xff shl (8 - take)) and 0xff
+            if ((ipB[i].toInt() and mask) !=
+                (netB[i].toInt() and mask)) return false
+            bits -= take
+        }
+        return true
+    }
+
     /** Outbound the core DNS module's upstream queries ride.
      *  Split WG: a DNS upstream outside AllowedIPs cannot
      *  ride the peer (dropped there); split semantics send
@@ -755,8 +785,9 @@ object XrayConfigBuilder {
         val upstreams = wgDnsServers(config)
             .ifEmpty { DnsGroup.parse(dnsServer) }
         val anyOutside = upstreams.any { ip ->
-            ':' !in ip &&
-                wgSplit.none { ipv4InCidr(ip, it) } }
+            if (':' in ip)
+                wgSplit.none { ipv6InCidr(ip, it) }
+            else wgSplit.none { ipv4InCidr(ip, it) } }
         return if (anyOutside) "direct" else "proxy"
     }
 
@@ -878,7 +909,15 @@ object XrayConfigBuilder {
         // iran-off sent LAN into the proxy). Explicit
         // CIDRs, no geo dependency. WG-split proxy rule
         // above still wins for split-included ranges.
-        if (!proxyMode) rules +=
+        // Claude review vc372: full-tunnel WireGuard
+        // (AllowedIPs 0.0.0.0/0,::/0 or absent) promises
+        // private ranges to the peer — LAN behind the
+        // server must ride the tunnel, not leak direct
+        // to the local network. Iran-direct keeps its
+        // previous behaviour (explicit user choice).
+        val wgFull = config.protocol ==
+            Protocol.WIREGUARD && wgSplit == null
+        if (!proxyMode && (!wgFull || iranDirectEff)) rules +=
             "{\"type\": \"field\", \"inboundTag\": " +
             "[\"tun\"], \"ip\": [" +
             PRIVATE_CIDRS.joinToString(",") {

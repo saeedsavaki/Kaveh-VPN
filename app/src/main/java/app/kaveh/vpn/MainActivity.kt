@@ -1375,15 +1375,27 @@ fun KavehApp() {
             }
         }
     }
-    LaunchedEffect(Unit) {
-        VpnState.onSessionEnd = { configId, bytes, avgMbps ->
-            val updated = configsState.value.map {
-                if (it.matchesRef(configId))
-                    UsageStats.recordSession(it, bytes, avgMbps)
-                else it
+    DisposableEffect(Unit) {
+        val cb: (String, Long, Double) -> Unit =
+            { configId, bytes, avgMbps ->
+                val updated = configsState.value.map {
+                    if (it.matchesRef(configId))
+                        UsageStats.recordSession(
+                            it, bytes, avgMbps)
+                    else it
+                }
+                save(updated)
             }
-            save(updated)
+        VpnState.onSessionEnd = cb
+        onDispose {
+            // Dead composition must not keep receiving
+            // session-end (usage save into a cancelled
+            // queue was silently lost).
+            if (VpnState.onSessionEnd === cb)
+                VpnState.onSessionEnd = null
         }
+    }
+    LaunchedEffect(Unit) {
         RankingWorker.schedule(context,
             prefs.getBoolean("auto_ranking", false))
         // Auto-connect watcher: restart on launch when the
@@ -2317,7 +2329,11 @@ fun KavehApp() {
                 deadIds = deadIds - cfg.key
             if (!r.infraError) {
                 save(configs.map {
-                    if (it.key == cfg.key)
+                    // Credentials rotated mid-test: the
+                    // verdict belongs to the old dial
+                    // identity, not the new config.
+                    if (it.key == cfg.key &&
+                        RankingMerge.dialIdentitySame(it, cfg))
                         TestResultMerge.apply(it, r) else it })
                 if (r.ok) recordHistoryBatch(listOf(
                     TestResultMerge.apply(cfg, r)))
@@ -2391,14 +2407,23 @@ fun KavehApp() {
             val discarded = java.util.concurrent.atomic
                 .AtomicBoolean(false)
             val sweepStartMs = System.currentTimeMillis()
+            val testedSnap =
+                java.util.concurrent.ConcurrentHashMap<
+                    String, ServerConfig>()
             fun mergeCurrent(list: List<ServerConfig>) =
-                list.map { cfg -> results[cfg.key]?.let {
-                    TestResultMerge.apply(cfg, it) } ?: cfg }
+                list.map { cfg -> results[cfg.key]?.let { r ->
+                    val snap = testedSnap[cfg.key]
+                    if (snap != null &&
+                        RankingMerge.dialIdentitySame(
+                            cfg, snap))
+                        TestResultMerge.apply(cfg, r)
+                    else cfg } ?: cfg }
             suspend fun recordResult(cfg: ServerConfig,
                                      r: HandshakeResult) {
                 if (discarded.get() ||
                     generation != testGeneration) return
                 results[cfg.key] = r
+                testedSnap[cfg.key] = cfg
                 if (r.infraError) infraIds += cfg.key
                 val n = testedCount.incrementAndGet()
                 if (r.ok) {

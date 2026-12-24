@@ -168,8 +168,21 @@ class TunnelixOvpnProfile(
             fun routeEntry(host: String?, mask: String?, v6: Boolean): String? {
                 if (host == null) return null
                 if (host.contains('/')) return host
-                val p = if (v6) (mask?.toIntOrNull()?.takeIf { it in 0..128 } ?: 128)
-                    else (prefixOf(mask) ?: 32)
+                // Invalid mask must fail clean: defaulting
+                // to /32 leaked the rest of the intended
+                // network direct in a split profile.
+                val p = if (v6) {
+                    if (mask == null) 128
+                    else mask.toIntOrNull()
+                        ?.takeIf { it in 0..128 }
+                        ?: throw IllegalArgumentException(
+                            "Invalid route-ipv6 mask '$mask'")
+                } else {
+                    if (mask == null) 32
+                    else prefixOf(mask)
+                        ?: throw IllegalArgumentException(
+                            "Invalid route mask '$mask'")
+                }
                 return "$host/$p"
             }
             fun protoTcp(p: String): Boolean = when {
@@ -253,6 +266,11 @@ class TunnelixOvpnProfile(
                         if (a.any { it == "block-local" }) warnings += "'redirect-gateway block-local' is ignored"
                     }
                     "route-nopull" -> routeNopull = true
+                    "keepalive" -> {
+                        pingSec = v?.toIntOrNull()
+                        pingRestartSec =
+                            a.getOrNull(2)?.toIntOrNull()
+                    }
                     "ping" -> pingSec = v?.toIntOrNull()
                     "ping-restart" -> pingRestartSec = v?.toIntOrNull()
                     "reneg-sec" -> renegSec = v?.toIntOrNull()

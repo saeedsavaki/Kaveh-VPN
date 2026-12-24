@@ -39,7 +39,6 @@ import app.kaveh.vpn.core.openconnect.OcEngine
 import app.kaveh.vpn.core.openconnect.OcEngines
 import app.kaveh.vpn.core.openconnect.OcIpConfig
 import java.io.File
-import java.io.FileInputStream
 
 /**
  * Kill-switch hold decision, ONE rule for every failure path
@@ -1655,7 +1654,10 @@ class KavehVpnService : VpnService() {
                 val (fd, seq) = synchronized(tunLock) {
                     tunFd to tunInstallSeq }
                 if (fd == null) break
-                val input = FileInputStream(fd.fileDescriptor)
+                // Os.read directly: a FileInputStream over
+                // the TUN fd is never closed here, and its
+                // cleaner/finalizer could later close the
+                // fd NUMBER after reuse by a new TUN.
                 // Android VpnService TUN fd is NON-BLOCKING:
                 // read() returns 0 when the queue is empty
                 // (ToyVpn pattern). The old `n <= 0 break`
@@ -1701,7 +1703,9 @@ class KavehVpnService : VpnService() {
                         while (running && gen == generation &&
                                 seq == tunInstallSeq) {
                             val n = try {
-                                input.read(buf)
+                                android.system.Os.read(
+                                    fd.fileDescriptor, buf,
+                                    0, buf.size)
                             } catch (e: Exception) {
                                 // EAGAIN = queue drained.
                                 if (seq == tunInstallSeq &&
@@ -1942,8 +1946,7 @@ class KavehVpnService : VpnService() {
                     },
                 )
                 client = c
-                if (gen != generation) { c.close(); return@Thread }
-                sstp = c
+                if (!installEngine(gen, c) { sstp = it }) { c.close(); return@Thread }
                 c.connect()
                 if (gen != generation) { c.close(); return@Thread }
                 startTunPump(gen) { pkt ->
@@ -2025,8 +2028,7 @@ class KavehVpnService : VpnService() {
                     },
                 )
                 client = c
-                if (gen != generation) { c.close(); return@Thread }
-                l2tp = c
+                if (!installEngine(gen, c) { l2tp = it }) { c.close(); return@Thread }
                 c.connect()
                 if (gen != generation) { c.close(); return@Thread }
                 startTunPump(gen) { pkt ->
@@ -2143,8 +2145,7 @@ class KavehVpnService : VpnService() {
                     },
                 )
                 client = c
-                if (gen != generation) { c.close(); return@Thread }
-                amnezia = c
+                if (!installEngine(gen, c) { amnezia = it }) { c.close(); return@Thread }
                 c.connect()
                 if (gen != generation) { c.close(); return@Thread }
                 startTunPump(gen) { pkt -> c.sendIpPacket(pkt) }
@@ -2316,8 +2317,7 @@ class KavehVpnService : VpnService() {
                     },
                 )
                 client = c
-                if (gen != generation) { c.disconnect(); return@Thread }
-                openVpn = c
+                if (!installEngine(gen, c) { openVpn = it }) { c.disconnect(); return@Thread }
                 c.packetSink = { buf, off, len ->
                     writeToTun(gen, buf.copyOfRange(off, off + len)) }
                 c.onClosed = { reason, _ ->
@@ -2460,10 +2460,10 @@ class KavehVpnService : VpnService() {
                 val c = OcEngines.create(ocProtocol, host,
                     port, creds, cb)
                 engine = c
-                if (gen != generation) {
+                if (!installEngine(gen, c) {
+                        openConnect = it }) {
                     c.close(); return@Thread
                 }
-                openConnect = c
                 c.connect()
                 if (gen != generation) {
                     c.close(); return@Thread
@@ -2615,6 +2615,18 @@ class KavehVpnService : VpnService() {
         VpnState.onSessionEnd?.invoke(
             sessionConfigId!!, bytes, avgMbps)
     }
+
+    /** Atomic engine install vs stopTunnel/switch
+     *  (both @Synchronized): a stale engine thread must
+     *  not assign its field after teardown saw null, or
+     *  overwrite a newer same-protocol engine and leave
+     *  it unreachable (zombie tunnel after disconnect). */
+    private fun <T> installEngine(gen: Int, c: T,
+            set: (T) -> Unit): Boolean =
+        synchronized(this) {
+            if (gen != generation) false
+            else { set(c); true }
+        }
 
     private fun closeEnginesLocked() {
         try { controller?.stopLoop() } catch (e: Exception) { }
@@ -2862,7 +2874,9 @@ class KavehVpnService : VpnService() {
     private fun drainTunLocked(gen: Int) {
         val fd = synchronized(tunLock) { tunFd } ?: return
         Thread {
-            val input = FileInputStream(fd.fileDescriptor)
+            // Os.read directly (see startTunPump: no
+            // FileInputStream finalizer closing a reused
+            // fd number).
             val buf = ByteArray(32767)
             // Same non-blocking TUN: 0 = empty queue, not
             // EOF. Breaking here stopped draining and let
@@ -2883,7 +2897,9 @@ class KavehVpnService : VpnService() {
                     if (TunPumpPolicy.isReplacedOrDead(
                             waitFor.revents.toInt())) break
                     val n = try {
-                        input.read(buf)
+                        android.system.Os.read(
+                            fd.fileDescriptor, buf,
+                            0, buf.size)
                     } catch (e: Exception) {
                         if (killSwitchHeld &&
                             gen == generation &&
@@ -3126,6 +3142,7 @@ class KavehVpnService : VpnService() {
         // 2 was AutoConnectService's foreground id: alerts
         // overwrote it (Claude 2026-12-24). 3 is unused.
         private const val ALERT_NOTIF_ID = 3
+        private val sharingPwLock = Any()
 
         /**
          * Background-safe service start: startForegroundService
@@ -3289,15 +3306,29 @@ class KavehVpnService : VpnService() {
         /** LAN sharing proxy password: generated once, shown
          *  in Settings. Never empty while sharing is on. */
         fun sharingPassword(
-            prefs: android.content.SharedPreferences): String {
+            prefs: android.content.SharedPreferences): String =
+            // Concurrent first calls (startIntent IO +
+            // Settings composition) generated different
+            // passwords; stored was last apply(), shown
+            // could differ from the Xray JSON one.
+            synchronized(sharingPwLock) {
             // Encrypted at rest like every other secret
             // (was plaintext in prefs). Legacy plaintext
             // is migrated once and removed.
             val enc = prefs.getString(
                 "sharing_password_enc", null)
-            var pw = enc?.let {
+            val decrypted = enc?.let {
                 SecureConfigStore.decryptText(
-                    it, "sharing-password") } ?: ""
+                    it, "sharing-password") }
+            if (enc != null && decrypted == null) {
+                // Decrypt failure is not "missing": never
+                // silently overwrite (breaks paired LAN
+                // devices). Empty = sharing fails closed.
+                AppLog.add("رمز اشتراک‌گذاری خونده نشد؛" +
+                    " اشتراک‌گذاری بسته موند")
+                return@synchronized ""
+            }
+            var pw = decrypted ?: ""
             if (pw.length < 10) {
                 val legacy = prefs.getString(
                     "sharing_password", "") ?: ""
@@ -3316,8 +3347,8 @@ class KavehVpnService : VpnService() {
                     .remove("sharing_password")
                     .apply()
             }
-            return pw
-        }
+            pw
+            }
 
         /** Shared with the real-delay test so test and
          *  connect walk the same chain path. Multi-hop:

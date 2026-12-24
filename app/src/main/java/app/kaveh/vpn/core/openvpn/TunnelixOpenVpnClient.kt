@@ -529,6 +529,13 @@ class TunnelixOpenVpnClient(
 
         fun start() { engine.beginHandshake(); pump() }
         fun feed(b: ByteArray) {
+            // Unbounded netIn/plain = authenticated-server
+            // memory DoS (endless incomplete TLS record /
+            // control text without NUL).
+            if (netIn.position() + b.size > 256 * 1024 ||
+                plain.size() > 256 * 1024)
+                throw SSLException(
+                    "TLS control buffer too large")
             if (netIn.remaining() < b.size) {
                 val n = ByteBuffer.allocate(netIn.position() + b.size + engine.session.packetBufferSize)
                 netIn.flip(); n.put(netIn); netIn = n
@@ -1574,6 +1581,10 @@ class TunnelixOpenVpnClient(
                     }
                     "auth" -> a.getOrNull(1)?.uppercase()
                         ?.let { pushedAuth = it }
+                    "keepalive" -> {
+                        pingSec = a.getOrNull(1)?.toIntOrNull()?.let { if (it == 0) 0 else it.coerceIn(1, 120) } ?: pingSec
+                        pingRestartSec = a.getOrNull(2)?.toIntOrNull()?.let { if (it == 0) 0 else it.coerceIn(10, 600) } ?: pingRestartSec
+                    }
                     "ping" -> pingSec = a.getOrNull(1)?.toIntOrNull()?.let { if (it == 0) 0 else it.coerceIn(1, 120) } ?: pingSec
                     "ping-restart" -> pingRestartSec = a.getOrNull(1)?.toIntOrNull()?.let { if (it == 0) 0 else it.coerceIn(10, 600) } ?: pingRestartSec
                     "tun-mtu" -> tunMtu = a.getOrNull(1)?.toIntOrNull() ?: tunMtu

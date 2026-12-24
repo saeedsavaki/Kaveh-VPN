@@ -243,7 +243,10 @@ class TestConnectParityTest {
         val r = HandshakeTester.socks5Probe(cfg, 3000)
         server.close()
         assumeLoopbackWorks(r.detail)
-        assertTrue(r.ok)
+        // No username in config: auth-required is NOT
+        // alive (infraError), by design.
+        assertFalse(r.ok)
+        assertTrue(r.infraError)
         assertTrue(r.detail.contains("احراز هویت"))
     }
 
@@ -264,8 +267,14 @@ class TestConnectParityTest {
                     read += n
                 }
                 assertEquals(7, (req[0].toInt() and 0xff) shr 3)
-                val resp = ByteArray(22)
+                // Valid hard-reset reply (Claude patch):
+                // own session id, one ack (id 0) and the
+                // client's session id.
+                val resp = ByteArray(26)
                 resp[0] = (8 shl 3).toByte()
+                resp.fill(0x11, 1, 9)
+                resp[9] = 1
+                req.copyInto(resp, 14, 1, 9)
                 conn.outputStream.write(
                     byteArrayOf(0, resp.size.toByte()) + resp)
                 conn.outputStream.flush()
@@ -320,7 +329,9 @@ class TestConnectParityTest {
         val r = HandshakeTester.httpConnectProbe(cfg, 3000)
         server.close()
         assumeLoopbackWorks(r.detail)
-        assertTrue("http probe: ${r.detail}", r.ok)
+        // 407 without credentials in config: not alive.
+        assertFalse("http probe: ${r.detail}", r.ok)
+        assertTrue(r.infraError)
         assertTrue(r.detail.contains("احراز هویت"))
     }
 }

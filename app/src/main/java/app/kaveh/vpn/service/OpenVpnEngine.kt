@@ -21,8 +21,18 @@ object OpenVpnEngine {
     fun connect(context: Context, config: ServerConfig,
                 onState: (String) -> Unit) {
         try {
-            KavehVpnService.startServiceCompat(context,
-                KavehVpnService.startIntent(context, config))
+            val started = KavehVpnService
+                .startServiceCompat(context,
+                    KavehVpnService.startIntent(
+                        context, config))
+            if (!started) {
+                VpnState.setError(
+                    "OpenVPN شروع نشد: سیستم اجازه شروع" +
+                        " سرویس در پس‌زمینه نداد")
+                VpnState.setConnected(false)
+                onState("OpenVPN شروع نشد")
+                return
+            }
             onState("در حال اتصال OpenVPN…")
         } catch (e: Exception) {
             VpnState.setError("OpenVPN شروع نشد: " +

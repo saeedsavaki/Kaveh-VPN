@@ -304,7 +304,13 @@ object SecureConfigStore {
             runCatching { file.readText() }.getOrNull()
                 ?.let { decryptText(it,
                     SecureBox.CONFIGS_CONTEXT) } else null
+        // A KAVEHGZ1: prefix alone is not readable: a
+        // corrupt gzip/base64 payload must fall through
+        // to recovery, not no-op as "current readable".
         val currentReadable = currentPlain != null &&
+            runCatching {
+                ConfigStore.unpackFromStorage(currentPlain)
+            }.isSuccess &&
             !ConfigRecoveryPolicy.isCorruptPlain(
                 currentPlain) {
                 val r = ConfigStore

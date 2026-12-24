@@ -535,19 +535,47 @@ object ChainSelection {
 object ChainCodec {
     private const val PREFIX = "v1:"
 
-    fun encode(ids: List<String>): String {
-        require(ids.none { it.isBlank() || ',' in it ||
-            it.any { c -> c.isWhitespace() } }) {
-            "شناسه‌ی پرش زنجیره معتبر نیست." }
-        return if (ids.isEmpty()) "" else PREFIX + ids.joinToString(",")
+    // Total codec: ids can embed a manual username with
+    // comma/space (manual-...-user name,1) — the old
+    // require() crashed the chain toggle click. Escape
+    // %, comma and whitespace; decode reverses it.
+    private fun esc(id: String): String = buildString {
+        for (c in id) when {
+            c == '%' -> append("%25")
+            c == ',' -> append("%2C")
+            c.isWhitespace() -> append(
+                "%" + c.code.toString(16).uppercase()
+                    .padStart(2, '0'))
+            else -> append(c)
+        }
     }
+
+    private fun unesc(s: String): String {
+        if ('%' !in s) return s
+        val out = StringBuilder()
+        var i = 0
+        while (i < s.length) {
+            val hex = if (s[i] == '%' && i + 2 < s.length)
+                s.substring(i + 1, i + 3)
+                    .toIntOrNull(16) else null
+            if (hex != null) {
+                out.append(hex.toChar()); i += 3
+            } else { out.append(s[i]); i++ }
+        }
+        return out.toString()
+    }
+
+    fun encode(ids: List<String>): String =
+        if (ids.isEmpty()) ""
+        else PREFIX + ids.joinToString(",") { esc(it) }
 
     fun decode(raw: String?): List<String> {
         val s = raw?.trim().orEmpty()
         if (s.isEmpty()) return emptyList()
         if (!s.startsWith(PREFIX)) return listOf(s)
         return s.removePrefix(PREFIX).split(',')
-            .map { it.trim() }.filter { it.isNotEmpty() }
+            .map { unesc(it.trim()) }
+            .filter { it.isNotEmpty() }
     }
 }
 

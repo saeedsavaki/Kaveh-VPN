@@ -191,6 +191,7 @@ class QrScanActivity : Activity() {
                         // camera held open.
                         closeCamera(); return
                     }
+                    try {
                     st.setDefaultBufferSize(1280, 720)
                     val previewSurf = Surface(st)
                     synchronized(cameraLock) {
@@ -251,6 +252,12 @@ class QrScanActivity : Activity() {
                                     }
                             }
                         }, handler)
+                    } catch (e: Exception) {
+                        // Surface/session died under us
+                        // (pause race): cleanup, no crash
+                        // on the camera thread.
+                        closeCamera()
+                    }
                 }
                 override fun onDisconnected(device: CameraDevice) {
                     device.close()

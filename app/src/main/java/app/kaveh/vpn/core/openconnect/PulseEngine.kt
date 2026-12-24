@@ -90,6 +90,11 @@ class PulseEngine(
 
     private val writeLock = Any()
     private val pending = ArrayDeque<PulseWire.IftPacket>()
+    // Early DATA before END_OF_CONFIG: separate queue
+    // only runLoop drains. Sharing `pending` made
+    // readConfig remove+requeue it forever (busy loop,
+    // deadline never fired).
+    private val earlyData = ArrayDeque<PulseWire.IftPacket>()
     private val explicitClose = AtomicBoolean(false)
     private val byeSent = AtomicBoolean(false)
 
@@ -188,7 +193,7 @@ class PulseEngine(
             sock.soTimeout = 5_000
             while (!explicitClose.get() && !closed) {
                 val pkt = try {
-                    nextPacket()
+                    nextPacket(drainEarly = true)
                 } catch (e: SocketTimeoutException) {
                     // No known Pulse DPD upstream (unverified
                     // against a real server): warn once at
@@ -809,7 +814,8 @@ class PulseEngine(
                     }
                 }
                 pkt.vendorLow24 == PulseWire.VENDOR_JUNIPER && pkt.type == PulseWire.TYPE_DATA -> {
-                    if (pending.size < 256) pending.addLast(pkt)
+                    if (earlyData.size < 256)
+                        earlyData.addLast(pkt)
                 }
                 pkt.vendorLow24 == PulseWire.VENDOR_JUNIPER && pkt.type == PulseWire.TYPE_LICENCE -> Unit
                 pkt.vendorLow24 == PulseWire.VENDOR_JUNIPER && pkt.type == PulseWire.TYPE_BYE ->
@@ -845,8 +851,12 @@ class PulseEngine(
         }
     }
 
-    private fun nextPacket(): PulseWire.IftPacket {
+    private fun nextPacket(
+            drainEarly: Boolean = false):
+            PulseWire.IftPacket {
         if (pending.isNotEmpty()) return pending.removeFirst()
+        if (drainEarly && earlyData.isNotEmpty())
+            return earlyData.removeFirst()
         val reader = iftReader
             ?: throw OcException("Pulse: سوکت آماده نیست")
         // Stateful: a mid-frame timeout keeps partial bytes.

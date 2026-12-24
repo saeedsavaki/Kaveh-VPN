@@ -27,7 +27,12 @@ class GeoBundledTest {
             val f = File(base + name)
             if (f.exists()) return f.readBytes()
         }
-        error("asset not found: $name")
+        // Geo files are gitignored (large, FDeghy
+        // release): absent in a fresh clone = skipped,
+        // not red. README build section says where.
+        org.junit.Assume.assumeTrue(
+            "geo asset not in clone: $name", false)
+        error("unreachable")
     }
 
     /** Minimal protobuf field walk: (field, varintOrBytes). */

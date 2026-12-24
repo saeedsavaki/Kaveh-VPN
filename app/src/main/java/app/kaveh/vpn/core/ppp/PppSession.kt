@@ -166,7 +166,7 @@ class PppSession(
     }
 
     private val random = SecureRandom()
-    private val magic = random.nextInt()
+    private var magic = random.nextInt()
     private var nextId = 1
     @Volatile var closed = false; private set
     @Volatile var ipConfig: PppIpConfig? = null; private set
@@ -307,6 +307,7 @@ class PppSession(
     private var lastCcpRequestId = -1
     private var lastIpcpRequestId = -1
     private var chapChallengeId = -1
+    private var distinctChapChallenges = 0
     // Cache of the last CHAP challenge we answered and the
     // exact response payload sent. A retransmitted challenge
     // (our response was lost) gets the IDENTICAL response
@@ -872,8 +873,17 @@ class PppSession(
                         else -> nakTowardMsChapV2()
                     }
                 }
-                5 -> if (value.size != 4)
-                    reject += option(type, value)
+                5 -> when {
+                    value.size != 4 ->
+                        reject += option(type, value)
+                    // Loopback detection (RFC 1661): peer
+                    // magic == ours means our own request
+                    // came back; Nak with a fresh magic.
+                    value.contentEquals(u32(magic)) -> {
+                        magic = random.nextInt()
+                        nak += option(5, u32(magic))
+                    }
+                }
                 7, 8 -> if (value.isNotEmpty())
                     reject += option(type, value)
                 else -> reject += option(type, value)
@@ -1017,6 +1027,13 @@ class PppSession(
                     // server (hashing its 16) always rejects.
                     log("MS-CHAPv2 challenge with size " +
                         "$valueSize ignored")
+                    return
+                }
+                // Cap distinct challenges: unlimited fresh
+                // challenges harvest crackable responses.
+                if (++distinctChapChallenges > 3) {
+                    failAuth("سرور بارها چالش ورود فرستاد؛" +
+                        " اتصال متوقف شد")
                     return
                 }
                 authChallenge = challenge
@@ -1376,27 +1393,18 @@ class PppSession(
                 ccpDone = true
                 maybeStartIpcp()
             }
-            14 -> { // Reset-Request: peer receive state desynced
-                // Reset our SEND direction to the initial key
-                // schedule and Reset-Ack (RFC 1962). Without
-                // this a stateful MPPE desync dropped packets
-                // until the 256-packet rekey boundary.
-                if (mppeKeys != null && mppeSend != null) {
-                    mppeSend = MppeDirection(
-                        mppeKeys!!.initialSessionKey(
-                            true, mppeSendKeyBits),
-                        mppeSendKeyBits, mppeSendStateless)
-                }
+            14 -> { // Reset-Request (RFC 3078 8.2): flush
+                // our SEND direction — RC4 re-inits with
+                // the current session key on the next
+                // packet (A bit), count keeps advancing.
+                // Resetting to initial key/count replayed
+                // keystream and looped desync forever.
+                mppeSend?.flushForReset()
                 sendControl(PROTO_CCP, 15, id, data)
             }
-            15 -> { // Reset-Ack: peer reset its send state;
-                // reset our RECEIVE direction to match.
-                if (mppeKeys != null && mppeReceive != null) {
-                    mppeReceive = MppeDirection(
-                        mppeKeys!!.initialSessionKey(
-                            false, mppeReceiveKeyBits),
-                        mppeReceiveKeyBits, mppeReceiveStateless)
-                }
+            15 -> { // Reset-Ack: peer will flush its send
+                // direction; our receive side resyncs on
+                // the flushed packet itself. No reset.
             }
         }
     }

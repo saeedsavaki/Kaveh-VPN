@@ -2287,7 +2287,11 @@ object ConfigParser {
                 (!allowBareHttp || sorted.size > 1))
                 continue
             val cfg = parseLink(chunk, group) ?: continue
-            if (seen.add(cfg.raw)) out += cfg
+            // MASQUE configs carry raw="" (secrets stay out
+            // of raw): deduping by raw collapsed every
+            // masque link in a blob into the first one.
+            if (seen.add(cfg.raw.ifBlank { cfg.key }))
+                out += cfg
         }
         return out
     }

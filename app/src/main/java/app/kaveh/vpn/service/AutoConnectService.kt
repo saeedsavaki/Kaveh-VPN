@@ -82,9 +82,12 @@ class AutoConnectService : Service() {
             stopSelf(startId)
             return START_NOT_STICKY
         }
+        // Record newest startId even on duplicate start:
+        // otherwise loop exit stopSelf(oldId) is ignored
+        // by Android and the FGS lingers with no loop.
+        loopStartId = startId
         if (!running.compareAndSet(false, true))
             return START_STICKY
-        loopStartId = startId
         worker = thread(name = "kaveh-autoconnect",
             isDaemon = true) { loop() }
         return START_STICKY
@@ -202,6 +205,17 @@ class AutoConnectService : Service() {
             }
         }
         running.set(false)
+        // Toggled back on while this loop was exiting:
+        // the duplicate start was swallowed above, so
+        // restart the watcher instead of stopping.
+        val prefs2 = getSharedPreferences("kaveh",
+            MODE_PRIVATE)
+        if (prefs2.getBoolean("auto_connect_apps", false) &&
+            running.compareAndSet(false, true)) {
+            worker = thread(name = "kaveh-autoconnect",
+                isDaemon = true) { loop() }
+            return
+        }
         try { stopForeground(STOP_FOREGROUND_REMOVE) }
         catch (e: Exception) { }
         // Only stop if no newer start arrived (bug 3).

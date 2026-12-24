@@ -44,6 +44,13 @@ class NcEngine(
         const val PKT_COMPRESSED = 0x08
         const val PKT_TERMINATE = 0x09
 
+        internal fun reauthFailMessage(
+            base: String, hasOtp: Boolean): String =
+            if (hasOtp) base +
+                " کد یکبارمصرف قبلی سوخته؛ برای اتصال" +
+                " دوباره کد تازه وارد کن."
+            else base
+
         /** STF frame: 'S','T','F',1,len16,type,0,payload. */
         internal fun stfFrame(type: Int, payload: ByteArray): ByteArray {
             if (payload.size > 0xffff) return ByteArray(0) // drop, never truncate length
@@ -183,6 +190,11 @@ class NcEngine(
     )
 
     @Volatile private var http: OcHttpConnection? = null
+    // True only between CONNECT 200 and death/close.
+    // TUN pump keeps running during reauth/reconnect;
+    // without this gate sendIpPacket wrote STF frames
+    // into the fresh auth HTTP stream, corrupting it.
+    @Volatile private var tunnelUp = false
     @Volatile private var dtls: OcDtlsClient? = null
     @Volatile private var params: TunnelParams? = null
     @Volatile private var cookie: String? = null
@@ -283,6 +295,7 @@ class NcEngine(
         val reconnectTimes = ArrayDeque<Long>()
         while (!closed) {
             val death = cstpLoop()
+            tunnelUp = false
             if (closed || death == null) return
             if (death == Death.SERVER) {
                 closeInternal(sendDisconnect = false)
@@ -300,6 +313,14 @@ class NcEngine(
                     synchronized(stateLock) { dtlsGen++ }
                     dtls?.close(sendCloseNotify = false)
                     dtls = null
+                    // Claude review vc372: release the old
+                    // session before re-auth, else a
+                    // single-session gateway may reject the
+                    // new login / keep the licence occupied.
+                    runCatching {
+                        sendCstp(PKT_DISCONNECT,
+                            byteArrayOf(0xb0.toByte()))
+                    }
                     http?.close(); http = null
                     if (closed) return
                     val gen = beginAttempt(authOnly = false)
@@ -313,8 +334,12 @@ class NcEngine(
                     startDtlsAsync()
                     continue
                 } catch (e: OcAuthException) {
-                    notifyClosedOnce(
-                        e.message ?: OcMsg.AUTH_FAIL)
+                    // A burned OTP cannot re-auth: say a
+                    // fresh code is needed, not just
+                    // "auth failed".
+                    notifyClosedOnce(reauthFailMessage(
+                        e.message ?: OcMsg.AUTH_FAIL,
+                        creds.otp.isNotBlank()))
                     return
                 } catch (e: Exception) {
                     if (closed) return
@@ -369,7 +394,7 @@ class NcEngine(
     }
 
     override fun sendIpPacket(packet: ByteArray) {
-        if (closed || packet.size > 0xffff ||
+        if (closed || !tunnelUp || packet.size > 0xffff ||
             OcUtil.ipVersion(packet) == 0) return
         lastDataMs = System.currentTimeMillis()
         val d = dtls
@@ -395,6 +420,7 @@ class NcEngine(
     }
 
     private fun closeInternal(sendDisconnect: Boolean) {
+        tunnelUp = false
         if (sendDisconnect) {
             try {
                 sendCstp(PKT_DISCONNECT, byteArrayOf(0xb0.toByte()))
@@ -804,6 +830,7 @@ class NcEngine(
         } catch (e: Throwable) {
             throw IpConfigRejected(e)
         }
+        tunnelUp = true
     }
 
     private enum class Death { IO, DPD, SERVER, REAUTH }

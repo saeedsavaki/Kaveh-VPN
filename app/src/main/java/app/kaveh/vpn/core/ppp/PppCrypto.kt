@@ -350,6 +350,18 @@ class MppeDirection(
     /** Stateful decrypt desync after packet loss: drop
      *  until the next flushed (A-bit) packet resyncs. */
     private var statefulDesynced = false
+    /** CCP Reset-Request received: next packet flushes
+     *  (RFC 3078 8.2) — RC4 re-inits with the CURRENT
+     *  session key, coherency count keeps advancing.
+     *  Resetting to the initial key/count (old code)
+     *  replayed keystream and the peer dropped all. */
+    private var pendingFlush = false
+
+    @Synchronized
+    fun flushForReset() {
+        pendingFlush = true
+        rc4State = null
+    }
 
     private fun advanceOne() {
         packetsDone++
@@ -365,7 +377,9 @@ class MppeDirection(
     @Synchronized
     fun encrypt(payload: ByteArray): ByteArray {
         val count = (packetsDone and 0xfff).toInt()
-        val flushed = stateless || packetsDone % 256L == 0L
+        val flushed = stateless ||
+            packetsDone % 256L == 0L || pendingFlush
+        pendingFlush = false
         val header = (if (flushed) 0x8000 else 0) or 0x1000 or count
         // One allocation: header + ciphertext in place.
         val out = ByteArray(2 + payload.size)
