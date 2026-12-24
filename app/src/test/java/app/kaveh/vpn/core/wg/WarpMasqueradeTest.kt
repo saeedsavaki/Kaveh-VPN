@@ -380,8 +380,64 @@ private fun testNode() {
             endpointHost = "162.159.192.1", endpointPort = 2408) }
 }
 
+/** vc372 (Claude patch): the secp256r1 key_share decoy must
+ *  be a real curve point, not random bytes. */
+private fun testP256Point() {
+    val p = java.math.BigInteger(
+        "ffffffff00000001000000000000000000000000" +
+            "ffffffffffffffffffffffff", 16)
+    val b = java.math.BigInteger(
+        "5ac635d8aa3a93e7b3ebbd55769886bc651d06b0" +
+            "cc53b0f63bce3c3e27d2604b", 16)
+    fun onCurve(point: ByteArray): Boolean {
+        if (point.size != 65 || point[0].toInt() != 4)
+            return false
+        val x = java.math.BigInteger(
+            1, point.copyOfRange(1, 33))
+        val y = java.math.BigInteger(
+            1, point.copyOfRange(33, 65))
+        if (x >= p || y >= p) return false
+        // y^2 = x^3 - 3x + b (mod p)
+        val lhs = y.multiply(y).mod(p)
+        val rhs = x.multiply(x).multiply(x)
+            .subtract(x.multiply(java.math.BigInteger.valueOf(3)))
+            .add(b).mod(p)
+        return lhs == rhs
+    }
+    // 100 points: covers the 33-byte sign-byte case (~half of
+    // coordinates) and short coordinates statistically.
+    repeat(100) {
+        val point = WarpMasquerade.p256Point()
+        check(point.size == 65, "p256 point 65 bytes")
+        check(onCurve(point), "p256 point on curve")
+    }
+    // On the wire: Chrome/Firefox ClientHellos carry group
+    // 0x0017 with a 65-byte share; that share must be on-curve.
+    val random = SecureRandom()
+    for (profile in listOf(
+        BrowserProfile.CHROME, BrowserProfile.FIREFOX)) {
+        val pkt = WarpMasquerade.buildI1Packet(
+            WarpMasqueradeParams(
+                ip = MasqueradeProtocol.QUIC, ib = profile),
+            random)
+        val plain = decryptQuicInitial(pkt)
+        var found = false
+        for (i in 0 until plain.size - 70) {
+            if (plain[i].toInt() == 0 &&
+                plain[i + 1].toInt() == 0x17 &&
+                plain[i + 2].toInt() == 0 &&
+                plain[i + 3].toInt() == 65 &&
+                onCurve(plain.copyOfRange(i + 4, i + 69))) {
+                found = true; break
+            }
+        }
+        check(found, "$profile wire p256 share on curve")
+    }
+}
+
 class WarpMasqueradeTest {
     @Test fun masqueradeChecks() {
+        testP256Point()
         testQuic()
         testDns()
         testStun()

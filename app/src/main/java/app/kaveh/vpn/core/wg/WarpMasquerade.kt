@@ -713,6 +713,34 @@ object WarpMasquerade {
         }
     }
 
+    /**
+     * Real secp256r1 point, uncompressed (0x04 || X || Y),
+     * for the key_share decoy. Random bytes are almost never
+     * on the curve, which a DPI box that validates key shares
+     * can tell apart from a real browser. (Fix from Claude's
+     * patch, vc372; internal so tests can prove on-curve.)
+     */
+    internal fun p256Point(): ByteArray {
+        val gen = java.security.KeyPairGenerator.getInstance("EC")
+        gen.initialize(
+            java.security.spec.ECGenParameterSpec("secp256r1"))
+        val w = (gen.generateKeyPair().public
+            as java.security.interfaces.ECPublicKey).w
+        fun fixed(v: java.math.BigInteger): ByteArray {
+            // toByteArray is two's-complement: a coordinate
+            // with the top bit set comes back 33 bytes with a
+            // leading 0x00 sign byte, a short one fewer than
+            // 32. Keeping the low 32 bytes right-aligned
+            // handles both.
+            val b = v.toByteArray()
+            val out = ByteArray(32)
+            val n = minOf(b.size, 32)
+            b.copyInto(out, 32 - n, b.size - n)
+            return out
+        }
+        return byteArrayOf(4) + fixed(w.affineX) + fixed(w.affineY)
+    }
+
     private fun clientHello(
         domain: String,
         spec: ProfileSpec,
@@ -772,9 +800,19 @@ object WarpMasquerade {
                     0x0017 -> 65 // secp256r1 uncompressed point
                     else -> 32
                 }
-                val key = ByteArray(keyLen)
+                // secp256r1 needs a real curve point; random
+                // bytes are not on the curve. If the platform
+                // EC provider ever fails, fall back to the old
+                // random shape instead of killing the decoy
+                // (and with it the MASQUE node build).
+                val key = if (group == 0x0017)
+                    runCatching { p256Point() }.getOrElse {
+                        ByteArray(keyLen)
+                            .also { random.nextBytes(it) }
+                            .also { it[0] = 0x04 }
+                    }
+                else ByteArray(keyLen)
                     .also { random.nextBytes(it) }
-                if (keyLen == 65) key[0] = 0x04
                 shares.u16(group); shares.u16(keyLen)
                 shares.write(key)
             }
