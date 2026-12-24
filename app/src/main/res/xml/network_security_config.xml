@@ -1,7 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- No cleartext anywhere (2026-12-24): the VPN Gate list
+     used to fall back to plain HTTP, which a MITM could
+     tamper with end to end. Official HTTPS + HTTPS mirrors
+     + the in-APK snapshot cover it now. -->
 <network-security-config>
-    <domain-config cleartextTrafficPermitted="true">
-        <domain includeSubdomains="true">vpngate.net</domain>
-    </domain-config>
     <base-config cleartextTrafficPermitted="false" />
 </network-security-config>

@@ -794,6 +794,10 @@ fun KavehApp() {
     var configs by remember {
         mutableStateOf<List<ServerConfig>>(emptyList()) }
     var configsLoaded by remember { mutableStateOf(false) }
+    // Config-store read failure (2026-12-24): clear Persian
+    // banner + recovery button instead of a silent empty
+    // list. Set from SecureConfigStore after load.
+    var storeError by remember { mutableStateOf<String?>(null) }
     var history by remember {
         mutableStateOf<List<HistoryPoint>>(emptyList()) }
     val scope = rememberCoroutineScope()
@@ -803,6 +807,7 @@ fun KavehApp() {
         }
         configs = loaded.first
         history = loaded.second
+        storeError = SecureConfigStore.lastReadError
         configsLoaded = true
     }
     // Serializes history writes in submission order: parallel
@@ -2981,6 +2986,45 @@ fun KavehApp() {
                     }
                   }
                 }
+                if (screen == Screen.MAIN &&
+                    storeError != null) {
+                    Column(Modifier.fillMaxWidth()
+                        .background(NavyCard)
+                        .padding(horizontal = 16.dp,
+                            vertical = 10.dp)) {
+                        Text(storeError!!, color = Gold,
+                            fontSize = 13.sp)
+                        Button(onClick = {
+                            scope.launch {
+                                val recovered = withContext(
+                                    Dispatchers.IO) {
+                                    SecureConfigStore
+                                        .tryRecover(context) }
+                                if (recovered != null) {
+                                    val merged =
+                                        dedupeConfigsKeepNewest(
+                                            recovered + configs)
+                                    configs = merged
+                                    save(merged)
+                                    storeError = null
+                                    setStatus(
+                                        "${recovered.size} " +
+                                            "کانفیگ بازیابی شد",
+                                        Screen.MAIN)
+                                } else setStatus(
+                                    "بازیابی نشد؛ نسخه خراب " +
+                                        "هنوز نگه داشته شده",
+                                    Screen.MAIN)
+                            }
+                        }, colors = ButtonDefaults
+                            .buttonColors(
+                                containerColor = Gold,
+                                contentColor = Navy)) {
+                            Text("تلاش برای بازیابی",
+                                fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
                 if (screen == Screen.MAIN) BottomBar(tab) { tab = it }
             }
             if (!configsLoaded) {
@@ -3005,36 +3049,27 @@ fun KavehApp() {
 private fun loadConfigs(context: Context,
                         prefs: android.content.SharedPreferences):
         List<ServerConfig> {
-    // Distinguish three states the old code conflated:
-    //  - store file present and readable (even EMPTY: the
-    //    user deleted everything) -> use it, never resurrect
-    //    phase-1 raw_configs;
-    //  - store file present but corrupt/undecryptable ->
-    //    empty + log, and do NOT migrate over it;
-    //  - no store file -> one-time phase-1 migration.
+    // Unified store path (2026-12-24): SecureConfigStore
+    // quarantines unreadable data, auto-recovers from
+    // .bak/quarantine, and sets lastReadError for the UI
+    // banner instead of the old silent empty list.
     val file = File(context.filesDir, "configs.txt")
     if (file.exists()) {
         if (file.length() >
-                SecureConfigStore.MAX_CONFIG_FILE_BYTES) {
+                SecureConfigStore.MAX_CONFIG_FILE_BYTES)
             AppLog.add("فایل کانفیگ بیش از حد بزرگه " +
-                "(${file.length() / 1024 / 1024} MB)؛ دست نخورد")
-            return emptyList()
-        }
-        return try {
-            val plain = SecureConfigStore
-                .decryptText(file.readText())
-            if (plain == null) {
-                AppLog.add("فایل کانفیگ خونده نشد " +
-                    "(رمزگشایی نشد)؛ دست نخورد")
-                emptyList()
-            } else dedupeConfigsKeepNewest(
-                ConfigStore.unpackFromStorage(plain))
-        } catch (e: Exception) {
-            AppLog.add("فایل کانفیگ خرابه: " +
-                CoreLogMask.mask(e.message ?: "") +
-                "؛ دست نخورد")
-            emptyList()
-        }
+                "(${file.length() / 1024 / 1024} MB)")
+        return dedupeConfigsKeepNewest(
+            SecureConfigStore.readConfigs(context))
+    }
+    // Main file gone but recovery data kept: do NOT run
+    // the phase-1 migration over it; surface the error.
+    if (SecureConfigStore.hasRecoveryData(context)) {
+        val recovered = SecureConfigStore.tryRecover(context)
+        if (recovered != null)
+            return dedupeConfigsKeepNewest(recovered)
+        AppLog.add(SecureConfigStore.READ_ERROR_FA)
+        return emptyList()
     }
     if (prefs.getBoolean("raw_configs_migrated", false))
         return emptyList()
@@ -6738,6 +6773,12 @@ private fun VpnGateScreen(statusMsg: String = "",
         Text("سرورای رایگان VPN Gate با یوزر/پسورد عمومی vpn. " +
             "هر بار که بیای اینجا لیست تازه گرفته می‌شه.",
             color = Muted, fontSize = 13.sp)
+        if (selected == "SSTP")
+            Text("⚠ هویت سرورهای SSTP این لیست بررسی نمی‌شود " +
+                "(گواهی self-signed)؛ ممکنه وسط راه کسی خودش " +
+                "رو جای سرور بذاره. اثر انگشت هر سرور دفعه " +
+                "اول پین می‌شه و اگه عوض بشه اتصال رد می‌شه.",
+                color = Gold, fontSize = 13.sp)
         if (source.startsWith("snapshot"))
             Text("لیست آنلاین نیومد؛ اینا از اسنپ‌شات داخلی " +
                 "${source.removePrefix("snapshot-")} هستن و " +

@@ -71,6 +71,15 @@ class SstpClient(
      *  first byte arrived (anti-trickle). */
     private val packetDeadlineMs: Long = 10_000,
     private val log: (String) -> Unit = {},
+    /** TOFU pin for VPN Gate self-signed relay certs
+     *  (Claude review 2026-12-24): the random-CN cert cannot
+     *  be hostname-verified, so the first-seen SHA-256
+     *  fingerprint is pinned per host and a later CHANGE is
+     *  rejected (MITM or relay re-key; user re-adds the
+     *  server to re-pin). Null pin = first sight. The ping
+     *  path passes no store and never pins. */
+    private val certPinFor: (String) -> String? = { null },
+    private val onCertPin: (String, String) -> Unit = { _, _ -> },
     private val onIpConfig: (PppIpConfig) -> Unit = {},
     private val onIpPacket: (ByteArray) -> Unit = {},
     private val onClosed: (String) -> Unit = {},
@@ -1001,22 +1010,68 @@ class SstpClient(
             override fun checkServerTrusted(
                 chain: Array<out java.security.cert
                     .X509Certificate>?, authType: String?) {
+                val leaf = chain?.firstOrNull()
+                    ?: throw java.security.cert
+                        .CertificateException("no certificate")
                 try {
                     platform?.checkServerTrusted(
                         chain, authType)
+                    // Platform trust alone is not identity:
+                    // endpoint identification is off for Gate
+                    // hosts, so a CA cert for SOME OTHER name
+                    // would pass. Require the cert to actually
+                    // name this host (the shared *.opengw.net
+                    // wildcard does; a MITM's own-domain cert
+                    // does not).
+                    if (!certNameMatches(certNames(leaf), host))
+                        throw java.security.cert
+                            .CertificateException(
+                                "certificate name does not " +
+                                    "match $host")
                     return
                 } catch (e: java.security.cert
                         .CertificateException) {
-                    val leaf = chain?.firstOrNull()
-                        ?: throw e
-                    if (!gateSelfSignedAcceptable(
+                    // Self-signed fallback, hardened
+                    // 2026-12-24: single-cert chain, subject
+                    // == issuer AND the signature really
+                    // verifies with the leaf's own key (a
+                    // forged subject==issuer string pair with
+                    // a bad signature used to pass), then the
+                    // TOFU pin decides.
+                    if ((chain?.size ?: 0) != 1 ||
+                        !gateSelfSignedAcceptable(
                             leaf.subjectX500Principal.name,
-                            leaf.issuerX500Principal.name))
+                            leaf.issuerX500Principal.name) ||
+                        !runCatching {
+                            leaf.verify(leaf.publicKey); true
+                        }.getOrDefault(false))
                         throw e
-                    log("SSTP: VPN Gate self-signed " +
-                        "certificate accepted for $host " +
-                        "(random-CN relay cert, Tunnelix " +
-                        "behaviour)")
+                    val fp = MessageDigest
+                        .getInstance("SHA-256")
+                        .digest(leaf.encoded)
+                        .joinToString("") { "%02x".format(it) }
+                    when (gatePinDecision(
+                            certPinFor(host), fp)) {
+                        GatePinDecision.ACCEPT_NEW -> {
+                            onCertPin(host, fp)
+                            log("SSTP: هویت این سرور بررسی " +
+                                "نمی‌شود (گواهی self-signed " +
+                                "VPN Gate)؛ اثر انگشتش برای " +
+                                "دفعه بعد پین شد")
+                        }
+                        GatePinDecision.ACCEPT_MATCH ->
+                            log("SSTP: هویت این سرور بررسی " +
+                                "نمی‌شود (گواهی self-signed " +
+                                "VPN Gate)؛ اثر انگشت با پین " +
+                                "قبلی یکی بود")
+                        GatePinDecision.REJECT_CHANGED ->
+                            throw java.security.cert
+                                .CertificateException(
+                                    "VPN Gate certificate " +
+                                        "changed for $host " +
+                                        "(pinned fingerprint " +
+                                        "mismatch); refusing")
+                    }
                 }
             }
             override fun getAcceptedIssuers():
@@ -1046,6 +1101,60 @@ class SstpClient(
         internal fun gateSelfSignedAcceptable(
             subject: String?, issuer: String?): Boolean =
             !subject.isNullOrBlank() && subject == issuer
+
+        enum class GatePinDecision {
+            ACCEPT_NEW, ACCEPT_MATCH, REJECT_CHANGED }
+
+        /** TOFU decision for a Gate self-signed cert. Pure. */
+        internal fun gatePinDecision(
+                pinned: String?,
+                presented: String): GatePinDecision = when {
+            pinned.isNullOrBlank() ->
+                GatePinDecision.ACCEPT_NEW
+            pinned.equals(presented, ignoreCase = true) ->
+                GatePinDecision.ACCEPT_MATCH
+            else -> GatePinDecision.REJECT_CHANGED
+        }
+
+        /** DNS names a cert claims: SAN dNSNames + CN. */
+        internal fun certNames(
+                leaf: java.security.cert.X509Certificate):
+                List<String> {
+            val names = mutableListOf<String>()
+            runCatching {
+                leaf.subjectAlternativeNames?.forEach { entry ->
+                    // type 2 = dNSName
+                    if (entry.size >= 2 && entry[0] == 2)
+                        (entry[1] as? String)?.let {
+                            names += it }
+                }
+            }
+            Regex("CN=([^,]+)")
+                .find(leaf.subjectX500Principal.name)
+                ?.groupValues?.get(1)?.trim()
+                ?.let { names += it }
+            return names
+        }
+
+        /** Exact or single-label wildcard name match. Pure. */
+        internal fun certNameMatches(
+                names: List<String>, host: String): Boolean {
+            val h = host.trim().lowercase().trimEnd('.')
+            return names.any { raw ->
+                val n = raw.trim().lowercase().trimEnd('.')
+                when {
+                    n == h -> true
+                    n.startsWith("*.") -> {
+                        val suffix = n.substring(1) // .opengw.net
+                        h.endsWith(suffix) &&
+                            h.removeSuffix(suffix)
+                                .let { it.isNotEmpty() &&
+                                    '.' !in it }
+                    }
+                    else -> false
+                }
+            }
+        }
         internal const val MAX_HTTP_HEADER_BYTES = 16_384
         private const val ECHO_AFTER_IDLE_MS = 5_000L
         private const val DEAD_AFTER_MS = 90_000L

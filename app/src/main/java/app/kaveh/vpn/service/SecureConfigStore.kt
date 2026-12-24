@@ -24,6 +24,15 @@ import javax.crypto.SecretKey
  * readConfigs returns empty rather than crashing — the
  * unreadable file is quarantined (capped, pruned), never
  * silently overwritten.
+ *
+ * Recovery (Claude review 2026-12-24): every write keeps
+ * the previous readable store as configs.txt.bak; a failed
+ * read first tries .bak + quarantine copies and restores
+ * the first that decrypts. If nothing recovers,
+ * [lastReadError] carries a clear Persian message for the
+ * UI banner and [tryRecover] is the manual retry button.
+ * Quarantine dedupes identical content so repeated failed
+ * reads cannot prune the original copy away.
  */
 object SecureConfigStore {
     private const val ALIAS = "kaveh-data-key"
@@ -38,6 +47,16 @@ object SecureConfigStore {
 
     private val keyLock = Any()
     private val storeLock = Any()
+
+    /** Persian, user-facing: set when a read returned empty
+     *  because the store was unreadable and auto-recovery
+     *  failed; cleared on any successful read/recovery. */
+    @Volatile var lastReadError: String? = null
+        private set
+
+    const val READ_ERROR_FA =
+        "کانفیگ‌ها خونده نشدن (فایل رمزنگاری‌شده باز نشد)؛ " +
+            "نسخه خراب نگه داشته شده و پاک نشده" 
 
     /**
      * Keystore key, optionally creating it. Synchronized
@@ -158,6 +177,23 @@ object SecureConfigStore {
     private fun quarantine(file: File) {
         try {
             val dir = file.parentFile ?: return
+            // Dedupe: the same unreadable bytes quarantined
+            // again (every failed read / save attempt) used
+            // to pile copies until pruning deleted the
+            // ORIGINAL. Identical copy already kept -> just
+            // drop the duplicate main file.
+            if (file.length() in 1..MAX_CONFIG_FILE_BYTES) {
+                val hash = sha256Hex(file.readBytes())
+                val dup = dir.listFiles { f ->
+                    f.name.startsWith("configs.txt.corrupt-")
+                }?.any { f ->
+                    f.length() == file.length() &&
+                        runCatching {
+                            sha256Hex(f.readBytes()) == hash
+                        }.getOrDefault(false)
+                } == true
+                if (dup) { file.delete(); return }
+            }
             val dest = File(dir,
                 "configs.txt.corrupt-" +
                     System.currentTimeMillis())
@@ -190,6 +226,66 @@ object SecureConfigStore {
         } catch (e: Exception) { }
     }
 
+    private fun sha256Hex(bytes: ByteArray): String =
+        java.security.MessageDigest.getInstance("SHA-256")
+            .digest(bytes)
+            .joinToString("") { "%02x".format(it) }
+
+    /** Recovery candidates in try order: .bak (previous
+     *  readable store) then quarantine copies, newest
+     *  first. */
+    private fun recoveryFiles(context: Context): List<File> {
+        val bak = File(context.filesDir, "configs.txt.bak")
+        val quarantined = context.filesDir.listFiles { f ->
+            f.name.startsWith("configs.txt.corrupt-")
+        }?.sortedByDescending { it.lastModified() }
+            ?: emptyList()
+        return (listOf(bak) + quarantined)
+            .filter { it.exists() &&
+                it.length() in 1..MAX_CONFIG_FILE_BYTES }
+    }
+
+    fun hasRecoveryData(context: Context): Boolean =
+        recoveryFiles(context).isNotEmpty()
+
+    /** First candidate that decrypts+parses, via the pure
+     *  picker so the order/fallback logic is unit-tested. */
+    private fun recoverFromCandidates(
+            context: Context): List<ServerConfig>? {
+        val texts = recoveryFiles(context).map { f ->
+            runCatching { f.readText() }.getOrNull() }
+        val plain = ConfigRecoveryPolicy.firstRecoverable(
+            texts) { decryptText(it,
+                SecureBox.CONFIGS_CONTEXT) } ?: return null
+        return runCatching {
+            ConfigStore.unpackFromStorage(plain)
+        }.getOrNull()
+    }
+
+    /** Manual recovery (UI button): retry .bak/quarantine
+     *  now (keystore may work again). Restores the store
+     *  file only when the current one is missing/unreadable;
+     *  a readable current store is never overwritten — the
+     *  caller merges. Null = still unrecoverable. */
+    fun tryRecover(context: Context):
+            List<ServerConfig>? = synchronized(storeLock) {
+        val recovered = recoverFromCandidates(context)
+            ?: run {
+                lastReadError = READ_ERROR_FA
+                return@synchronized null
+            }
+        val file = File(context.filesDir, "configs.txt")
+        val currentReadable = file.exists() &&
+            file.length() in 1..MAX_CONFIG_FILE_BYTES &&
+            runCatching { file.readText() }.getOrNull()
+                ?.let { decryptText(it,
+                    SecureBox.CONFIGS_CONTEXT) } != null
+        if (!currentReadable)
+            writeConfigsLocked(context, recovered)
+        lastReadError = null
+        recovered
+    }
+
     fun readConfigs(context: Context): List<ServerConfig> =
         synchronized(storeLock) { readConfigsLocked(context) }
 
@@ -198,17 +294,20 @@ object SecureConfigStore {
         val file = File(context.filesDir, "configs.txt")
         if (!file.exists()) return emptyList()
         if (file.length() > MAX_CONFIG_FILE_BYTES) {
-            quarantine(file); return emptyList()
+            quarantine(file)
+            return autoRecoverLocked(context)
         }
         return try {
             val rawText = file.readText()
             val plain = decryptText(rawText,
                 SecureBox.CONFIGS_CONTEXT)
             if (plain == null) {
-                quarantine(file); emptyList()
+                quarantine(file)
+                autoRecoverLocked(context)
             } else {
                 val configs =
                     ConfigStore.unpackFromStorage(plain)
+                lastReadError = null
                 if (!SecureBox.isEncrypted(rawText)) {
                     // Legacy plaintext: migrate to encrypted
                     // now, not whenever the next save
@@ -220,8 +319,26 @@ object SecureConfigStore {
                 configs
             }
         } catch (e: Exception) {
-            quarantine(file); emptyList()
+            quarantine(file)
+            autoRecoverLocked(context)
         }
+    }
+
+    /** Main store unreadable (already quarantined): restore
+     *  from .bak/quarantine if any copy decrypts, else
+     *  surface [lastReadError] instead of a silent empty
+     *  list. Caller holds storeLock. */
+    private fun autoRecoverLocked(
+            context: Context): List<ServerConfig> {
+        val recovered = recoverFromCandidates(context)
+        if (recovered != null) {
+            runCatching {
+                writeConfigsLocked(context, recovered) }
+            lastReadError = null
+            return recovered
+        }
+        lastReadError = READ_ERROR_FA
+        return emptyList()
     }
 
     /**
@@ -265,6 +382,34 @@ object SecureConfigStore {
                     SecureBox.CONFIGS_CONTEXT) == null)
                 quarantine(file)
         }
+        // Keep the previous READABLE store as .bak before
+        // overwriting: recovery source if the new write or
+        // the keystore later fails. Encrypted as-is.
+        if (file.exists() &&
+            file.length() in 1..MAX_CONFIG_FILE_BYTES) {
+            val existing = runCatching { file.readText() }
+                .getOrNull()
+            if (existing != null &&
+                decryptText(existing,
+                    SecureBox.CONFIGS_CONTEXT) != null) {
+                runCatching {
+                    val bakTmp = File(context.filesDir,
+                        "configs.txt.bak.tmp")
+                    java.io.FileOutputStream(bakTmp).use {
+                        out ->
+                        out.write(existing
+                            .toByteArray(Charsets.UTF_8))
+                        out.flush(); out.fd.sync()
+                    }
+                    val bak = File(context.filesDir,
+                        "configs.txt.bak")
+                    if (!bakTmp.renameTo(bak)) {
+                        bakTmp.copyTo(bak, overwrite = true)
+                        bakTmp.delete()
+                    }
+                }
+            }
+        }
         val tmp = File(context.filesDir, "configs.txt.tmp")
         val text = encryptText(
             ConfigStore.packForStorage(configs),
@@ -296,5 +441,19 @@ object SecureConfigStore {
             java.io.FileInputStream(context.filesDir).use {
                 it.fd.sync() }
         } catch (e: Exception) { }
+    }
+}
+
+/** Recovery-candidate picker: first text that decrypts
+ *  wins, unreadable/missing candidates are skipped, never
+ *  guessed. Pure, tested. */
+internal object ConfigRecoveryPolicy {
+    fun firstRecoverable(texts: List<String?>,
+            decrypt: (String) -> String?): String? {
+        for (t in texts) {
+            if (t.isNullOrBlank()) continue
+            decrypt(t)?.let { return it }
+        }
+        return null
     }
 }

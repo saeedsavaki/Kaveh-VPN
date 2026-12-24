@@ -291,17 +291,15 @@ class VpnGateOfflineTest {
         assertFalse(udp[0].params.containsKey("snapshot"))
     }
 
-    @Test fun endpointsHttpsMirrorsFirstHttpLast() {
-        // HTTPS mirrors, then official HTTPS, official HTTP last
-        // (cleartext never preferred over an HTTPS source).
+    @Test fun endpointsOfficialHttpsFirstNoCleartext() {
+        // vc332 (Claude review): official HTTPS first,
+        // HTTPS mirrors after, plain HTTP removed entirely.
         val urls = VpnGate.ENDPOINTS.map { it.first }
-        assertTrue(urls.first().contains("cdn.jsdelivr.net"))
-        assertEquals(VpnGate.HTTP_URL, urls.last())
-        assertTrue(urls.indexOf(VpnGate.HTTPS_URL) <
-            urls.indexOf(VpnGate.HTTP_URL))
-        assertTrue(urls.dropLast(1).all { it.startsWith("https://") })
+        assertEquals(VpnGate.HTTPS_URL, urls.first())
+        assertTrue(urls.all { it.startsWith("https://") })
         assertTrue(VpnGate.isListUrl(VpnGate.HTTPS_URL))
-        assertTrue(VpnGate.isListUrl(VpnGate.HTTP_URL))
+        assertFalse(VpnGate.isListUrl(
+            "http://www.vpngate.net/api/iphone/"))
         assertFalse(VpnGate.isListUrl("https://example.com/"))
     }
 }

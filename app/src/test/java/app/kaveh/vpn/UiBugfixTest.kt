@@ -122,7 +122,10 @@ class UiBugfixTest {
 
     @Test fun vpnGateBudgetShorter() {
         assertTrue(VpnGate.ENDPOINTS.sumOf { it.second } <= 30_000L)
-        assertEquals(VpnGate.HTTP_URL, VpnGate.ENDPOINTS.last().first)
+        assertEquals(VpnGate.HTTPS_URL,
+            VpnGate.ENDPOINTS.first().first)
+        assertTrue(VpnGate.ENDPOINTS.all {
+            it.first.startsWith("https://") })
     }
 
     @Test fun vpnGateZeroSortFallsBackToPingAndHidesZero() {
