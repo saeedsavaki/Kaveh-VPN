@@ -70,6 +70,9 @@ class TunnelixOvpnProfile(
      *  advertise exactly that list — the legacy/fallback
      *  cipher is NOT added back (downgrade). */
     val dataCiphersRestricted: Boolean = false,
+    /** pull-filter rules in profile order:
+     *  (accept|ignore|reject, prefix). First match wins. */
+    val pullFilters: List<Pair<String, String>> = emptyList(),
 ) {
     val firstRemote get() = remotes.first()
     val hasClientCert get() = cert != null && key != null
@@ -151,6 +154,7 @@ class TunnelixOvpnProfile(
             val dhcpDns = ArrayList<String>()
             val dhcpDomains = ArrayList<String>()
             var blockIpv6 = false
+            val pullFilters = ArrayList<Pair<String, String>>()
             fun prefixOf(mask: String?): Int? {
                 if (mask == null) return null
                 if (!mask.contains('.')) return mask.toIntOrNull()?.takeIf { it in 0..32 }
@@ -186,7 +190,9 @@ class TunnelixOvpnProfile(
                 val a = splitArgs(l)
                 if (a.isEmpty()) continue
                 val v = a.getOrNull(1)
-                when (a[0].lowercase()) {
+                // --directive spelling (bug 14): OpenVPN
+                // accepts leading dashes; they were ignored.
+                when (a[0].lowercase().trimStart('-')) {
                     "remote" -> if (v != null) {
                         // remote host [port] [proto]: a proto in
                         // the port slot is accepted, anything
@@ -278,6 +284,15 @@ class TunnelixOvpnProfile(
                     // profile carries the line). Only explicit
                     // comp-lzo/compress or a PUSH enables it.
                     "allow-compression" -> if (v?.lowercase() == "no") comp = null
+                    "pull-filter" -> {
+                        val act = v?.lowercase()
+                        val pat = a.getOrNull(2)
+                        if (act in listOf("accept", "ignore",
+                                "reject") && !pat.isNullOrEmpty())
+                            pullFilters += act!! to pat
+                        else warnings +=
+                            "'pull-filter $v' is invalid and ignored"
+                    }
                     "http-proxy", "socks-proxy" -> warnings += "'${a[0]}' in the profile is ignored – use the app's upstream proxy setting"
                 }
             }
@@ -288,7 +303,7 @@ class TunnelixOvpnProfile(
                 val a = splitArgs(rawLine.trim())
                 if (a.isEmpty()) return@forEach
                 val v = a.getOrNull(1)
-                when (a[0].lowercase()) {
+                when (a[0].lowercase().trimStart('-')) {
                     "remote" -> if (v != null) {
                         val p2 = a.getOrNull(2)
                         val p3 = a.getOrNull(3)
@@ -381,7 +396,66 @@ class TunnelixOvpnProfile(
                 staticChallenge = staticChallenge, dhcpDns = dhcpDns.distinct(),
                 dhcpSearchDomains = dhcpDomains.distinct(), blockIpv6 = blockIpv6,
                 dataCiphersRestricted = restricted,
+                pullFilters = pullFilters,
             )
+        }
+
+        /** pull-filter decision for one pushed option:
+         *  first prefix match wins; no match = accept.
+         *  Pure, tested. */
+        /** Pull-filter rules from raw profile text
+         *  (outside inline blocks), same tokenising as
+         *  parse(). Engines auto-add checks must use this
+         *  + pullFilterDecision, not regex (bug 15:
+         *  quoted/short-prefix/accept-first rules bypassed
+         *  the regex and our redirect/DNS defeated the
+         *  profile's split intent). */
+        fun pullFiltersOf(text: String):
+                List<Pair<String, String>> {
+            val out = ArrayList<Pair<String, String>>()
+            var block: String? = null
+            for (raw in text.lineSequence()) {
+                val t = raw.trim()
+                if (block != null) {
+                    if (t.equals("</$block>", true))
+                        block = null
+                    continue
+                }
+                val open = Regex("^<([A-Za-z0-9_-]+)>$")
+                    .matchEntire(t)?.groupValues?.get(1)
+                    ?.lowercase()
+                if (open != null && open != "connection") {
+                    block = open; continue
+                }
+                val a = splitArgs(t)
+                if (a.size >= 3 &&
+                    a[0].lowercase().trimStart('-') ==
+                        "pull-filter") {
+                    val act = a[1].lowercase()
+                    if (act in listOf("accept", "ignore",
+                            "reject"))
+                        out += act to a[2]
+                }
+            }
+            return out
+        }
+
+        /** route-nopull ignores pushed routes AND dhcp
+         *  options (OpenVPN man), bug 16. Pure. */
+        fun routeNopullIgnores(option: String): Boolean {
+            val head = option.trimStart()
+                .substringBefore(' ').lowercase()
+                .trimStart('-')
+            return head in setOf("route", "route-ipv6",
+                "redirect-gateway", "dhcp-option")
+        }
+
+        fun pullFilterDecision(
+                filters: List<Pair<String, String>>,
+                option: String): String {
+            for ((act, pat) in filters)
+                if (option.startsWith(pat)) return act
+            return "accept"
         }
 
         /** Parses an "OpenVPN Static key V1" block (hex) into its 256 bytes. */

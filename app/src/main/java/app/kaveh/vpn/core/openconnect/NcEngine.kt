@@ -118,7 +118,27 @@ class NcEngine(
                 dtlsSessionIdHex = first("x-dtls-session-id"),
                 dtlsCipher = first("x-dtls-ciphersuite"),
                 banner = first("x-cstp-banner"),
+                // Bug 18: session/idle timeouts were
+                // dropped; the gateway then killed the
+                // session silently (zombie tunnel).
+                sessionTimeoutSec = intOr(
+                    "x-cstp-session-timeout", 0)
+                    .coerceIn(0, 7 * 24 * 3600),
+                idleTimeoutSec = intOr(
+                    "x-cstp-idle-timeout", 0)
+                    .coerceIn(0, 7 * 24 * 3600),
             )
+        }
+
+        /** Ms until proactive close/re-auth: margin
+         *  min(60s,10%), floor timeout 60s. Null = none.
+         *  Pure, tested. */
+        internal fun timeoutDelayMs(timeoutSec: Int,
+                startMs: Long, nowMs: Long): Long? {
+            if (timeoutSec <= 0 || startMs <= 0) return null
+            val eff = timeoutSec.coerceAtLeast(60).toLong()
+            val margin = minOf(60L, eff / 10)
+            return startMs + (eff - margin) * 1000L - nowMs
         }
 
         private fun checkedRoutes(
@@ -158,6 +178,8 @@ class NcEngine(
         val dtlsSessionIdHex: String?,
         val dtlsCipher: String?,
         val banner: String?,
+        val sessionTimeoutSec: Int = 0,
+        val idleTimeoutSec: Int = 0,
     )
 
     @Volatile private var http: OcHttpConnection? = null
@@ -172,6 +194,8 @@ class NcEngine(
     private val random = SecureRandom()
     @Volatile private var lastCstpRxMs = 0L
     @Volatile private var lastCstpTxMs = 0L
+    @Volatile private var tunnelStartMs = 0L
+    @Volatile private var lastDataMs = 0L
     @Volatile private var dtlsDeadAtMs = 0L
     @Volatile private var dtlsRetries = 0
     private val stateLock = Any()
@@ -265,6 +289,40 @@ class NcEngine(
                 notifyClosedOnce(OcMsg.SERVER_DISCONNECT)
                 return
             }
+            if (death == Death.REAUTH) {
+                // Session/idle timeout approaching: close
+                // cleanly and re-authenticate instead of
+                // riding a session the gateway is about
+                // to kill (bug 18). Window-capped below
+                // via reconnectTimes like other deaths.
+                log("nc: session/idle timeout, re-auth")
+                try {
+                    synchronized(stateLock) { dtlsGen++ }
+                    dtls?.close(sendCloseNotify = false)
+                    dtls = null
+                    http?.close(); http = null
+                    if (closed) return
+                    val gen = beginAttempt(authOnly = false)
+                    doAuth(System.currentTimeMillis() +
+                        30_000, gen)
+                    openTunnel(System.currentTimeMillis() +
+                        30_000, gen)
+                    if (closed) { closeInternal(false); return }
+                    reconnects = 0
+                    dtlsRetries = 0
+                    startDtlsAsync()
+                    continue
+                } catch (e: OcAuthException) {
+                    notifyClosedOnce(
+                        e.message ?: OcMsg.AUTH_FAIL)
+                    return
+                } catch (e: Exception) {
+                    if (closed) return
+                    log("nc: re-auth failed: " +
+                        e.javaClass.simpleName)
+                    // fall through to bounded reconnect
+                }
+            }
             if (reconnects >= 3) {
                 closeInternal(sendDisconnect = false)
                 notifyClosedOnce(OcMsg.TUNNEL_DEAD)
@@ -313,6 +371,7 @@ class NcEngine(
     override fun sendIpPacket(packet: ByteArray) {
         if (closed || packet.size > 0xffff ||
             OcUtil.ipVersion(packet) == 0) return
+        lastDataMs = System.currentTimeMillis()
         val d = dtls
         val p = params
         if (d != null && d.up && p != null &&
@@ -735,6 +794,8 @@ class NcEngine(
         }
         lastCstpRxMs = System.currentTimeMillis()
         lastCstpTxMs = lastCstpRxMs
+        tunnelStartMs = lastCstpRxMs
+        lastDataMs = lastCstpRxMs
         log("nc: cstp up mtu=${p.config.mtu} " +
             "dtls=${p.dtlsCipher ?: "none"}")
         checkAlive(gen)
@@ -745,7 +806,7 @@ class NcEngine(
         }
     }
 
-    private enum class Death { IO, DPD, SERVER }
+    private enum class Death { IO, DPD, SERVER, REAUTH }
 
     private class IpConfigRejected(cause: Throwable) :
         OcException(OcMsg.TUNNEL_FAIL, cause)
@@ -766,6 +827,15 @@ class NcEngine(
         val header = ByteArray(8)
         while (!closed) {
             val now = System.currentTimeMillis()
+            val sessDelay = timeoutDelayMs(
+                p.sessionTimeoutSec, tunnelStartMs, now)
+            val idleDelay = timeoutDelayMs(
+                p.idleTimeoutSec, lastDataMs, now)
+            if ((sessDelay != null && sessDelay <= 0) ||
+                (idleDelay != null && idleDelay <= 0)) {
+                log("nc: session/idle timeout reached")
+                return Death.REAUTH
+            }
             if (now - lastCstpRxMs >= dpdSec * 1000L) {
                 if (now - lastCstpRxMs >= dpdSec * 2000L &&
                     dpdReqSentAt > 0
@@ -858,6 +928,7 @@ class NcEngine(
 
     private fun deliverData(payload: ByteArray) {
         if (OcUtil.ipVersion(payload) == 0) return
+        lastDataMs = System.currentTimeMillis()
         try {
             cb.onIpPacket(payload)
         } catch (_: Throwable) {

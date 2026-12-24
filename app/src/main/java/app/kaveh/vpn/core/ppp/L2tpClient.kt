@@ -249,6 +249,7 @@ class L2tpClient(
      *  it said. ESP rekey runs under this IKE SA; a short
      *  IKE lifetime is surfaced in diag instead of ignored. */
     private var ikeLifetimeSec: Int? = null
+    @Volatile private var ikeEstablishedMs = 0L
     private var nextRekeyAttemptMs = 0L
 
     /** Initiator rekey in flight (non-blocking: data keeps
@@ -468,6 +469,18 @@ class L2tpClient(
                 // Dead peer: no valid ESP packet for 180s means
                 // the server/NAT mapping is gone; surface it
                 // instead of showing CONNECTED forever.
+                // IKE key expiry: close BEFORE the SA dies
+                // so the service reconnects with a fresh
+                // IKE SA instead of blackholing.
+                val ikeDelay = ikeExpiryDelayMs(now)
+                if (ikeDelay != null && ikeDelay <= 0) {
+                    val reason = "پایان عمر کلید IKE؛ " +
+                        "اتصال L2TP برای کلید تازه بسته شد"
+                    log(reason)
+                    close()
+                    notifyClosedOnce(reason)
+                    break
+                }
                 if (now - lastValidReceiveMs >= 180_000) {
                     log("سرور L2TP جواب نمی‌ده؛ اتصال قطع شد")
                     close()
@@ -702,7 +715,17 @@ class L2tpClient(
         hashAlg = chosen.hashAlg
         dhGroup = chosen.dhGroup
         ikeLifetimeSec = chosen.lifetimeSec
+        ikeEstablishedMs = System.currentTimeMillis()
     }
+
+    /** Ms until we proactively close for IKE key expiry:
+     *  margin min(60s, 10%), floor lifetime 120s so a
+     *  bogus tiny lifetime cannot loop reconnects.
+     *  Null = no lifetime said. Pure, tested. Minimum
+     *  fix only: full IKE SA rekey stays out (Saeid). */
+    internal fun ikeExpiryDelayMs(nowMs: Long): Long? =
+        ikeExpiryDelayMs(ikeLifetimeSec, ikeEstablishedMs,
+            nowMs)
 
     // ================= Quick mode =================
     /** Legacy ESP transform list, widest server
@@ -2328,6 +2351,22 @@ class L2tpClient(
                 off += len
             }
             return saOk && natT
+        }
+
+        /** Default IKE SA lifetime when the responder
+         *  omits it (bug 19): 8h, the common gateway
+         *  default; assuming infinite left a dead SA. */
+        internal const val DEFAULT_IKE_LIFETIME_SEC = 28800
+
+        internal fun ikeExpiryDelayMs(lifetimeSec: Int?,
+                establishedMs: Long, nowMs: Long): Long? {
+            val life = lifetimeSec
+                ?: DEFAULT_IKE_LIFETIME_SEC
+            if (establishedMs <= 0L) return null
+            val effSec = life.coerceAtLeast(120).toLong()
+            val marginSec = minOf(60L, effSec / 10)
+            return establishedMs + (effSec - marginSec) *
+                1000L - nowMs
         }
 
         internal fun espSeqExhausted(seqOut: Int): Boolean =

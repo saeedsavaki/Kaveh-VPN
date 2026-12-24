@@ -84,6 +84,7 @@ class GpEngine(
     @Volatile private var tlsOut: OutputStream? = null
     @Volatile private var lastTlsSendMs: Long = 0
     @Volatile private var lastInboundMs: Long = 0
+    @Volatile private var sessionStartMs: Long = 0
     private val pendingInbound = ConcurrentLinkedQueue<ByteArray>()
     private val sendLock = Any()
     @Volatile private var logoutDone = false
@@ -143,6 +144,14 @@ class GpEngine(
             if (!espUp) openTlsTunnel(cfg, deadline)
             checkAlive(gen)
             lastInboundMs = System.currentTimeMillis()
+            sessionStartMs = lastInboundMs
+            val expDelay = GpProto.expiryDelayMs(
+                cfg.lifetimeSec, cfg.timeoutSec,
+                sessionStartMs, sessionStartMs)
+            if (expDelay != null)
+                cb.log("GlobalProtect: عمر کلید/نشست " +
+                    "${expDelay / 1000} ثانیه؛ قبل انقضا " +
+                    "اتصال دوباره می‌شه")
             try {
                 cb.onIpConfig(cfg.ip.copy(mtu = mtu))
             } catch (e: Exception) {
@@ -700,6 +709,13 @@ class GpEngine(
         return dec.packet
     }
 
+    private fun gpExpired(cfg: GpProto.GpConfig,
+            nowMs: Long): Boolean {
+        val d = GpProto.expiryDelayMs(cfg.lifetimeSec,
+            cfg.timeoutSec, sessionStartMs, nowMs)
+        return d != null && d <= 0
+    }
+
     private fun espLoop() {
         val sock = espSocket ?: return
         val state = espState ?: return
@@ -717,15 +733,32 @@ class GpEngine(
             // DPD by timestamp every iteration: a garbage flood that
             // never times out must not starve dead-peer detection.
             val now = System.currentTimeMillis()
-            if (cfg != null && cfg.gwAddress != null && cfg.ip.addr != null) {
+            if (cfg != null && gpExpired(cfg, now)) {
+                notifyClosedOnce("پایان عمر کلید " +
+                    "GlobalProtect؛ اتصال برای کلید تازه " +
+                    "بسته شد")
+                return
+            }
+            // Monitor ping needs both addresses; gw falls
+            // back to the resolved gateway IP exactly like
+            // tryEsp/sendMonitorPing (bug 13: gwAddress
+            // null + gatewayIpv4 present sent NO pings and
+            // the 35s silence check killed a live idle
+            // tunnel). Death only when pings were actually
+            // sent and unanswered.
+            val pingPossible = cfg != null &&
+                (cfg.gwAddress ?: gatewayIpv4) != null &&
+                cfg.ip.addr != null
+            if (pingPossible) {
                 if (now - lastInboundMs >= 10_000 && now - lastDpdMs >= 10_000) {
                     lastDpdMs = now
-                    sendMonitorPing(sock, state, cfg, (now / 1000).toInt() and 0xffff)
+                    sendMonitorPing(sock, state, cfg!!, (now / 1000).toInt() and 0xffff)
                 }
-                if (lastInboundMs > 0 && now - lastInboundMs > 35_000) {
-                    notifyClosedOnce("GlobalProtect: تونل ESP جواب نمی‌دهد (DPD)")
-                    return
-                }
+            }
+            if (GpProto.espDpdDead(now, lastInboundMs,
+                    lastDpdMs, pingPossible)) {
+                notifyClosedOnce("GlobalProtect: تونل ESP جواب نمی‌دهد (DPD)")
+                return
             }
             val buf = ByteArray(65535)
             try {
@@ -809,6 +842,14 @@ class GpEngine(
                     }
                 }
                 if (now - lastInboundMs > 120_000) {
+                    closeSocketQuietly(tlsSocket)
+                    return@Thread
+                }
+                val cfgNow = config
+                if (cfgNow != null && gpExpired(cfgNow, now)) {
+                    notifyClosedOnce("پایان عمر کلید " +
+                        "GlobalProtect؛ اتصال برای کلید " +
+                        "تازه بسته شد")
                     closeSocketQuietly(tlsSocket)
                     return@Thread
                 }
@@ -1223,6 +1264,15 @@ class GpEngine(
 // =========================================================================
 
 internal object GpProto {
+    /** ESP DPD death: silence >35s AND monitor pings
+     *  were possible and sent since the last inbound.
+     *  Idle silence with no ping path is not death. */
+    fun espDpdDead(nowMs: Long, lastInboundMs: Long,
+                   lastPingMs: Long,
+                   pingPossible: Boolean): Boolean =
+        pingPossible && lastInboundMs > 0 &&
+            lastPingMs > lastInboundMs &&
+            nowMs - lastInboundMs > 35_000
 
     // ---- data ----
 
@@ -1295,6 +1345,20 @@ internal object GpProto {
     data class EspDecrypted(val seq: Long, val packet: ByteArray)
 
     data class TlsFrame(val isKeepalive: Boolean, val payload: ByteArray)
+
+    /** Ms until proactive close for key/session expiry:
+     *  smallest positive of lifetime/timeout, margin
+     *  min(60s,10%), floor 120s anti-loop. Null = server
+     *  said neither. Pure, tested. */
+    fun expiryDelayMs(lifetimeSec: Long, timeoutSec: Long,
+            startMs: Long, nowMs: Long): Long? {
+        val vals = listOf(lifetimeSec, timeoutSec)
+            .filter { it > 0 }
+        if (vals.isEmpty() || startMs <= 0L) return null
+        val eff = vals.min().coerceAtLeast(120L)
+        val margin = minOf(60L, eff / 10)
+        return startMs + (eff - margin) * 1000L - nowMs
+    }
 
     // ---- encoding ----
 

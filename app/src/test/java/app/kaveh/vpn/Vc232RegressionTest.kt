@@ -98,8 +98,8 @@ class Vc232RegressionTest {
             healthPass = "secretpass123")
         assertTrue(json.contains("kaveh-health"))
         assertTrue(json.contains("secretpass123"))
-        // geoip:private direct only from TUN inbound.
-        val idx = json.indexOf("geoip:private")
+        // vc362: private CIDRs direct only from TUN.
+        val idx = json.indexOf("192.168.0.0/16")
         assertTrue(idx > 0)
         val before = json.substring(
             maxOf(0, idx - 120), idx)

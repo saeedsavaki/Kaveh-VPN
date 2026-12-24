@@ -64,6 +64,18 @@ object HappStore {
         }
     }
 
+    /** Delete a group's profile (bug 44): deleting a
+     *  subscription left its Happ profile behind to
+     *  re-apply to a later same-name group. */
+    fun remove(context: Context, group: String) {
+        val prefs = context.getSharedPreferences(
+            "kaveh", Context.MODE_PRIVATE)
+        val k = key(group)
+        prefs.edit().remove(k).remove(k + "_on")
+            .remove(k + "_name").remove(k + "_group")
+            .apply()
+    }
+
     fun profileName(context: Context, group: String): String? =
         context.getSharedPreferences("kaveh",
             Context.MODE_PRIVATE)

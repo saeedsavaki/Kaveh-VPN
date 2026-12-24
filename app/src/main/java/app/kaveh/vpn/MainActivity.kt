@@ -456,6 +456,23 @@ internal fun manualOcParams(ocProtocol: String, authGroup: String,
 /** Settings keys that only take effect at the next connect:
  *  toggling them while connected/connecting must say so
  *  instead of silently doing nothing. Pure, tested. */
+/** Kill-switch-off release (bug 7): only a held blackhole
+ *  in IDLE may be released by the toggle; mid-switch
+ *  CONNECTING (held from previous) must not be cancelled. */
+/** Installed versionName, single source (bug 38:
+ *  hardcoded v0.3/0.4 strings drifted from gradle). */
+internal fun installedVersionName(
+        context: android.content.Context): String =
+    runCatching {
+        context.packageManager.getPackageInfo(
+            context.packageName, 0).versionName
+    }.getOrNull()?.takeIf { it.isNotBlank() } ?: "?"
+
+internal fun killSwitchReleaseShouldStop(
+        phaseName: String, held: Boolean,
+        connected: Boolean): Boolean =
+    phaseName == "IDLE" && held && !connected
+
 internal fun toggleNeedsReconnect(key: String): Boolean =
     key in setOf("split_tunnel", "proxy_mode",
         "connection_sharing", "fragment", "mux", "noise",
@@ -943,9 +960,15 @@ fun KavehApp() {
     }
     var prevConfigGroups by remember {
         mutableStateOf<Set<String>?>(null) }
+    var prevSstpHosts by remember {
+        mutableStateOf<Set<String>?>(null) }
     LaunchedEffect(configsLoaded) {
         if (configsLoaded && prevConfigGroups == null)
             prevConfigGroups = configs.map { it.group }.toSet()
+        if (configsLoaded && prevSstpHosts == null)
+            prevSstpHosts = configs
+                .filter { it.protocol == Protocol.SSTP }
+                .map { it.host.lowercase() }.toSet()
     }
 
     // Single sequential save queue: one consumer writes in
@@ -1021,6 +1044,29 @@ fun KavehApp() {
                 if (subInfos.keys.any { it in removed })
                     subInfos = subInfos.filterKeys {
                         it !in removed }
+                // Bug 44: Happ profile dies with its group.
+                removed.forEach {
+                    HappStore.remove(context, it) }
+            }
+        }
+        // VPN Gate SSTP cert pin: deleting the server must
+        // clear its TOFU pin, else a rotated cert is
+        // rejected forever and re-adding never re-trusts
+        // (Claude 2026-12-24). Only hosts no longer present.
+        val newSstpHosts = list
+            .filter { it.protocol == Protocol.SSTP }
+            .map { it.host.lowercase() }.toSet()
+        val prevHosts = prevSstpHosts
+        prevSstpHosts = newSstpHosts
+        if (prevHosts != null) {
+            val gone = prevHosts - newSstpHosts
+            if (gone.isNotEmpty()) {
+                val ed = prefs.edit()
+                gone.forEach {
+                    ed.remove("sstp_gate_pin_" + it) }
+                ed.apply()
+                AppLog.add("پین گواهی SSTP برای " +
+                    "${gone.size} سرور حذف‌شده پاک شد")
             }
         }
         // Prune stale references: a deleted selected/dead id
@@ -1034,6 +1080,11 @@ fun KavehApp() {
             prefs.edit().remove("selected").apply()
         }
         saveQueue.trySend(list)
+        // Bug 37: a successful save clears the stale
+        // store-error banner snapshot.
+        if (storeError != null &&
+            SecureConfigStore.lastReadError == null)
+            storeError = null
     }
     fun addConfigs(newOnes: List<ServerConfig>,
                    replaceGroup: String? = null,
@@ -1061,6 +1112,15 @@ fun KavehApp() {
                             .legacyGroupName(it.url) }
                         ?.takeIf { it != replaceGroup }))
         save(result.configs)
+        // Bug 41: refreshed group configs are fresh;
+        // stale dead marks on them must go.
+        if (replaceGroup != null) {
+            val freshKeys = result.configs
+                .filter { it.group == replaceGroup }
+                .map { it.key }.toSet()
+            if (deadIds.any { it in freshKeys })
+                deadIds = deadIds - freshKeys
+        }
         setStatus(when {
             result.added > 0 && result.updated > 0 ->
                 "${result.added} کانفیگ اضافه شد، " +
@@ -1238,6 +1298,10 @@ fun KavehApp() {
     // and switch to a healthy spare by itself when the
     // active one is finished. No manual "finished" button.
     LaunchedEffect(Unit) {
+        // Bug 39: wait for the initial config load; the
+        // empty placeholder made applyToConfigs/save race
+        // and status/prefs were written against nothing.
+        while (!configsLoaded) delay(200)
         withContext(Dispatchers.IO) {
             try {
                 val raw = prefs.getString(
@@ -1471,7 +1535,7 @@ fun KavehApp() {
      *  outbound as connect (buildForTest). Blocking native
      *  call bounded by [timeoutMs]; -1 on timeout/failure.
      *  [masqueLeg] pins the MASQUE h3/h2 leg. */
-    suspend fun measureXrayDelay(cfg: ServerConfig,
+    suspend fun measureXrayDelayOnce(cfg: ServerConfig,
                                  timeoutMs: Long,
                                  url: String,
                                  masqueLeg: MasqueVHttp? = null):
@@ -1499,6 +1563,35 @@ fun KavehApp() {
                     masqueLeg = masqueLeg),
                 url)
         }
+
+    suspend fun measureXrayDelay(cfg: ServerConfig,
+                                 timeoutMs: Long,
+                                 url: String,
+                                 masqueLeg: MasqueVHttp? = null):
+            Long {
+        // Bug 28: test pins DoH like connect does (same
+        // cache), iterating IPs until one answers, so
+        // test/connect stop diverging under poisoned DNS.
+        if (prefs.getBoolean("doh_pin", false) &&
+            EngineRouter.engineFor(cfg.protocol) ==
+                EngineKind.XRAY &&
+            !DohPin.isIpLiteral(cfg.host)) {
+            val ips = withContext(Dispatchers.IO) {
+                DohPin.resolve(cfg.host) }
+            if (ips.isNotEmpty()) {
+                var last = -1L
+                for (ip in ips.take(3)) {
+                    last = measureXrayDelayOnce(
+                        DohPin.pinned(cfg, ip),
+                        timeoutMs, url, masqueLeg)
+                    if (last > 0) return last
+                }
+                return last
+            }
+        }
+        return measureXrayDelayOnce(
+            cfg, timeoutMs, url, masqueLeg)
+    }
 
     fun masqueVhttp(cfg: ServerConfig): MasqueVHttp =
         when (cfg.params["vhttp"]?.lowercase()) {
@@ -1659,8 +1752,14 @@ fun KavehApp() {
             setStatus("در حال گرفتن آدرس واقعی سرور با DoH…", Screen.MAIN)
             scope.launch {
                 val ip = withContext(Dispatchers.IO) {
-                    ResilientFetch.resolveViaDoh(cfgIn.host)
-                        .firstOrNull() }
+                    val ips = DohPin.resolve(cfgIn.host)
+                    // TCP protocols: skip dead first IPs.
+                    val udp = cfgIn.protocol in setOf(
+                        Protocol.HYSTERIA2, Protocol.WIREGUARD,
+                        Protocol.MASQUE)
+                    if (udp) ips.firstOrNull()
+                    else DohPin.firstReachable(
+                        ips, cfgIn.port) }
                 // User may have cancelled/switched meanwhile:
                 // a stale DoH answer must not resurrect connect.
                 if (token != connectToken) return@launch
@@ -1748,7 +1847,8 @@ fun KavehApp() {
             }
         }
     }
-    fun importPasted(text: String, group: String) {
+    fun importPasted(text: String, group: String,
+                     origin: Screen = Screen.ADD) {
         if (text.length > MAX_PASTE_CHARS) {
             setStatus("متن خیلی بزرگه؛ کانفیگ باید زیر " +
                 "${MAX_PASTE_CHARS / 1024 / 1024} مگ باشه",
@@ -1764,13 +1864,13 @@ fun KavehApp() {
                 Screen.ADD)
         }
         else if (looksLikeSubscriptionUrl(t))
-            importSubscription(t)
+            importSubscription(t, origin)
         else scope.launch {
             // Parse off main: a multi-MB paste/file froze
             // the UI (ANR) while parseMany chewed it.
             val parsed = withContext(Dispatchers.IO) {
                 ConfigParser.parseMany(text, group) }
-            addConfigs(parsed)
+            addConfigs(parsed, origin = origin)
         }
     }
 
@@ -1937,6 +2037,7 @@ fun KavehApp() {
                     .pruneRemoved(entries, groups,
                         configs.map { it.group }.toSet())) }
         subInfos = subInfos - entry.group
+        groups.forEach { HappStore.remove(context, it) }
         subsVersion++
         setStatus("اشتراک و ${before - configs.count {
             it.group !in groups }} کانفیگش پاک شد",
@@ -2212,6 +2313,8 @@ fun KavehApp() {
                     "تست انجام نشد: ${e.message ?: ""}",
                     infraError = true)
             }
+            if (r.ok && cfg.key in deadIds)
+                deadIds = deadIds - cfg.key
             if (!r.infraError) {
                 save(configs.map {
                     if (it.key == cfg.key)
@@ -2776,9 +2879,11 @@ fun KavehApp() {
                                                     .connectedConfigId }
                                             ?.group
                                         else selected?.group
+                                    // Bug 45: exact group
+                                    // only; the single-sub
+                                    // fallback showed another
+                                    // sub's quota on Home.
                                     g?.let { subInfos[it] }
-                                        ?: subInfos.values
-                                            .singleOrNull()
                                 },
                                 statusMsg = statusFor(Screen.MAIN),
                                 livePing = livePing,
@@ -6612,7 +6717,33 @@ private fun CandidatePicker(
                 color = Cream, fontSize = 13.sp)
         }
         Spacer(Modifier.height(10.dp))
-        shown.forEach { cfg ->
+        // Select-all/none for shown (bug 46).
+        Row(horizontalArrangement =
+                Arrangement.spacedBy(8.dp)) {
+            Box(Modifier.clip(RoundedCornerShape(12.dp))
+                .background(GlassInner).clickable {
+                    checked = checked +
+                        shown.map { it.key }
+                }.padding(horizontal = 14.dp,
+                    vertical = 8.dp)) {
+                Text("انتخاب همه (${shown.size})",
+                    color = Cream, fontSize = 13.sp)
+            }
+            Box(Modifier.clip(RoundedCornerShape(12.dp))
+                .background(GlassInner).clickable {
+                    checked = checked -
+                        shown.map { it.key }.toSet()
+                }.padding(horizontal = 14.dp,
+                    vertical = 8.dp)) {
+                Text("هیچ‌کدوم", color = Cream,
+                    fontSize = 13.sp)
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        // LazyColumn (bug 46): up to 100 rows were all
+        // composed in a plain Column.
+        LazyColumn(Modifier.heightIn(max = 480.dp)) {
+        items(shown, key = { it.key }) { cfg ->
             val r = results[cfg.key]
             Row(Modifier.fillMaxWidth().padding(vertical = 3.dp),
                 verticalAlignment = Alignment.CenterVertically) {
@@ -6673,6 +6804,7 @@ private fun CandidatePicker(
                             "در حال تست…" else "تست",
                         color = Gold, fontSize = 13.sp) }
             }
+        }
         }
         if (filtered.size > shown.size) {
             Spacer(Modifier.height(10.dp))
@@ -7014,8 +7146,10 @@ private fun SettingsScreen(statusMsg: String = "",
                     // whenever not connected, cancelling a
                     // CONNECTING attempt the user still wanted.
                     if (key == "kill_switch" && !it &&
-                        VpnState.killSwitchHeld &&
-                        !VpnState.connected)
+                        killSwitchReleaseShouldStop(
+                            VpnState.phase.name,
+                            VpnState.killSwitchHeld,
+                            VpnState.connected))
                         KavehVpnService.startServiceCompat(
                             settingsContext,
                             Intent(settingsContext,
@@ -7084,6 +7218,11 @@ private fun SettingsScreen(statusMsg: String = "",
                 prefs.getString("chain_config_id", ""))) }
         var backupText by remember { mutableStateOf("") }
         var updateStatus by remember { mutableStateOf("") }
+        var pendingUpdateSession by remember {
+            mutableStateOf<app.kaveh.vpn.update
+                .DeltaAndroid.UpdateSession?>(null) }
+        var pendingUpdateApk by remember {
+            mutableStateOf<String?>(null) }
         Column(Modifier.fillMaxWidth().padding(vertical = 5.dp)
             .clip(RoundedCornerShape(16.dp)).background(NavyCard)
             .padding(16.dp)) {
@@ -7281,19 +7420,94 @@ private fun SettingsScreen(statusMsg: String = "",
             Text("چک آپدیت", color = Cream, fontSize = 16.sp,
                 fontWeight = FontWeight.Bold)
             Text(updateStatus.ifBlank {
-                "نسخه‌ی فعلی ${UpdateCheck.CURRENT}" },
+                "نسخه‌ی فعلی ${installedVersionName(settingsContext)}" },
                 color = Muted, fontSize = 13.sp)
             Box(Modifier.padding(top = 8.dp)
                 .clip(RoundedCornerShape(12.dp)).background(Gold)
                 .clickable(enabled = !updateBusy) {
+                    // Bug 42: retained APK + permission now
+                    // granted -> install directly.
+                    val retainedApk = pendingUpdateApk
+                    val retainedSession = pendingUpdateSession
+                    if (retainedApk != null &&
+                        retainedSession != null &&
+                        app.kaveh.vpn.update.DeltaAndroid
+                            .canInstall(settingsContext)) {
+                        val ok = app.kaveh.vpn.update
+                            .DeltaAndroid.install(
+                                settingsContext,
+                                java.io.File(retainedApk),
+                                retainedSession)
+                        updateStatus = if (ok)
+                            "نصب شروع شد؛ تأییدش کن"
+                        else "نصب شروع نشد؛ فایل آپدیت " +
+                            "معتبر نیست، دوباره چک کن"
+                        if (!ok) {
+                            pendingUpdateApk = null
+                            pendingUpdateSession = null
+                        }
+                        return@clickable
+                    }
+                    // Confirm step: download only on the
+                    // second tap, size already shown.
+                    if (retainedSession != null &&
+                        retainedApk == null) {
+                        updateBusy = true
+                        settingsScope.launch {
+                          try {
+                            val dl = app.kaveh.vpn.update
+                                .DeltaAndroid.download(
+                                    settingsContext,
+                                    retainedSession)
+                                { _, msg ->
+                                    updateStatus = msg }
+                            when (dl) {
+                                is app.kaveh.vpn.update
+                                    .DeltaAndroid
+                                    .DownloadResult.Ready -> {
+                                    pendingUpdateApk =
+                                        dl.apkFile.absolutePath
+                                    if (app.kaveh.vpn.update
+                                            .DeltaAndroid
+                                            .canInstall(
+                                                settingsContext)) {
+                                        val ok = app.kaveh
+                                            .vpn.update
+                                            .DeltaAndroid
+                                            .install(
+                                                settingsContext,
+                                                dl.apkFile,
+                                                retainedSession)
+                                        updateStatus = if (ok)
+                                            dl.messageFa +
+                                                "؛ نصب شروع شد"
+                                        else "نصب شروع نشد؛ " +
+                                            "دوباره تلاش کن"
+                                    } else {
+                                        updateStatus =
+                                            "دانلود تموم شد؛ " +
+                                            "اجازه‌ی نصب رو " +
+                                            "بده و برگرد، " +
+                                            "بعد همین دکمه رو بزن"
+                                        app.kaveh.vpn.update
+                                            .DeltaAndroid
+                                            .openInstallPermissionSettings(
+                                                settingsContext)
+                                    }
+                                }
+                                is app.kaveh.vpn.update
+                                    .DeltaAndroid
+                                    .DownloadResult.Failed ->
+                                    updateStatus = dl.messageFa
+                            }
+                          } finally { updateBusy = false }
+                        }
+                        return@clickable
+                    }
                     updateStatus = "در حال چک…"
                     updateBusy = true
                     settingsScope.launch {
                       try {
-                        // Delta update first (signed manifest);
-                        // until a manifest is published it
-                        // reports no in-app update and we fall
-                        // back to the plain release check.
                         val check = app.kaveh.vpn.update
                             .DeltaAndroid.check(
                                 settingsContext) { msg ->
@@ -7302,42 +7516,13 @@ private fun SettingsScreen(statusMsg: String = "",
                             is app.kaveh.vpn.update
                                 .DeltaAndroid.CheckResult
                                 .Available -> {
+                                pendingUpdateSession =
+                                    check.session
+                                pendingUpdateApk = null
                                 updateStatus =
-                                    check.session.messageFa
-                                val dl = app.kaveh.vpn.update
-                                    .DeltaAndroid.download(
-                                        settingsContext,
-                                        check.session)
-                                    { _, msg ->
-                                        updateStatus = msg }
-                                when (dl) {
-                                    is app.kaveh.vpn.update
-                                        .DeltaAndroid
-                                        .DownloadResult.Ready -> {
-                                        updateStatus = dl.messageFa
-                                        if (app.kaveh.vpn.update
-                                                .DeltaAndroid
-                                                .canInstall(
-                                                    settingsContext))
-                                            app.kaveh.vpn.update
-                                                .DeltaAndroid
-                                                .install(
-                                                    settingsContext,
-                                                    dl.apkFile)
-                                        else {
-                                            updateStatus =
-                                                "اجازه‌ی نصب رو بده، بعد دوباره چک کن"
-                                            app.kaveh.vpn.update
-                                                .DeltaAndroid
-                                                .openInstallPermissionSettings(
-                                                    settingsContext)
-                                        }
-                                    }
-                                    is app.kaveh.vpn.update
-                                        .DeltaAndroid
-                                        .DownloadResult.Failed ->
-                                        updateStatus = dl.messageFa
-                                }
+                                    check.session.messageFa +
+                                    " — برای دانلود و نصب " +
+                                    "دوباره همین دکمه رو بزن"
                             }
                             else -> {
                                 updateStatus = withContext(
@@ -7351,7 +7536,9 @@ private fun SettingsScreen(statusMsg: String = "",
                                         rel == null ->
                                             "چک آپدیت نشد؛ اینترنت رو چک کن"
                                         UpdateCheck.isNewer(
-                                            rel.tag) ->
+                                            rel.tag,
+                                            installedVersionName(
+                                                settingsContext)) ->
                                             "نسخه‌ی جدید ${rel.tag} اومده: " +
                                                 rel.url
                                         else ->
@@ -7366,7 +7553,13 @@ private fun SettingsScreen(statusMsg: String = "",
                       }
                     }
                 }.padding(horizontal = 16.dp, vertical = 10.dp)) {
-                Text("چک کن", color = Navy,
+                Text(when {
+                        pendingUpdateApk != null ->
+                            "نصب آپدیت"
+                        pendingUpdateSession != null ->
+                            "دانلود و نصب"
+                        else -> "چک کن" },
+                    color = Navy,
                     fontWeight = FontWeight.Bold, fontSize = 14.sp)
             }
         }
@@ -7484,7 +7677,7 @@ private fun SettingsScreen(statusMsg: String = "",
                 modifier = Modifier.clickable {
                     aboutOpen = !aboutOpen })
             if (!aboutOpen)
-                Text("Kaveh v0.3 beta",
+                Text("Kaveh v" + installedVersionName(settingsContext),
                     color = Muted, fontSize = 13.sp)
             if (aboutOpen) {
                 Spacer(Modifier.height(8.dp))
@@ -7565,6 +7758,14 @@ private fun SettingsScreen(statusMsg: String = "",
                     "and attribution ship with the app."),
                     color = Muted, fontSize = 13.sp)
             }
+            if (prefs.getBoolean("proxy_mode", false)) {
+                Spacer(Modifier.height(8.dp))
+                Text("حالت پروکسی روشنه: SOCKS5 روی " +
+                    "127.0.0.1:10808 با یوزر kaveh و پسورد " +
+                    KavehVpnService.sharingPassword(prefs) +
+                    " — تو اپ دیگه همینو بزن.",
+                    color = Gold, fontSize = 13.sp)
+            }
             if (prefs.getBoolean("connection_sharing", false)) {
                 Spacer(Modifier.height(8.dp))
                 Text("اشتراک اتصال روشنه: پروکسی SOCKS5 " +
@@ -7579,7 +7780,7 @@ private fun SettingsScreen(statusMsg: String = "",
             Text(geoStatus, color = Muted, fontSize = 13.sp)
             Spacer(Modifier.height(8.dp))
         }
-        Text("Kaveh v0.3 beta — Xray + OpenVPN + SSTP + L2TP + " +
+        Text("Kaveh v" + installedVersionName(settingsContext) + " — Xray + OpenVPN + SSTP + L2TP + " +
             "OpenConnect، جئوی کامل FDeghy فشرده تو APK",
             color = Muted, fontSize = 12.sp)
     }
@@ -7744,7 +7945,13 @@ private fun AutoConnectAppsRow(prefs: android.content.SharedPreferences) {
                     fontSize = 16.sp)
                 Text("برنامه‌های انتخابی رو باز کنی خودش وصل می‌شه، " +
                     "ببندی بعد چند ثانیه قطع می‌کنه. نیاز به اجازه " +
-                    "Usage Access داره تا بفهمه کدوم برنامه جلوئه.",
+                    "Usage Access داره تا بفهمه کدوم برنامه جلوئه. " +
+                    "بعد از ریبوت خودش شروع می‌شه؛ اگه گوشی نذاشت، " +
+                    "بعد از ریبوت یک بار اپ را باز کن. " +
+                    "⚠ اگه Always-on VPN تو تنظیمات گوشی " +
+                    "روشنه، با این گزینه نجنگ: سیستم بعد از " +
+                    "قطع خودکار دوباره وصل می‌کنه؛ یکی رو " +
+                    "خاموش کن.",
                     color = Muted, fontSize = 12.sp)
             }
             Switch(checked = enabled, onCheckedChange = { on ->

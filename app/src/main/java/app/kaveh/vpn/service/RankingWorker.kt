@@ -132,16 +132,18 @@ class RankingWorker(context: Context, params: WorkerParameters) :
                         // user may have connected this Amnezia
                         // peer while the run was in flight.
                         if (isConnectedAmnezia(cfg))
-                            cfg.key to app.kaveh.vpn.core
-                                .HandshakeResult(false, null,
-                                    "connected", infraError = true)
+                            cfg.key to (cfg to app.kaveh.vpn
+                                .core.HandshakeResult(false,
+                                    null, "connected",
+                                    infraError = true))
                         else {
                             // Global probe cap shared with UI.
                             app.kaveh.vpn.core.TestPlan
                                 .globalTestSemaphore.acquire()
                             try {
-                                cfg.key to HandshakeTester.test(
-                                    cfg, timeoutMs = 3000)
+                                cfg.key to (cfg to
+                                    HandshakeTester.test(
+                                        cfg, timeoutMs = 3000))
                             } finally {
                                 app.kaveh.vpn.core.TestPlan
                                     .globalTestSemaphore.release()
@@ -164,8 +166,15 @@ class RankingWorker(context: Context, params: WorkerParameters) :
                 // write nothing, never resurrect the snapshot.
                 if (current.isNotEmpty()) {
                     val merged = current.map { cfg ->
-                        results[cfg.key]?.let {
-                            RankingMerge.merge(cfg, it) } ?: cfg }
+                        results[cfg.key]?.let { (snap, r) ->
+                            // Bug 32: credentials rotated
+                            // mid-run -> stale ping must
+                            // not land on the new config.
+                            if (RankingMerge
+                                    .dialIdentitySame(
+                                        snap, cfg))
+                                RankingMerge.merge(cfg, r)
+                            else cfg } ?: cfg }
                     SecureConfigStore.writeConfigs(
                         applicationContext, merged)
                 }

@@ -192,11 +192,29 @@ object SecureConfigStore {
                             sha256Hex(f.readBytes()) == hash
                         }.getOrDefault(false)
                 } == true
-                if (dup) { file.delete(); return }
+                if (dup) {
+                    // Touch kept copy (bug 36): prune is
+                    // by mtime, the original looked oldest
+                    // and got pruned first.
+                    dir.listFiles { f ->
+                        f.name.startsWith(
+                            "configs.txt.corrupt-")
+                    }?.filter { f ->
+                        f.length() == file.length() &&
+                            runCatching {
+                                sha256Hex(f.readBytes()) ==
+                                    hash }
+                                .getOrDefault(false)
+                    }?.forEach {
+                        it.setLastModified(
+                            System.currentTimeMillis()) }
+                    file.delete(); return
+                }
             }
             val dest = File(dir,
                 "configs.txt.corrupt-" +
-                    System.currentTimeMillis())
+                    System.currentTimeMillis() + "-" +
+                    System.nanoTime())
             var moved = false
             if (file.length() in 1..MAX_CONFIG_FILE_BYTES) {
                 try {
@@ -213,7 +231,11 @@ object SecureConfigStore {
             }
             if (!moved) {
                 if (file.renameTo(dest)) moved = true
-                else if (file.copyTo(dest, true).exists()) {
+                else if (file.length() <=
+                        MAX_CONFIG_FILE_BYTES &&
+                    file.copyTo(dest, true).exists()) {
+                    // Oversized: rename-only, never copy
+                    // a giant file (bug 35).
                     file.delete(); moved = true
                 }
             }
@@ -255,8 +277,15 @@ object SecureConfigStore {
         val texts = recoveryFiles(context).map { f ->
             runCatching { f.readText() }.getOrNull() }
         val plain = ConfigRecoveryPolicy.firstRecoverable(
-            texts) { decryptText(it,
-                SecureBox.CONFIGS_CONTEXT) } ?: return null
+            texts, { decryptText(it,
+                SecureBox.CONFIGS_CONTEXT) }) { p ->
+            if (ConfigRecoveryPolicy.isCorruptPlain(p) {
+                    val r = ConfigStore
+                        .deserializeAllWithReport(it)
+                    r.configs.size to r.badLines })
+                -1
+            else ConfigStore.unpackFromStorage(p).size
+        } ?: return null
         return runCatching {
             ConfigStore.unpackFromStorage(plain)
         }.getOrNull()
@@ -269,19 +298,31 @@ object SecureConfigStore {
      *  caller merges. Null = still unrecoverable. */
     fun tryRecover(context: Context):
             List<ServerConfig>? = synchronized(storeLock) {
+        val file = File(context.filesDir, "configs.txt")
+        val currentPlain = if (file.exists() &&
+            file.length() in 1..MAX_CONFIG_FILE_BYTES)
+            runCatching { file.readText() }.getOrNull()
+                ?.let { decryptText(it,
+                    SecureBox.CONFIGS_CONTEXT) } else null
+        val currentReadable = currentPlain != null &&
+            !ConfigRecoveryPolicy.isCorruptPlain(
+                currentPlain) {
+                val r = ConfigStore
+                    .deserializeAllWithReport(it)
+                r.configs.size to r.badLines }
+        // Bug 37: readable current store -> recovery is a
+        // no-op. Merging an older .bak resurrected
+        // configs the user had deleted.
+        if (currentReadable) {
+            lastReadError = null
+            return@synchronized null
+        }
         val recovered = recoverFromCandidates(context)
             ?: run {
                 lastReadError = READ_ERROR_FA
                 return@synchronized null
             }
-        val file = File(context.filesDir, "configs.txt")
-        val currentReadable = file.exists() &&
-            file.length() in 1..MAX_CONFIG_FILE_BYTES &&
-            runCatching { file.readText() }.getOrNull()
-                ?.let { decryptText(it,
-                    SecureBox.CONFIGS_CONTEXT) } != null
-        if (!currentReadable)
-            writeConfigsLocked(context, recovered)
+        writeConfigsLocked(context, recovered)
         lastReadError = null
         recovered
     }
@@ -302,6 +343,17 @@ object SecureConfigStore {
             val plain = decryptText(rawText,
                 SecureBox.CONFIGS_CONTEXT)
             if (plain == null) {
+                quarantine(file)
+                autoRecoverLocked(context)
+            } else if (ConfigRecoveryPolicy
+                    .isCorruptPlain(plain) {
+                        val r = ConfigStore
+                            .deserializeAllWithReport(it)
+                        r.configs.size to r.badLines }) {
+                // Empty/garbage file (bug 33): was read as
+                // "user deleted everything" and the next
+                // save destroyed .bak too. Quarantine +
+                // recover instead.
                 quarantine(file)
                 autoRecoverLocked(context)
             } else {
@@ -369,6 +421,11 @@ object SecureConfigStore {
     private fun writeConfigsLocked(
             context: Context, configs: List<ServerConfig>) {
         val file = File(context.filesDir, "configs.txt")
+        // Bug 35: oversized existing store was rename-
+        // overwritten with no quarantine.
+        if (file.exists() &&
+            file.length() > MAX_CONFIG_FILE_BYTES)
+            quarantine(file)
         // Never overwrite an unreadable store in place:
         // quarantine it first so the data stays
         // recoverable (one-way loss on key trouble).
@@ -389,9 +446,42 @@ object SecureConfigStore {
             file.length() in 1..MAX_CONFIG_FILE_BYTES) {
             val existing = runCatching { file.readText() }
                 .getOrNull()
-            if (existing != null &&
-                decryptText(existing,
-                    SecureBox.CONFIGS_CONTEXT) != null) {
+            val existingPlain = existing?.let {
+                decryptText(it, SecureBox.CONFIGS_CONTEXT) }
+            // Bug 33: never let an empty/garbage existing
+            // store overwrite a usable .bak.
+            val bakUsable = File(context.filesDir,
+                "configs.txt.bak").let { bak ->
+                bak.exists() && bak.length() in
+                    1..MAX_CONFIG_FILE_BYTES &&
+                    runCatching { bak.readText() }
+                        .getOrNull()?.let {
+                            decryptText(it,
+                                SecureBox.CONFIGS_CONTEXT)
+                        }?.let { p ->
+                            !ConfigRecoveryPolicy
+                                .isCorruptPlain(p) { t ->
+                                    val r = ConfigStore
+                                        .deserializeAllWithReport(t)
+                                    r.configs.size to
+                                        r.badLines } &&
+                            runCatching {
+                                ConfigStore
+                                    .unpackFromStorage(p)
+                                    .isNotEmpty() }
+                                .getOrDefault(false)
+                        } == true }
+            val existingWorthBak = existingPlain != null &&
+                !ConfigRecoveryPolicy.isCorruptPlain(
+                    existingPlain) { t ->
+                    val r = ConfigStore
+                        .deserializeAllWithReport(t)
+                    r.configs.size to r.badLines } &&
+                (runCatching {
+                    ConfigStore.unpackFromStorage(
+                        existingPlain).isNotEmpty() }
+                    .getOrDefault(false) || !bakUsable)
+            if (existing != null && existingWorthBak) {
                 runCatching {
                     val bakTmp = File(context.filesDir,
                         "configs.txt.bak.tmp")
@@ -448,12 +538,35 @@ object SecureConfigStore {
  *  wins, unreadable/missing candidates are skipped, never
  *  guessed. Pure, tested. */
 internal object ConfigRecoveryPolicy {
+    /** First candidate that decrypts AND parses to a
+     *  non-empty store wins (bug 34: first decryptable
+     *  could be garbage/empty and shadowed a good older
+     *  copy). Valid-empty is only a fallback. */
     fun firstRecoverable(texts: List<String?>,
-            decrypt: (String) -> String?): String? {
+            decrypt: (String) -> String?,
+            parseCount: (String) -> Int = { 1 }): String? {
+        var validEmpty: String? = null
         for (t in texts) {
             if (t.isNullOrBlank()) continue
-            decrypt(t)?.let { return it }
+            val plain = decrypt(t) ?: continue
+            if (plain.isBlank()) continue
+            val n = runCatching { parseCount(plain) }
+                .getOrDefault(-1)
+            if (n > 0) return plain
+            if (n == 0 && validEmpty == null)
+                validEmpty = plain
         }
-        return null
+        return validEmpty
+    }
+
+    /** Store plaintext health (bug 33): blank or
+     *  non-blank-but-unparseable is corrupt, NOT a legit
+     *  empty store (legit empty is KAVEHGZ1-packed). */
+    fun isCorruptPlain(plain: String,
+            parse: (String) -> Pair<Int, Int>): Boolean {
+        if (plain.isBlank()) return true
+        if (plain.startsWith("KAVEHGZ1:")) return false
+        val (configs, bad) = parse(plain)
+        return configs == 0 && bad > 0
     }
 }

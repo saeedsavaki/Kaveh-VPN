@@ -58,6 +58,7 @@ class AutoConnectService : Service() {
     @Volatile private var pendingConfigId: String? = null
     @Volatile private var pendingSinceMs: Long = 0
     private var leaveAtMs: Long = 0
+    @Volatile private var loopStartId: Int = 0
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -78,11 +79,12 @@ class AutoConnectService : Service() {
             AppLog.add("اتصال خودکار شروع نشد: " +
                 CoreLogMask.mask(
                     e.message ?: e.javaClass.simpleName))
-            stopSelf()
+            stopSelf(startId)
             return START_NOT_STICKY
         }
         if (!running.compareAndSet(false, true))
             return START_STICKY
+        loopStartId = startId
         worker = thread(name = "kaveh-autoconnect",
             isDaemon = true) { loop() }
         return START_STICKY
@@ -168,6 +170,10 @@ class AutoConnectService : Service() {
                 val pm = getSystemService(
                     android.os.PowerManager::class.java)
                 if (pm != null && !pm.isInteractive) {
+                    // Leave-disconnect must still fire
+                    // screen-off (bug 2: sleep+continue
+                    // skipped it all night, tunnel stayed).
+                    checkLeaveDisconnect(now)
                     Thread.sleep(15_000)
                     continue
                 }
@@ -186,22 +192,7 @@ class AutoConnectService : Service() {
                     lastPkg = foreground
                     onForeground(foreground, selected)
                 }
-                if (leaveAtMs in 1..now &&
-                    (connectedByUs.get() ||
-                        pendingConfigId != null)) {
-                    val ours = connectedConfigId
-                        ?: pendingConfigId
-                    if (ours != null &&
-                        (VpnState.connectedConfigId == ours ||
-                            VpnState.connectingConfigId == ours))
-                        disconnect()
-                    else {
-                        connectedByUs.set(false)
-                        connectedConfigId = null
-                        pendingConfigId = null
-                    }
-                    leaveAtMs = 0
-                }
+                checkLeaveDisconnect(now)
                 Thread.sleep(2000)
             } catch (e: InterruptedException) {
                 break
@@ -213,7 +204,27 @@ class AutoConnectService : Service() {
         running.set(false)
         try { stopForeground(STOP_FOREGROUND_REMOVE) }
         catch (e: Exception) { }
-        stopSelf()
+        // Only stop if no newer start arrived (bug 3).
+        stopSelf(loopStartId)
+    }
+
+    private fun checkLeaveDisconnect(now: Long) {
+        if (leaveAtMs in 1..now &&
+            (connectedByUs.get() ||
+                pendingConfigId != null)) {
+            val ours = connectedConfigId
+                ?: pendingConfigId
+            if (ours != null &&
+                (VpnState.connectedConfigId == ours ||
+                    VpnState.connectingConfigId == ours))
+                disconnect()
+            else {
+                connectedByUs.set(false)
+                connectedConfigId = null
+                pendingConfigId = null
+            }
+            leaveAtMs = 0
+        }
     }
 
     private fun onForeground(pkg: String, selected: Set<String>) {

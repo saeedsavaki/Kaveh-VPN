@@ -404,7 +404,13 @@ object XrayConfigBuilder {
             if (dohOnly) {
                 if (ip in DOH_IPS)
                     listOf("https://$ip/dns-query")
-                else listOf("https://1.1.1.1/dns-query")
+                else {
+                    // Bug 30: substitution was silent.
+                    AppLog.add("DNS مستقیم فقط DoH می‌ره؛ " +
+                        "$ip DoH نداره، به‌جاش " +
+                        "1.1.1.1 (Cloudflare) استفاده شد")
+                    listOf("https://1.1.1.1/dns-query")
+                }
             } else {
                 val primary = if (ip in DOH_IPS)
                     "https://$ip/dns-query"
@@ -426,11 +432,14 @@ object XrayConfigBuilder {
         if (c.protocol != Protocol.WIREGUARD &&
             c.protocol != Protocol.AMNEZIAWG &&
             c.protocol != Protocol.MASQUE) return emptyList()
-        return c.params["dns"].orEmpty()
+        val raw = c.params["dns"].orEmpty()
             .split(',', ';', ' ', '\t')
-            .map { it.trim() }
-            .filter { IpValidation.isValidIp(it) }
-            .distinct()
+            .map { it.trim() }.filter { it.isNotEmpty() }
+        val valid = raw.filter { IpValidation.isValidIp(it) }
+        if (valid.size != raw.size)
+            AppLog.add("DNS نامعتبر تو کانفیگ رد شد: " +
+                (raw - valid.toSet()).joinToString(","))
+        return valid.distinct()
     }
 
     /** WireGuard MTU from the config, when sane. */
@@ -472,6 +481,36 @@ object XrayConfigBuilder {
      *  wholly absent family is blocked. */
     internal fun wgAbsentFamilyBlock(c: ServerConfig):
             String? {
+        // Bug 29: interface-address family mismatch.
+        // MASQUE without a v6 address, or WG whose
+        // Address lacks a family AllowedIPs carries:
+        // that family blackholed inside the peer. Block
+        // it explicitly + dnsQueryStrategy follows.
+        if (c.protocol == Protocol.MASQUE) {
+            val addrs = c.params.nb("address")?.split(',')
+                ?.map { it.trim() }.orEmpty()
+            if (addrs.none { ':' in it }) return "::/0"
+            if (addrs.none { ':' !in it && it.isNotEmpty() })
+                return "0.0.0.0/0"
+            return null
+        }
+        if (c.protocol == Protocol.WIREGUARD) {
+            val addrs = c.params.nb("address")?.split(',')
+                ?.map { it.trim() }
+                ?.filter { it.isNotEmpty() }.orEmpty()
+            val allowedAll = (c.params.nb("allowedIPs")
+                ?: c.params.nb("allowedIps"))?.split(',')
+                ?.map { it.trim() }
+                ?.filter { it.isNotEmpty() }
+                ?: listOf("0.0.0.0/0", "::/0")
+            val addrV4 = addrs.any { ':' !in it }
+            val addrV6 = addrs.any { ':' in it }
+            val allowV4 = allowedAll.any { ':' !in it }
+            val allowV6 = allowedAll.any { ':' in it }
+            if (allowV6 && !addrV6 && addrV4) return "::/0"
+            if (allowV4 && !addrV4 && addrV6)
+                return "0.0.0.0/0"
+        }
         val allowed = wgSplitAllowed(c) ?: return null
         val hasV4 = allowed.any { ':' !in it }
         val hasV6 = allowed.any { ':' in it }
@@ -526,6 +565,17 @@ object XrayConfigBuilder {
                     it.joinToString(", ") { t -> "\"$t\"" } +
                     "], " } ?: "") +
             "\"port\": \"53\", \"outboundTag\": \"dns-out\"}"
+        // Private DNS strict DoT (bug 21): tun :853 ->
+        // proxy BEFORE geo/private-direct, so strict
+        // resolver traffic cannot leak direct or ride
+        // the LAN-direct rule to a local resolver.
+        if (dnsInboundTags != null &&
+            "tun" in dnsInboundTags)
+            rules += "{\"type\": \"field\", " +
+                "\"inboundTag\": [\"tun\"], " +
+                "\"network\": \"tcp\", " +
+                "\"port\": \"853\", " +
+                "\"outboundTag\": \"proxy\"}"
         // IPv6-off block BEFORE the WG split rule: a v6
         // AllowedIPs entry must not tunnel v6 while off.
         if (!ipv6) rules += "{\"type\": \"field\", " +
@@ -697,12 +747,24 @@ object XrayConfigBuilder {
     internal fun dnsModuleTag(config: ServerConfig,
                               dnsServer: String): String {
         val wgSplit = wgSplitAllowed(config)
-        val upstreamIp = wgDnsServers(config).firstOrNull()
-            ?: DnsGroup.parse(dnsServer).first()
-        return if (wgSplit != null &&
-            wgSplit.none { ipv4InCidr(upstreamIp, it) } &&
-            ':' !in upstreamIp) "direct" else "proxy"
+            ?: return "proxy"
+        // Validate ALL upstreams (bug 30): first inside
+        // AllowedIPs + second outside meant the fallback
+        // resolver was dropped by the peer. Any outside
+        // (v4) upstream -> whole module direct-DoH.
+        val upstreams = wgDnsServers(config)
+            .ifEmpty { DnsGroup.parse(dnsServer) }
+        val anyOutside = upstreams.any { ip ->
+            ':' !in ip &&
+                wgSplit.none { ipv4InCidr(ip, it) } }
+        return if (anyOutside) "direct" else "proxy"
     }
+
+    /** Private/LAN CIDRs (explicit, no geo dependency). */
+    internal val PRIVATE_CIDRS = listOf(
+        "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+        "169.254.0.0/16", "100.64.0.0/10", "127.0.0.0/8",
+        "fc00::/7", "fe80::/10", "::1/128")
 
     /** udp:false / udp-only routing block, shared by
      *  build/buildForTest: a udp-only config's TCP is
@@ -800,6 +862,28 @@ object XrayConfigBuilder {
         // handing it blocked-family answers.
         rules += "{\"type\": \"field\", \"inboundTag\": " +
             "[\"health\"], \"outboundTag\": \"proxy\"}"
+        // Bug 26: sharing SOCKS must never reach private
+        // LAN (WG-split direct tail / Happ / geo direct
+        // made the home network reachable from LAN
+        // devices with sharing creds). Block before all
+        // direct rules.
+        if (sharing) rules +=
+            "{\"type\": \"field\", \"inboundTag\": " +
+            "[\"socks\"], \"ip\": [" +
+            PRIVATE_CIDRS.joinToString(",") {
+                "\"$it\"" } +
+            "], \"outboundTag\": \"block\"}"
+        // Bug 25: private/LAN direct from TUN is
+        // unconditional (was iran-direct-only, so Happ /
+        // iran-off sent LAN into the proxy). Explicit
+        // CIDRs, no geo dependency. WG-split proxy rule
+        // above still wins for split-included ranges.
+        if (!proxyMode) rules +=
+            "{\"type\": \"field\", \"inboundTag\": " +
+            "[\"tun\"], \"ip\": [" +
+            PRIVATE_CIDRS.joinToString(",") {
+                "\"$it\"" } +
+            "], \"outboundTag\": \"direct\"}"
         // Happ rules after safety + WG-split proxy rule,
         // before the WG-split direct tail; there the tail
         // owns unmatched traffic, so drop Happ catch-all.
@@ -817,14 +901,6 @@ object XrayConfigBuilder {
                 "\"outboundTag\": \"direct\"}"
             rules += "{\"type\": \"field\", \"ip\": " +
                 "[\"geoip:ir\"], " +
-                "\"outboundTag\": \"direct\"}"
-            // Private/LAN direct ONLY from the TUN: via
-            // the loopback/LAN SOCKS inbound any app (or
-            // LAN device with sharing creds) could reach
-            // the home network through Kaveh.
-            if (!proxyMode) rules +=
-                "{\"type\": \"field\", \"inboundTag\": " +
-                "[\"tun\"], \"ip\": [\"geoip:private\"], " +
                 "\"outboundTag\": \"direct\"}"
         }
         if (wgSplit != null)
@@ -854,10 +930,17 @@ object XrayConfigBuilder {
         // the shareOnLan case that keeps those credentials.
         val shareOnLan = sharing && sharingUser.isNotBlank() &&
             sharingPass.isNotBlank()
-        val socksUser = if (shareOnLan) sharingUser
-            else "kaveh-local"
-        val socksPass = if (shareOnLan) sharingPass
-            else randomSocksPass()
+        // Bug 27: proxy mode loopback SOCKS had a random
+        // unknown password — unusable in other apps.
+        // With caller creds it uses them (shown in
+        // Settings); listen stays loopback unless sharing.
+        val usableLoopback = proxyMode &&
+            sharingUser.isNotBlank() &&
+            sharingPass.isNotBlank()
+        val socksUser = if (shareOnLan || usableLoopback)
+            sharingUser else "kaveh-local"
+        val socksPass = if (shareOnLan || usableLoopback)
+            sharingPass else randomSocksPass()
         val shareAuthJson =
             ", \"auth\": \"password\", \"accounts\": " +
                 "[{\"user\": \"${esc(socksUser)}\", " +
@@ -1265,7 +1348,19 @@ object XrayConfigBuilder {
                 // so the param is kept but never emitted.
                 val fpJson = knownFingerprint(p.nb("fp"))?.let {
                     ", \"fingerprint\": \"${esc(it)}\"" } ?: ""
-                parts += """"tlsSettings": {"serverName": "${esc(sni)}",
+                // disable_sni (bug 31): honour only with a
+                // pin/vcn to verify against; otherwise the
+                // cert name check has nothing to bind to.
+                val disableSni = p.nb("disable_sni")
+                    ?.lowercase() in setOf("1", "true", "yes")
+                if (disableSni && pins.isEmpty() &&
+                    p.nb("vcn") == null)
+                    throw IllegalArgumentException(
+                        "این کانفیگ disable_sni داره ولی " +
+                            "پین گواهی نداره؛ کاوه نمی‌تونه " +
+                            "امن وصل شه.")
+                val sniOut = if (disableSni) "" else sni
+                parts += """"tlsSettings": {"serverName": "${esc(sniOut)}",
                     $pinJson$vcnJson$echJson"alpn": [$alpnJson]$fpJson}"""
             } else {
                 // pbk/sid and the long publicKey/shortId spellings
@@ -1584,10 +1679,11 @@ object XrayConfigBuilder {
             pass.toByteArray(Charsets.UTF_8).size > 255)
             throw IllegalArgumentException(
                 "نام کاربری/رمز SOCKS/HTTP طولانی‌تر از ۲۵۵ بایته؛ وصل نمی‌شه.")
-        // Username with NO password: SOCKS5 user/pass auth
-        // with an empty password is rejected by most
-        // servers; dial no-auth instead of a broken pair.
-        if (pass.isEmpty()) return ""
+        // Username with NO password (bug 31): silently
+        // dialing no-auth hid a broken credential pair.
+        if (pass.isEmpty()) throw IllegalArgumentException(
+            "یوزر SOCKS/HTTP بدون پسورده؛ کانفیگ ناقصه " +
+                "و وصل نمی‌شه.")
         return """, "users": [{"user": "${esc(user)}",
             "pass": "${esc(pass)}"}]"""
     }
