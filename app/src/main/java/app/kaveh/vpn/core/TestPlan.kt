@@ -89,9 +89,11 @@ object TestPlan {
         // Sticky within tolerance: the selected server
         // keeps the win over a barely-faster fresh answer
         // (LxBox urltest tolerance, see BestPicker).
+        // Key ONLY, never bare id: a stale same-id copy in
+        // another group must not win on this sweep's fresh
+        // answer for its twin.
         BestPicker.pickBestSticky(
-            tested.filter { it.key in freshOkIds ||
-                it.id in freshOkIds }, currentId)
+            tested.filter { it.key in freshOkIds }, currentId)
 
     /** Global cap across every concurrent sweep/picker/single
      *  test: section test (12) + Xray real stage (8) + picker

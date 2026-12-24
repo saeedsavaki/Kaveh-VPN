@@ -461,6 +461,112 @@ object XrayConfigBuilder {
         return if (fullV4 && fullV6) null else allowed
     }
 
+    /** Address family a full-family WG config does NOT
+     *  carry, as the CIDR that must be blocked, or null.
+     *  AllowedIPs=0.0.0.0/0 with IPv6 on: the TUN captures
+     *  ::/0, the WG-split proxy rule matches only v4, and
+     *  v6 fell through to the split direct tail — a plain
+     *  IPv6 leak outside the tunnel (and the mirror image
+     *  for ::/0-only). A partial entry of the other family
+     *  is explicit split intent and is left alone; only a
+     *  wholly absent family is blocked. */
+    internal fun wgAbsentFamilyBlock(c: ServerConfig):
+            String? {
+        val allowed = wgSplitAllowed(c) ?: return null
+        val hasV4 = allowed.any { ':' !in it }
+        val hasV6 = allowed.any { ':' in it }
+        // Full-family entry in any spelling ("0.0.0.0/00",
+        // "0:0:0:0:0:0:0:0/0"), not just the canonical one.
+        fun isFull(entry: String, v6: Boolean): Boolean {
+            if ((':' in entry) != v6) return false
+            val addr = entry.substringBefore('/')
+            val prefix = entry.substringAfter('/', "")
+                .toIntOrNull() ?: return false
+            return prefix == 0 &&
+                addr.all { it == '0' || it == '.' || it == ':' }
+        }
+        return when {
+            allowed.any { isFull(it, false) } && !hasV6 ->
+                "::/0"
+            allowed.any { isFull(it, true) } && !hasV4 ->
+                "0.0.0.0/0"
+            else -> null
+        }
+    }
+
+    /** DNS query strategy matching the families the tunnel
+     *  can actually carry: a blocked absent family must not
+     *  be handed to apps/health as AAAA/A answers they then
+     *  dial into the blackhole. */
+    internal fun dnsQueryStrategy(c: ServerConfig,
+                                  ipv6: Boolean): String =
+        when (wgAbsentFamilyBlock(c)) {
+            "::/0" -> "UseIPv4"
+            "0.0.0.0/0" -> "UseIPv6"
+            else -> if (ipv6) "UseIP" else "UseIPv4"
+        }
+
+    /** Safety routing rules shared by build/buildForTest,
+     *  in order: app DNS (port 53) to dns-out, IPv6-off
+     *  blackhole, udp-mode block, WG-split proxy rule, and
+     *  the absent-family block. Geo/Happ/split-direct rules
+     *  are NOT here: build adds them after, buildForTest
+     *  deliberately has no geo (stale assets must not fail
+     *  a test) and no direct tail. [dnsInboundTags] is
+     *  null in the test config (no inbounds exist to scope
+     *  to; the port-53 rule then matches any inbound). */
+    internal fun safetyRules(c: ServerConfig,
+                             ipv6: Boolean,
+                             dnsInboundTags: List<String>?):
+            List<String> {
+        val rules = mutableListOf<String>()
+        rules += "{\"type\": \"field\", " +
+            (dnsInboundTags?.let {
+                "\"inboundTag\": [" +
+                    it.joinToString(", ") { t -> "\"$t\"" } +
+                    "], " } ?: "") +
+            "\"port\": \"53\", \"outboundTag\": \"dns-out\"}"
+        // IPv6-off block BEFORE the WG split rule: a v6
+        // AllowedIPs entry must not tunnel v6 while off.
+        if (!ipv6) rules += "{\"type\": \"field\", " +
+            "\"ip\": [\"::/0\"], \"outboundTag\": \"block\"}"
+        // udp:false / network=tcp configs: non-DNS UDP is
+        // blocked, never blackholed through the proxy.
+        udpModeRule(c)?.let { rules += it }
+        val wgSplit = wgSplitAllowed(c)
+        if (wgSplit != null) {
+            val ips = wgSplit.joinToString(",") {
+                "\"${esc(it)}\"" }
+            rules += "{\"type\": \"field\", " +
+                "\"ip\": [$ips], " +
+                "\"outboundTag\": \"proxy\"}"
+        }
+        // Absent-family block BEFORE Happ/geo/direct tail:
+        // nothing downstream may resurrect the family the
+        // WG peer does not carry into a direct route.
+        wgAbsentFamilyBlock(c)?.let { cidr ->
+            rules += "{\"type\": \"field\", " +
+                "\"ip\": [\"$cidr\"], " +
+                "\"outboundTag\": \"block\"}"
+        }
+        return rules
+    }
+
+    private val socksRandom = java.security.SecureRandom()
+
+    /** Random per-build SOCKS password for inbounds nobody
+     *  is meant to log into (loopback 10808 with sharing
+     *  off, health 10809 when the caller supplied none):
+     *  auth is always on, the credential simply is not
+     *  shared with anyone. Internal users ride 10809 with
+     *  the service's health pass, never 10808. */
+    internal fun randomSocksPass(): String {
+        val chars = "abcdefghjkmnpqrstuvwxyz23456789"
+        return (1..24).map {
+            chars[socksRandom.nextInt(chars.length)]
+        }.joinToString("")
+    }
+
     private fun ipv4InCidr(ip: String, cidr: String): Boolean {
         val parts = cidr.split('/')
         if (parts.size != 2 || ':' in parts[0]) return false
@@ -488,7 +594,8 @@ object XrayConfigBuilder {
                         extraServers: List<String> = emptyList(),
                         iranDirect: Boolean = false,
                         happ: HappCompiled? = null,
-                        dohOnly: Boolean = false):
+                        dohOnly: Boolean = false,
+                        queryStrategy: String? = null):
             String {
         // Iranian domains resolve DIRECT via DoH (not the
         // proxy upstream, not the ISP resolver): the answer
@@ -517,7 +624,8 @@ object XrayConfigBuilder {
             ", \"hosts\": $it" } ?: ""
         return "{\"servers\": [$servers], " +
             "\"tag\": \"dns-module\", \"queryStrategy\": " +
-            "\"${if (ipv6) "UseIP" else "UseIPv4"}\"$hosts}"
+            "\"${queryStrategy
+                ?: if (ipv6) "UseIP" else "UseIPv4"}\"$hosts}"
     }
 
     /** Fragment/noise only make sense on a TLS ClientHello
@@ -668,10 +776,6 @@ object XrayConfigBuilder {
         val wgSplit = wgSplitAllowed(config)
         val dnsUpstreamTag = dnsModuleTag(config, dnsServer)
         val rules = mutableListOf<String>()
-        // Health inbound always proves the proxy outbound
-        // itself (no split/geo/sharing interference).
-        rules += "{\"type\": \"field\", \"inboundTag\": " +
-            "[\"health\"], \"outboundTag\": \"proxy\"}"
         if (iranDirectEff) rules +=
             "{\"type\": \"field\", \"inboundTag\": " +
                 "[\"dns-ir\"], \"outboundTag\": \"direct\"}"
@@ -680,23 +784,22 @@ object XrayConfigBuilder {
             "\"$dnsUpstreamTag\"}"
         // Happ split-DNS pinning with the dns rules.
         happ?.let { rules += it.dnsRoutingRulesJson }
+        // Safety rules (shared with buildForTest): DNS53,
+        // IPv6-off block, udp-mode, WG-split proxy,
+        // absent-family block.
+        rules += safetyRules(config, ipv6,
+            if (proxyMode) listOf("socks")
+            else listOf("tun", "socks"))
+        // Health = outbound health: it proves the proxy
+        // outbound itself, bypassing geo/Happ/split-direct,
+        // but NOT the safety rules above — a health probe
+        // into a blocked family (IPv6 off, WG absent
+        // family) must fail like real traffic would, not
+        // ride straight to proxy and report a tunnel the
+        // user cannot use. DNS strategy already avoids
+        // handing it blocked-family answers.
         rules += "{\"type\": \"field\", \"inboundTag\": " +
-            (if (proxyMode) "[\"socks\"]" else "[\"tun\", \"socks\"]") +
-            ", \"port\": \"53\", \"outboundTag\": \"dns-out\"}"
-        // IPv6-off block BEFORE the WG split rule: a v6
-        // AllowedIPs entry must not tunnel v6 while off.
-        if (!ipv6) rules += "{\"type\": \"field\", " +
-            "\"ip\": [\"::/0\"], \"outboundTag\": \"block\"}"
-        // udp:false / network=tcp configs: non-DNS UDP is
-        // blocked, never blackholed through the proxy.
-        udpModeRule(config)?.let { rules += it }
-        if (wgSplit != null) {
-            val ips = wgSplit.joinToString(",") {
-                "\"${esc(it)}\"" }
-            rules += "{\"type\": \"field\", " +
-                "\"ip\": [$ips], " +
-                "\"outboundTag\": \"proxy\"}"
-        }
+            "[\"health\"], \"outboundTag\": \"proxy\"}"
         // Happ rules after safety + WG-split proxy rule,
         // before the WG-split direct tail; there the tail
         // owns unmatched traffic, so drop Happ catch-all.
@@ -738,15 +841,34 @@ object XrayConfigBuilder {
         // to the phone's local network. Sharing therefore only
         // binds 0.0.0.0 when credentials are supplied and required
         // (auth=password + accounts); without them it fails closed
-        // to loopback, which the on-device speed test relies on.
-        // Callers must pass sharingUser/sharingPass to enable it.
+        // to loopback. Callers must pass sharingUser/sharingPass
+        // to enable it.
+        // The loopback shape is authenticated too: an open
+        // 127.0.0.1:10808 let ANY app on the phone ride the
+        // tunnel (and dodge per-app routing). With sharing
+        // off nobody needs 10808 — internal checks use the
+        // health inbound 10809 — so the builder mints a
+        // random per-connect password it shares with no one.
+        // No service edit needed: sharing UI reads the prefs
+        // password only while sharing is on, which is exactly
+        // the shareOnLan case that keeps those credentials.
         val shareOnLan = sharing && sharingUser.isNotBlank() &&
             sharingPass.isNotBlank()
-        val shareAuthJson = if (shareOnLan)
+        val socksUser = if (shareOnLan) sharingUser
+            else "kaveh-local"
+        val socksPass = if (shareOnLan) sharingPass
+            else randomSocksPass()
+        val shareAuthJson =
             ", \"auth\": \"password\", \"accounts\": " +
-                "[{\"user\": \"${esc(sharingUser)}\", " +
-                "\"pass\": \"${esc(sharingPass)}\"}]"
-            else ""
+                "[{\"user\": \"${esc(socksUser)}\", " +
+                "\"pass\": \"${esc(socksPass)}\"}]"
+        // Health inbound likewise never unauthenticated:
+        // caller-supplied per-connect pass normally, random
+        // unknown pass when the caller supplied none.
+        val healthUserEff = healthUser.takeIf {
+            it.isNotBlank() } ?: "kaveh-health"
+        val healthPassEff = healthPass.takeIf {
+            it.isNotBlank() } ?: randomSocksPass()
         // WireGuard DNS/MTU: the config's own DNS (when it
         // carries valid IPs) becomes the core DNS upstream —
         // Xray's wireguard outbound has no DNS field, so this
@@ -777,7 +899,9 @@ object XrayConfigBuilder {
               wgDnsServers(config).firstOrNull() ?: dnsServer,
               ipv6, wgDnsServers(config).drop(1),
               iranDirectEff, happ,
-              dohOnly = dnsUpstreamTag == "direct")},
+              dohOnly = dnsUpstreamTag == "direct",
+              queryStrategy = dnsQueryStrategy(
+                  config, ipv6))},
           "inbounds": [
             {"tag": "socks", "port": $socksPort,
              "listen": "${if (shareOnLan) "0.0.0.0" else "127.0.0.1"}",
@@ -786,10 +910,9 @@ object XrayConfigBuilder {
              "sniffing": $sniffingJson},
             {"tag": "health", "port": 10809,
              "listen": "127.0.0.1", "protocol": "socks",
-             "settings": {"udp": false${if (healthUser.isNotBlank() && healthPass.isNotBlank())
-                 ", \"auth\": \"password\", \"accounts\": " +
-                 "[{\"user\": \"${esc(healthUser)}\", " +
-                 "\"pass\": \"${esc(healthPass)}\"}]" else ""}}}${if (proxyMode) "" else """,
+             "settings": {"udp": false, "auth": "password",
+              "accounts": [{"user": "${esc(healthUserEff)}",
+                "pass": "${esc(healthPassEff)}"}]}}${if (proxyMode) "" else """,
             {"tag": "tun", "protocol": "tun",
              "settings": {"name": "kaveh-tun",
                "mtu": ${wgMtu(config)?.let { minOf(1400, it) }
@@ -819,8 +942,13 @@ object XrayConfigBuilder {
      * SOCKS port and carried a TUN inbound with no fd.
      * No geo routing either: a test must not fail because
      * geo assets are stale, and the test URL is not an
-     * Iran-direct destination. DNS still resolves through
-     * the proxy exactly like connect (dns-module rule).
+     * Iran-direct destination (geo exclusion is deliberate
+     * and documented, not drift). The safety rules ARE
+     * shared with connect via safetyRules (DNS53,
+     * IPv6-off, udp-mode, WG-split, absent-family block):
+     * a test must not measure a path connect would block.
+     * DNS still resolves through the proxy exactly like
+     * connect (dns-module rule).
      */
     fun buildForTest(config: ServerConfig,
                      fragment: Boolean = false,
@@ -853,18 +981,21 @@ object XrayConfigBuilder {
               wgDnsServers(config).firstOrNull() ?: dnsServer,
               ipv6, wgDnsServers(config).drop(1),
               dohOnly = dnsModuleTag(config, dnsServer) ==
-                  "direct")},
+                  "direct",
+              queryStrategy = dnsQueryStrategy(
+                  config, ipv6))},
           "routing": {"domainStrategy": "IPIfNonMatch",
             "rules": [
               {"type": "field", "inboundTag": ["dns-module"],
-               "outboundTag": "${dnsModuleTag(config, dnsServer)}"}${
-               udpModeRule(config)?.let { ",\n              " + it }
-                   ?: ""}
+               "outboundTag": "${dnsModuleTag(config, dnsServer)}"},
+              ${safetyRules(config, ipv6, null)
+                  .joinToString(",\n              ")}
             ]},
           "outbounds": [
             $outbound,
             {"tag": "direct", "protocol": "freedom"},
-            {"tag": "block", "protocol": "blackhole"}$fragmentOut$chainOut
+            {"tag": "block", "protocol": "blackhole"},
+            {"tag": "dns-out", "protocol": "dns"}$fragmentOut$chainOut
           ]
         }
         """.trimIndent())

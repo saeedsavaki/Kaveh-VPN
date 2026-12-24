@@ -193,6 +193,50 @@ object OcMsg {
     const val UNSUPPORTED = "این سرور روش ورود پشتیبانی‌نشده‌ای می‌خواهد."
 }
 
+/**
+ * DNS resolution with a hard deadline. InetAddress.getByName
+ * (and the InetSocketAddress(host, ...) constructor) block
+ * in the resolver with no timeout: on a filtered network a
+ * gateway connect could hang minutes past its budget before
+ * the TCP/TLS timeouts even started. Resolution runs on a
+ * daemon thread; the caller unblocks at the deadline (the
+ * resolver thread itself cannot be interrupted and is left
+ * to finish in the background). IP literals never resolve.
+ */
+object OcDns {
+    internal fun resolveWithDeadline(
+        host: String,
+        timeoutMs: Long,
+        resolver: (String) -> InetAddress =
+            { InetAddress.getByName(it) },
+    ): InetAddress {
+        if (OcUtil.isIpv4(host) || OcUtil.isIpv6(host))
+            return resolver(host)
+        if (timeoutMs <= 0)
+            throw OcException(OcMsg.TIMEOUT)
+        val result =
+            java.util.concurrent.atomic.AtomicReference<InetAddress?>()
+        val failure =
+            java.util.concurrent.atomic.AtomicReference<Throwable?>()
+        val done = java.util.concurrent.CountDownLatch(1)
+        Thread({
+            try {
+                result.set(resolver(host))
+            } catch (t: Throwable) {
+                failure.set(t)
+            } finally {
+                done.countDown()
+            }
+        }, "oc-dns").apply { isDaemon = true }.start()
+        if (!done.await(timeoutMs,
+                java.util.concurrent.TimeUnit.MILLISECONDS))
+            throw OcException(OcMsg.TIMEOUT)
+        failure.get()?.let { throw it }
+        return result.get()
+            ?: throw OcException(OcMsg.CONNECT_FAIL)
+    }
+}
+
 object OcUtil {
     private val httpPathRe = Regex("^/[^\\s\\r\\n]*$")
 

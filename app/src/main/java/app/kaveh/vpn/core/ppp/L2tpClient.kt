@@ -138,6 +138,10 @@ class L2tpClient(
     private val onClosed: (String) -> Unit = {},
 ) {
     @Volatile var closed = false; private set
+    fun dataStats(): String =
+        (if (::ppp.isInitialized) ppp.dataStats()
+            else "ppp not started") +
+            " bytesIn=$bytesIn bytesOut=$bytesOut"
     @Volatile var bytesIn = 0L; private set
     @Volatile var bytesOut = 0L; private set
     lateinit var ppp: PppSession; private set
@@ -200,6 +204,30 @@ class L2tpClient(
             5 -> "HmacSHA256"
             else -> "HmacSHA1"
         }
+        // Cached per SA (Cipher/Mac lookup + key schedule
+        // per packet was hot-path waste). Thread safety:
+        // Cipher/Mac are NOT thread-safe, but encrypt only
+        // runs under sendLock (sendEsp) and decrypt only on
+        // the single receive pump thread, and the two
+        // directions use separate instances — verified at
+        // every espEncrypt/espDecrypt call site.
+        private val cipherName =
+            if (transform == 12) "AES/CBC/NoPadding"
+            else "DESede/CBC/NoPadding"
+        private val keyName =
+            if (transform == 12) "AES" else "DESede"
+        val encCipher: Cipher = Cipher.getInstance(cipherName)
+        val decCipher: Cipher = Cipher.getInstance(cipherName)
+        val encMac: Mac = Mac.getInstance(macName())
+        val decMac: Mac = Mac.getInstance(macName())
+        val outKeySpec = SecretKeySpec(outKey, keyName)
+        val inKeySpec = SecretKeySpec(inKey, keyName)
+        val outAuthSpec = SecretKeySpec(outAuthKey, macName())
+        val inAuthSpec = SecretKeySpec(inAuthKey, macName())
+        /** Full-length MAC scratch (encrypt: sendLock;
+         *  decrypt: pump thread — separate arrays). */
+        val encMacScratch = ByteArray(encMac.macLength)
+        val decMacScratch = ByteArray(decMac.macLength)
     }
 
     @Volatile private var espSa: EspSa? = null
@@ -254,13 +282,30 @@ class L2tpClient(
     @Volatile private var closeReason: String? = null
     private val sendLock = Any()
 
-    // L2TP state
+    // L2TP state. peer ids / Nr are written on the
+    // connect/pump thread and read on TUN/close threads.
     private var ourTunnelId = 1 + random.nextInt(60000)
-    private var peerTunnelId = 0
+    @Volatile private var peerTunnelId = 0
     private var ourSessionId = 1 + random.nextInt(60000)
-    private var peerSessionId = 0
+    @Volatile private var peerSessionId = 0
+    /** Guarded by sendLock (allocation + send atomic). */
     private var l2tpNs = 0
-    private var l2tpNr = 0
+    @Volatile private var l2tpNr = 0
+    /** Ns of an unacked HELLO: retransmitted verbatim
+     *  until the peer's Nr acks it. Allocating a fresh Ns
+     *  per keepalive left a gap when one HELLO was lost,
+     *  and the peer then held every later control message
+     *  as out-of-order. Pump/runLoop thread only. */
+    private var helloNs: Int? = null
+    private var icvLogDone = false
+    private var oversizedLogDone = false
+    /** Reused receive buffer/packet (single receive
+     *  thread at a time: connect exchanges, then runLoop;
+     *  senders never receive). Was ByteArray(65535) plus a
+     *  DatagramPacket allocated per packet. */
+    private val recvBuf = ByteArray(65535)
+    private val recvPacket =
+        DatagramPacket(recvBuf, recvBuf.size)
     /** Ns of our SCCCN / ICCN, reused verbatim on every
      *  retransmit (a fresh Ns looks like a new control
      *  message and can duplicate tunnel/session state). */
@@ -326,9 +371,15 @@ class L2tpClient(
             },
             username = username,
             password = password,
-            // No MPPE over L2TP: IPsec already encrypts, and
-            // servers that never answer CCP would stall IPCP.
-            wantMppe = false,
+            // MPPE ON (2026-12-24 A17: connected, IPCP up,
+            // zero traffic on SoftEther-family servers with
+            // MPPE refused silently — control plane crossed
+            // the same ESP/L2TP path, only plaintext IP got
+            // no answer). CCP Reject falls back to plaintext;
+            // unanswered CCP starts IPCP after 3s instead of
+            // stalling to the connect deadline.
+            wantMppe = true,
+            ccpStartIpcpAfterMs = 3_000,
             log = log,
             onAuthenticated = { },
             onIpConfig = onIpConfig,
@@ -345,8 +396,17 @@ class L2tpClient(
         sock.soTimeout = 1_000
         while (ppp.ipConfig == null && !closed) {
             if (System.currentTimeMillis() > deadline)
-                throw IllegalStateException(
-                    "ورود به سرور L2TP کامل نشد؛ نام کاربری یا رمز را چک کن")
+                throw IllegalStateException(when {
+                    ppp.isAuthenticated ->
+                        "احراز هویت L2TP شد ولی سرور آی‌پی " +
+                            "نداد؛ IPCP جواب نداد"
+                    ppp.isLcpDone ->
+                        "ورود به سرور L2TP کامل نشد؛ سرور " +
+                            "در مرحله احراز هویت جواب نداد"
+                    else ->
+                        "ورود به سرور L2TP کامل نشد؛ سرور " +
+                            "در مرحله شروع PPP (LCP) جواب نداد"
+                })
             pumpOne(((deadline - System.currentTimeMillis())
                 .coerceIn(200, 3_000)).toInt())
             ppp.tick()
@@ -362,6 +422,9 @@ class L2tpClient(
     /** PPP session close reasons (English, shared with SSTP)
      *  mapped to honest Persian stage messages for L2TP. */
     private fun pppReasonFa(reason: String): String = when {
+        // Already Persian (PppSession reasons): pass through
+        // instead of wrapping in a second generic prefix.
+        reason.any { it in '\u0600'..'\u06FF' } -> reason
         reason.contains("authentication failed", true) ->
             "لاگین L2TP رد شد؛ نام کاربری یا رمز درست نیست"
         reason.contains("not supported", true) ->
@@ -369,6 +432,11 @@ class L2tpClient(
                 "پشتیبانی نمی‌کنه"
         reason.contains("authenticator", true) ->
             "احراز هویت L2TP کامل نشد؛ پاسخ سرور درست نبود"
+        reason.contains("IPCP IP option rejected", true) ->
+            "سرور L2TP آی‌پی درخواستی را رد کرد؛ " +
+                "دوباره تلاش کن"
+        reason.contains("IPCP", true) ->
+            "سرور L2TP آی‌پی نداد؛ IPCP کامل نشد"
         reason.contains("terminated", true) ->
             "سرور L2TP نشست PPP را قطع کرد"
         else -> "اتصال L2TP قطع شد ($reason)"
@@ -432,9 +500,12 @@ class L2tpClient(
                         if (peerTunnelId != 0 &&
                             espSa != null)
                             // HELLO is a tunnel message:
-                            // session ID must be 0.
-                            sendL2tpControl(HELLO_MSG_TYPE,
-                                emptyList(), sessionId = 0)
+                            // session ID must be 0. Same Ns
+                            // until acked (see helloNs).
+                            helloNs = sendL2tpControl(
+                                HELLO_MSG_TYPE, emptyList(),
+                                fixedNs = helloNs,
+                                sessionId = 0)
                     } catch (e: Exception) { }
                     try {
                         if (::ppp.isInitialized)
@@ -448,7 +519,7 @@ class L2tpClient(
                 log("اتصال L2TP قطع شد")
                 close()
                 notifyClosedOnce(
-                    e.message ?: "L2TP connection lost")
+                    e.message ?: "اتصال L2TP قطع شد")
             }
         }
     }
@@ -1437,7 +1508,8 @@ class L2tpClient(
 
     // ================= ESP =================
     /** Caller holds sendLock: SA read + seq increment are
-     *  atomic against a rekey switch. */
+     *  atomic against a rekey switch, and the SA's cached
+     *  encrypt Cipher/Mac are only ever used here. */
     private fun espEncrypt(udpPayload: ByteArray): ByteArray {
         val sa = espSa ?: throw IllegalStateException(
             "ESP SA هنوز ساخته نشده")
@@ -1463,33 +1535,49 @@ class L2tpClient(
             throw IllegalStateException(reason)
         }
         // Transport mode: encrypt UDP header + payload.
-        val udpHeader = u16(1701) + u16(1701) +
-            u16(udpPayload.size + 8) + u16(0)
-        val plain = udpHeader + udpPayload
+        // Built in place: one padded-plaintext array and
+        // one output array, no concat copies.
         val block = if (sa.transform == 12) 16 else 8
-        val padLen = (block - (plain.size + 2) % block) % block
-        val padded = plain + ByteArray(padLen) { (it + 1).toByte() } +
-            byteArrayOf(padLen.toByte(), 17)
-        val espIv = ByteArray(block).also { random.nextBytes(it) }
-        val cipher = Cipher.getInstance(
-            if (sa.transform == 12) "AES/CBC/NoPadding"
-            else "DESede/CBC/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE,
-            SecretKeySpec(sa.outKey,
-                if (sa.transform == 12) "AES" else "DESede"),
-            IvParameterSpec(espIv))
-        val encrypted = cipher.doFinal(padded)
+        val plainSize = 8 + udpPayload.size
+        val padLen = (block - (plainSize + 2) % block) % block
+        val padded = ByteArray(plainSize + padLen + 2)
+        // UDP header: 1701 -> 1701, length, checksum 0.
+        padded[0] = (1701 shr 8).toByte(); padded[1] = 1701.toByte()
+        padded[2] = (1701 shr 8).toByte(); padded[3] = 1701.toByte()
+        val udpLen = udpPayload.size + 8
+        padded[4] = (udpLen shr 8).toByte()
+        padded[5] = udpLen.toByte()
+        udpPayload.copyInto(padded, 8)
+        for (i in 0 until padLen)
+            padded[plainSize + i] = (i + 1).toByte()
+        padded[plainSize + padLen] = padLen.toByte()
+        padded[plainSize + padLen + 1] = 17 // UDP
+        val headerLen = 8 + block
+        val out = ByteArray(headerLen + padded.size + sa.icvLen)
         sa.seqOut++
-        val header = u32(sa.spiOut) + u32(sa.seqOut) + espIv
-        val mac = Mac.getInstance(sa.macName())
-        mac.init(SecretKeySpec(sa.outAuthKey, sa.macName()))
-        val icv = mac.doFinal(header + encrypted)
-            .copyOf(sa.icvLen)
-        return header + encrypted + icv
+        u32(sa.spiOut).copyInto(out, 0)
+        u32(sa.seqOut).copyInto(out, 4)
+        val espIv = ByteArray(block).also { random.nextBytes(it) }
+        espIv.copyInto(out, 8)
+        sa.encCipher.init(Cipher.ENCRYPT_MODE, sa.outKeySpec,
+            IvParameterSpec(espIv))
+        sa.encCipher.doFinal(padded, 0, padded.size,
+            out, headerLen)
+        sa.encMac.init(sa.outAuthSpec)
+        sa.encMac.update(out, 0, headerLen + padded.size)
+        sa.encMac.doFinal(sa.encMacScratch, 0)
+        sa.encMacScratch.copyInto(out,
+            headerLen + padded.size, 0, sa.icvLen)
+        return out
     }
 
-    private fun espDecrypt(packet: ByteArray): ByteArray? {
-        if (packet.size < 8) return null
+    /** Decrypt the first [length] bytes of [packet] (the
+     *  reused receive buffer: no per-packet copy). Pump
+     *  thread only, so the SA's cached decrypt Cipher/Mac
+     *  are single-threaded. */
+    private fun espDecrypt(packet: ByteArray,
+                           length: Int = packet.size): ByteArray? {
+        if (length < 8) return null
         val spi = u32At(packet, 0)
         // Demux by SPI across SA generations: current,
         // responder-pending (accepted from QM2), and the
@@ -1504,7 +1592,7 @@ class L2tpClient(
         } ?: return null
         // Size first: header(8) + IV(block) + at least one
         // ciphertext block + ICV.
-        if (!isEspPacketSizeValid(packet.size, sa.transform,
+        if (!isEspPacketSizeValid(length, sa.transform,
                 sa.icvLen))
             return null
         // Anti-replay sliding window per SA generation:
@@ -1514,29 +1602,30 @@ class L2tpClient(
         val seq = u32At(packet, 4).toLong() and 0xffffffffL
         if (sa.replay.isReplay(seq)) return null
         val block = if (sa.transform == 12) 16 else 8
-        val mac = Mac.getInstance(sa.macName())
-        mac.init(SecretKeySpec(sa.inAuthKey, sa.macName()))
-        val expected = mac.doFinal(
-            packet.copyOfRange(0, packet.size - sa.icvLen))
-            .copyOf(sa.icvLen)
-        val actual = packet.copyOfRange(
-            packet.size - sa.icvLen, packet.size)
-        if (!MessageDigest.isEqual(expected, actual)) {
-            log("یک بسته‌ی خراب از سرور L2TP رسید و رد شد")
+        sa.decMac.init(sa.inAuthSpec)
+        sa.decMac.update(packet, 0, length - sa.icvLen)
+        sa.decMac.doFinal(sa.decMacScratch, 0)
+        var icvDiff = 0
+        for (i in 0 until sa.icvLen)
+            icvDiff = icvDiff or (sa.decMacScratch[i].toInt() xor
+                packet[length - sa.icvLen + i].toInt())
+        if (icvDiff != 0) {
+            // Once per session: forged/corrupt packets must
+            // not flood the log per packet.
+            if (!icvLogDone) {
+                icvLogDone = true
+                log("یک بسته‌ی خراب از سرور L2TP رسید و رد شد")
+            }
             return null
         }
-        val espIv = packet.copyOfRange(8, 8 + block)
-        val encrypted = packet.copyOfRange(8 + block,
-            packet.size - sa.icvLen)
-        val cipher = Cipher.getInstance(
-            if (sa.transform == 12) "AES/CBC/NoPadding"
-            else "DESede/CBC/NoPadding")
-        cipher.init(Cipher.DECRYPT_MODE,
-            SecretKeySpec(sa.inKey,
-                if (sa.transform == 12) "AES" else "DESede"),
-            IvParameterSpec(espIv))
-        val plain = try { cipher.doFinal(encrypted) }
-            catch (e: Exception) { return null }
+        val encLen = length - sa.icvLen - (8 + block)
+        val plain = ByteArray(encLen)
+        sa.decCipher.init(Cipher.DECRYPT_MODE, sa.inKeySpec,
+            IvParameterSpec(packet, 8, block))
+        try {
+            sa.decCipher.doFinal(packet, 8 + block, encLen,
+                plain, 0)
+        } catch (e: Exception) { return null }
         val payload = espUdpPayload(plain) ?: return null
         sa.replay.mark(seq)
         lastValidReceiveMs = System.currentTimeMillis()
@@ -1593,7 +1682,8 @@ class L2tpClient(
         diag("l2tp-icrp", emptyList(),
             "avps=${resp.map { it.first }}")
         iccnNs = sendL2tpControl(12,
-            listOf(avp(24, u32(100_000_000))),
+            listOf(avp(19, u32(1)),
+                avp(24, u32(100_000_000))),
             sessionId = peerSessionId) // ICCN
         log("در حال اتصال به سرور L2TP…")
     }
@@ -1651,7 +1741,13 @@ class L2tpClient(
             }
             if (attempts >= 5) break
         }
-        throw IllegalStateException("سرور L2TP جواب نداد")
+        throw IllegalStateException(
+            if (expectMsg == 2)
+                "سرور L2TP در مرحله‌ی تونل L2TP (SCCRP) " +
+                    "جواب نداد"
+            else
+                "سرور L2TP در مرحله‌ی نشست L2TP (ICRP) " +
+                    "جواب نداد")
     }
 
     private fun parseL2tp(pkt: ByteArray): L2tpPacket? =
@@ -1669,30 +1765,53 @@ class L2tpClient(
         val body = avp(0, u16(msgType)) +
             avps.fold(ByteArray(0)) { a, b -> a + b }
         val total = 12 + body.size
-        val ns = fixedNs ?: l2tpNs
-        if (fixedNs == null) l2tpNs = (l2tpNs + 1) and 0xffff
-        val pkt = u16(0xc802) + u16(total) + u16(peerTunnelId) +
-            u16(sessionId) + u16(ns) + u16(l2tpNr) + body
-        sendEsp(pkt)
-        return ns
+        // Ns allocation + packet build + send atomic under
+        // sendLock: HELLO (runLoop), StopCCN (close thread)
+        // and retransmits (pump) racing here allocated the
+        // same Ns twice / sent out of Ns order, which the
+        // peer treats as duplicates and drops.
+        synchronized(sendLock) {
+            val ns = fixedNs ?: l2tpNs
+            if (fixedNs == null)
+                l2tpNs = (l2tpNs + 1) and 0xffff
+            val pkt = ByteArray(total)
+            u16(0xc802).copyInto(pkt, 0)
+            u16(total).copyInto(pkt, 2)
+            u16(peerTunnelId).copyInto(pkt, 4)
+            u16(sessionId).copyInto(pkt, 6)
+            u16(ns).copyInto(pkt, 8)
+            u16(l2tpNr).copyInto(pkt, 10)
+            body.copyInto(pkt, 12)
+            sendEsp(pkt) // reentrant sendLock
+            return ns
+        }
     }
 
     private fun sendL2tpAck(sessionId: Int,
                             tunnelId: Int = peerTunnelId) {
-        sendEsp(l2tpAckPacket(tunnelId, sessionId,
-            l2tpNs, l2tpNr))
+        synchronized(sendLock) {
+            sendEsp(l2tpAckPacket(tunnelId, sessionId,
+                l2tpNs, l2tpNr))
+        }
     }
 
     private fun sendL2tpData(pppFrame: ByteArray) {
         if (pppFrame.size > MAX_ESP_UDP_PAYLOAD - 6) {
             // Drop, never throw into the PPP pump: one
             // oversized frame must not kill the session.
-            log("L2TP: oversized PPP frame dropped " +
-                "(${pppFrame.size})")
+            // Logged once per session (hot path).
+            if (!oversizedLogDone) {
+                oversizedLogDone = true
+                log("L2TP: oversized PPP frame dropped " +
+                    "(${pppFrame.size})")
+            }
             return
         }
-        val pkt = u16(0x0002) + u16(peerTunnelId) +
-            u16(peerSessionId) + pppFrame
+        val pkt = ByteArray(6 + pppFrame.size)
+        u16(0x0002).copyInto(pkt, 0)
+        u16(peerTunnelId).copyInto(pkt, 2)
+        u16(peerSessionId).copyInto(pkt, 4)
+        pppFrame.copyInto(pkt, 6)
         sendEsp(pkt)
     }
 
@@ -1718,6 +1837,9 @@ class L2tpClient(
         if (parsed.control) {
             l2tpNr = l2tpNrAfter(l2tpNr, parsed.ns,
                 parsed.avps.isEmpty())
+            // Any control packet's Nr acks our HELLO.
+            helloNs?.let { if (nsAcked(parsed.nr, it))
+                helloNs = null }
             val type = avpU16(parsed.avps, 0)
             if (type == 2) {
                 // SCCRP retransmit: SCCCN was lost. Resend
@@ -1779,26 +1901,29 @@ class L2tpClient(
         val oldTimeout = sock.soTimeout
         sock.soTimeout = timeoutMs
         try {
-            val buf = ByteArray(65535)
-            val pkt = DatagramPacket(buf, buf.size)
-            sock.receive(pkt)
-            val data = buf.copyOf(pkt.length)
-            if (data.size == 1 && data[0] == 0xff.toByte()) return null
+            recvPacket.setLength(recvBuf.size)
+            sock.receive(recvPacket)
+            val len = recvPacket.length
+            if (len == 1 && recvBuf[0] == 0xff.toByte())
+                return null
             // IKE packet (non-ESP marker): data-phase IKE —
             // rekey quick mode (either role), Delete SA, DPD,
             // QM2 retransmit. Handled by handleIkePacket;
             // ESP data keeps flowing around it.
-            if (data.size >= 4 && data.copyOf(4).all { it == 0.toByte() }) {
+            if (len >= 4 && recvBuf[0].toInt() == 0 &&
+                recvBuf[1].toInt() == 0 &&
+                recvBuf[2].toInt() == 0 &&
+                recvBuf[3].toInt() == 0) {
                 try {
                     handleIkePacket(
-                        data.copyOfRange(4, data.size))
+                        recvBuf.copyOfRange(4, len))
                 } catch (e: Exception) {
                     diag("ike-handler", emptyList(),
                         "error=${e.javaClass.simpleName}")
                 }
                 return null
             }
-            return espDecrypt(data)
+            return espDecrypt(recvBuf, len)
         } catch (e: java.net.SocketTimeoutException) {
             return null
         } finally {
@@ -1889,10 +2014,9 @@ class L2tpClient(
         val oldTimeout = sock.soTimeout
         sock.soTimeout = timeoutMs
         try {
-            val buf = ByteArray(65535)
-            val pkt = DatagramPacket(buf, buf.size)
-            sock.receive(pkt)
-            var data = buf.copyOf(pkt.length)
+            recvPacket.setLength(recvBuf.size)
+            sock.receive(recvPacket)
+            var data = recvBuf.copyOf(recvPacket.length)
             if (data.size == 1 && data[0] == 0xff.toByte()) return null
             if (data.size >= 4 &&
                 data.copyOf(4).all { it == 0.toByte() }) {
@@ -2908,6 +3032,13 @@ class L2tpClient(
             // never arrived.
             if (isZlb || ns != currentNr) currentNr
             else (ns + 1) and 0xffff
+
+        /** True when a peer Nr acks our control Ns [ns]
+         *  (Nr is the next Ns the peer expects, so acked
+         *  means Nr == ns+1 or ahead of it within half the
+         *  16-bit space). Used to stop HELLO retransmits. */
+        internal fun nsAcked(nr: Int, ns: Int): Boolean =
+            ((nr - (ns + 1)) and 0xffff) < 0x8000
 
         /** True if [ike] (marker already stripped) is our
          *  quick-mode exchange retransmitted by the server. */

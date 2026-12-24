@@ -100,7 +100,6 @@ class F5Engine(
     @Volatile private var xmlConfig: F5XmlConfig? = null
     @Volatile private var authComplete = false
     @Volatile private var configDelivered = false
-    @Volatile private var authFormSubmitted = false
     @Volatile private var initialAuthCookies: Pair<String?, String?> =
         null to null
     @Volatile private var authCookieBaselineCaptured = false
@@ -376,7 +375,8 @@ class F5Engine(
                     cookieValue("MRHSession") to cookieValue("F5_ST")
                 authCookieBaselineCaptured = true
             }
-            if (stopWhenAuthComplete && authCompletionAccepted())
+            if (stopWhenAuthComplete &&
+                authCompletionAccepted(resp, path))
                 return Step(resp, path)
             val location = resp.header("location")?.trim()
             if (resp.status in intArrayOf(301, 302, 303, 307, 308) &&
@@ -450,22 +450,56 @@ class F5Engine(
             !cookieValue("F5_ST").isNullOrEmpty()
 
     /**
-     * Pre-existing MRHSession+F5_ST cookies (e.g. set by the very
-     * first GET) must not skip login: completion is accepted only
-     * after a form submission or an actual cookie change.
+     * Explicit APM success sign in a response: a redirect
+     * or landing in the post-auth /vdesk area, or a body
+     * carrying the vdesk VPN/logout links that only an
+     * authenticated session is served. A login form page
+     * never carries these.
      */
-    private fun authCompletionAccepted(): Boolean {
+    internal fun apmSuccessSign(resp: OcHttpResponse,
+                                path: String): Boolean {
+        fun isVdesk(p: String?): Boolean {
+            if (p.isNullOrBlank()) return false
+            val pathOnly = p.substringBefore('?')
+                .substringBefore('#')
+            val rel = if ("://" in pathOnly)
+                "/" + pathOnly.substringAfter("://")
+                    .substringAfter('/', "")
+                else pathOnly
+            return rel.startsWith("/vdesk/", true) ||
+                rel.equals("/vdesk", true)
+        }
+        if (isVdesk(path) || isVdesk(resp.header("location")))
+            return true
+        val body = try { bodyText(resp) } catch (_: Exception) { "" }
+        return "/vdesk/vpn/index.php3" in body ||
+            "vdesk/hangup" in body
+    }
+
+    /**
+     * Pre-existing MRHSession+F5_ST cookies (e.g. set by the
+     * very first GET) are NOT proof of login — not even
+     * after a form submission: a rejected password returns
+     * the same baseline cookies with the login form again,
+     * and the old "submitted => complete" rule declared
+     * auth success on wrong credentials. Completion needs
+     * an actual cookie change from the baseline, or an
+     * explicit APM success sign in the response.
+     */
+    private fun authCompletionAccepted(
+        resp: OcHttpResponse? = null,
+        path: String = "",
+    ): Boolean {
         if (!authCookiesComplete()) return false
-        if (authFormSubmitted) return true
         if (!authCookieBaselineCaptured) return false
         val now = cookieValue("MRHSession") to cookieValue("F5_ST")
-        return now != initialAuthCookies
+        if (now != initialAuthCookies) return true
+        return resp != null && apmSuccessSign(resp, path)
     }
 
     private fun doAuthAndConfig(timeoutMs: Int, gen: Int): F5XmlConfig {
         xmlConfig?.let { if (authComplete && !hungUp.get()) return it }
         checkAlive(gen)
-        authFormSubmitted = false
         hungUp.set(false)
         authCookieBaselineCaptured = false
         initialAuthCookies = null to null
@@ -483,7 +517,8 @@ class F5Engine(
         var formsSubmitted = 0
         var passwordSubmissions = 0
         var firstForm = true
-        while (!authCompletionAccepted()) {
+        while (!authCompletionAccepted(
+                step.response, step.path)) {
             checkAlive(gen)
             if (step.response.status == 401 ||
                 step.response.status == 403)
@@ -531,7 +566,6 @@ class F5Engine(
                     "فرم ورود F5 رمز را با GET می‌فرستد؛ " +
                         "برای امنیت متوقف شد")
             val values = fillForm(form)
-            authFormSubmitted = true
             cb.log("F5: submitting form '${form.id}' " +
                 "(${form.fields.size} fields)")
             val actionPath = form.action?.takeIf { it.isNotBlank() }
@@ -856,7 +890,6 @@ class F5Engine(
         authComplete = false
         xmlConfig = null
         configDelivered = false
-        authFormSubmitted = false
         val cookieHeader = synchronized(cookies) {
             val h = cookies.entries.joinToString("; ") {
                 "${it.key}=${it.value}" }

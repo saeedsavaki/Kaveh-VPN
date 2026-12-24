@@ -10,9 +10,11 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * Saeid 2026-12-22: «کل بخش بندیت مسخرس». His list: 83 PrivateVPN
- * L2TP + 1 Shadowsocks. Chips are filters only; sections are one
- * level by source. No "All (84)" / "L2TP (83)" section header.
+ * Saeid 2026-12-22 list: 83 PrivateVPN L2TP + 1
+ * Shadowsocks. Chips are filters only; sections by
+ * source. 2026-12-24 he reversed the no-All order:
+ * «All رو دوباره بیار» — All section first with every
+ * shown server, source sections kept below.
  */
 class ServerSectionsTest {
     private fun l2tp(i: Int) = ServerConfig(
@@ -24,21 +26,23 @@ class ServerSectionsTest {
         host = "example.com", port = 8388, group = "Manual")
     private val saeidList = (1..83).map { l2tp(it) } + ss
 
-    @Test fun noAllChipAndDefaultIsLargestProtocol() {
-        // Saeid 2026-12-22: «بخش all کانفیگ پاک کن کلا».
+    @Test fun allChipFirstAndDefault() {
+        // Saeid ordered All back: chip first, default.
         val opts = ServerFilters.options(saeidList)
-        assertTrue(opts.none { it.label == "All" })
-        // Legacy saved ALL arrives as null -> largest protocol.
+        assertEquals("All", opts.first().label)
         val resolved = ServerFilters.resolve(saeidList, null)
-        assertEquals(ServerFilter.ByProtocol(Protocol.L2TP), resolved)
+        assertEquals(ServerFilter.All, resolved)
         val sections = ServerSections.sections(
             saeidList, resolved, "")
-        assertEquals(listOf("PrivateVPN"), sections.map { it.name })
-        assertEquals(listOf(83), sections.map { it.count })
-        // A saved protocol that vanished falls back the same way;
-        // no configs resolves to null and shows no section.
-        assertEquals(resolved, ServerFilters.resolve(saeidList,
-            ServerFilter.ByProtocol(Protocol.VLESS)))
+        assertEquals(listOf("All", "PrivateVPN"),
+            sections.map { it.name })
+        // All holds all 84; loose SS has no source section.
+        assertEquals(listOf(84, 83), sections.map { it.count })
+        // A saved Xray-family protocol chip lands on the
+        // merged Xray chip; no configs resolves to null.
+        assertEquals(ServerFilter.XrayFamily,
+            ServerFilters.resolve(saeidList,
+                ServerFilter.ByProtocol(Protocol.VLESS)))
         assertEquals(null, ServerFilters.resolve(emptyList(), null))
         assertTrue(ServerSections.sections(
             emptyList(), null, "").isEmpty())
@@ -47,26 +51,31 @@ class ServerSectionsTest {
     @Test fun l2tpFilterOnlyPrivateVpnSection() {
         val sections = ServerSections.sections(saeidList,
             ServerFilter.ByProtocol(Protocol.L2TP), "")
-        assertEquals(1, sections.size)
-        assertEquals("PrivateVPN", sections[0].name)
-        assertEquals(83, sections[0].count)
-        assertTrue(sections[0].configs.all {
+        assertEquals(listOf("All", "PrivateVPN"),
+            sections.map { it.name })
+        // All ignores the chip (84 incl. the SS); the
+        // source section below is chip-filtered (83 L2TP).
+        assertEquals(84, sections[0].count)
+        assertEquals(83, sections[1].count)
+        assertTrue(sections[1].configs.all {
             it.protocol == Protocol.L2TP })
     }
 
     @Test fun shadowsocksFilterOnlyItsSource() {
         val sections = ServerSections.sections(saeidList,
             ServerFilter.ByProtocol(Protocol.SHADOWSOCKS), "")
-        assertEquals(listOf("Manual"), sections.map { it.name })
-        assertEquals(1, sections[0].count)
+        // Loose Xray family: All only, no Manual section.
+        // All still holds every config (chip ignored).
+        assertEquals(listOf("All"), sections.map { it.name })
+        assertEquals(84, sections[0].count)
     }
 
     @Test fun searchShrinksSectionCountAndCards() {
         val sections = ServerSections.sections(saeidList,
             ServerFilter.ByProtocol(Protocol.L2TP), "srv-7")
         // srv-7 and srv-70..79 match the substring search.
-        assertEquals(1, sections.size)
-        assertEquals("PrivateVPN", sections[0].name)
+        assertEquals(listOf("All", "PrivateVPN"),
+            sections.map { it.name })
         assertEquals(11, sections[0].count)
         assertTrue(sections[0].configs.all { "srv-7" in it.name })
     }
@@ -79,8 +88,9 @@ class ServerSectionsTest {
                 port = 443, group = g) }
         val sections = ServerSections.sections(gate,
             ServerFilter.ByProtocol(Protocol.SSTP), "")
-        assertEquals(listOf("VPN Gate"), sections.map { it.name })
-        assertEquals(3, sections[0].count)
+        assertEquals(listOf("All", "VPN Gate"),
+            sections.map { it.name })
+        assertEquals(3, sections[1].count)
     }
 
     @Test fun blankGroupIsManualAndSortByPingKeepsSection() {
@@ -89,7 +99,7 @@ class ServerSectionsTest {
         val sections = ServerSections.sections(listOf(a, b),
             ServerFilter.ByProtocol(Protocol.SHADOWSOCKS), "",
             sortByPing = true)
-        assertEquals(listOf("Manual"), sections.map { it.name })
+        assertEquals(listOf("All"), sections.map { it.name })
         assertEquals(listOf("b", "a"),
             sections[0].configs.map { it.id })
     }

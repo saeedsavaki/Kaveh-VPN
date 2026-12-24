@@ -608,4 +608,47 @@ class DeepFixOcTest {
         assertFalse(server.requests.any {
             it.first.contains("vdesk") })
     }
+
+    // vc302: baseline cookies + a rejected password (same
+    // cookies, login form again) is NOT auth success.
+    // Completion needs a cookie change or an explicit APM
+    // success sign; submitting a form proves nothing.
+    @Test(timeout = 20_000)
+    fun f5BaselineCookiesAfterSubmitAreNotSuccess() {
+        val page = "<html><form id=\"auth_form\" " +
+            "action=\"/my.policy\" method=\"post\">" +
+            "<input type=\"text\" name=\"username\">" +
+            "<input type=\"password\" name=\"password\">" +
+            "</form></html>"
+        val server = PipeServer { _, _ ->
+            "Set-Cookie: MRHSession=preauth; path=/\r\n" +
+                "Set-Cookie: F5_ST=preauth; path=/\r\n" to page
+        }
+        val engine = F5Engine(
+            "gw.example", 443,
+            OcCredentials("u", "wrong"), cb,
+            socketFactory = { _, _ -> server.newConnection() })
+        try {
+            engine.authenticate(10_000)
+            fail("baseline cookies must not complete auth")
+        } catch (e: OcAuthException) {
+            // Same form re-presented: credentials rejected.
+        }
+        assertFalse(server.requests.any {
+            it.first.contains("vdesk") })
+        // Explicit APM success signs, and only those.
+        fun resp(location: String?, body: String) =
+            app.kaveh.vpn.core.openconnect.OcHttpResponse(
+                302,
+                if (location == null) emptyMap()
+                else mapOf("location" to listOf(location)),
+                body.toByteArray(Charsets.UTF_8), "Found")
+        assertTrue(engine.apmSuccessSign(
+            resp("/vdesk/vpn/index.php3", ""), "/my.policy"))
+        assertTrue(engine.apmSuccessSign(
+            resp(null, "<a href=\"/vdesk/hangup.php3\">x</a>"),
+            "/my.policy"))
+        assertFalse(engine.apmSuccessSign(
+            resp("/my.policy", page), "/"))
+    }
 }

@@ -31,6 +31,15 @@ package app.kaveh.vpn.core.ppp
  * Only exact address matches are rewritten; anything else
  * (malformed, non-IPv4, other source/destination) passes
  * through unchanged. The input array is never mutated.
+ *
+ * ICMP errors (dest-unreachable, time-exceeded, ...) quote
+ * the original packet's IP header: that embedded address
+ * is NATed too (embedded destination outbound, embedded
+ * source inbound), with the embedded header checksum, an
+ * embedded UDP checksum when quoted, and the ICMP
+ * checksum all fixed incrementally. Without it the phone
+ * / peer saw an error about an address it never used and
+ * path-MTU / unreachable signalling silently died.
  */
 object PppNat {
 
@@ -101,7 +110,80 @@ object PppNat {
                 }
             }
         }
+        rewriteEmbeddedIcmp(out, ihl, totalLength,
+            from, to, source)
         return out
+    }
+
+    /** NAT the quoted original header inside an ICMP
+     *  error in [out] (already outer-rewritten). No-op for
+     *  non-ICMP, non-error types, later fragments (the
+     *  ICMP header is only in the first), or a truncated /
+     *  non-matching embedded header. */
+    private fun rewriteEmbeddedIcmp(out: ByteArray,
+                                    ihl: Int,
+                                    totalLength: Int,
+                                    from: ByteArray,
+                                    to: ByteArray,
+                                    source: Boolean) {
+        if ((out[9].toInt() and 0xff) != 1) return // ICMP
+        if (u16(out, 6) and 0x1fff != 0) return // fragment
+        if (totalLength < ihl + 8) return
+        val type = out[ihl].toInt() and 0xff
+        // 3 dest-unreachable, 4 source-quench, 5 redirect,
+        // 11 time-exceeded, 12 parameter-problem.
+        if (type !in intArrayOf(3, 4, 5, 11, 12)) return
+        val emb = ihl + 8
+        if (totalLength < emb + 20) return
+        val embVersion = (out[emb].toInt() and 0xf0) ushr 4
+        val embIhl = (out[emb].toInt() and 0x0f) * 4
+        if (embVersion != 4 || embIhl < 20 ||
+            totalLength < emb + embIhl) return
+        // Outbound error quotes a packet addressed TO the
+        // synthetic address; inbound quotes one sent FROM
+        // the IPCP address. The other field is the peer's.
+        val embAddr = emb + if (source) 16 else 12
+        for (i in 0 until 4)
+            if (out[embAddr + i] != from[i]) return
+        for (i in 0 until 4) out[embAddr + i] = to[i]
+        // Embedded header checksum, then the ICMP checksum
+        // over both changed words (address + that checksum).
+        val oldEmbCsum = u16(out, emb + 10)
+        val newEmbCsum = updateChecksum(oldEmbCsum, from, to)
+        putU16(out, emb + 10, newEmbCsum)
+        var icmpCsum = updateChecksum(
+            u16(out, ihl + 2), from, to)
+        icmpCsum = updateChecksumWord(
+            icmpCsum, oldEmbCsum, newEmbCsum)
+        // Embedded UDP checksum (quoted at embIhl+6, inside
+        // the 8 quoted L4 bytes) covers the address in its
+        // pseudo-header; TCP's checksum is past the quote.
+        val embProto = out[emb + 9].toInt() and 0xff
+        val embFrag = u16(out, emb + 6) and 0x1fff
+        if (embProto == 17 && embFrag == 0 &&
+            totalLength >= emb + embIhl + 8) {
+            val at = emb + embIhl + 6
+            val oldUdp = u16(out, at)
+            if (oldUdp != 0) {
+                var newUdp = updateChecksum(oldUdp, from, to)
+                if (newUdp == 0) newUdp = 0xffff
+                putU16(out, at, newUdp)
+                icmpCsum = updateChecksumWord(
+                    icmpCsum, oldUdp, newUdp)
+            }
+        }
+        putU16(out, ihl + 2, icmpCsum)
+    }
+
+    /** RFC 1624 update for one replaced 16-bit word. */
+    internal fun updateChecksumWord(checksum: Int,
+                                    oldWord: Int,
+                                    newWord: Int): Int {
+        var sum = (checksum.inv() and 0xffff).toLong() +
+            (oldWord.inv() and 0xffff) + newWord
+        while (sum ushr 16 != 0L)
+            sum = (sum and 0xffff) + (sum ushr 16)
+        return sum.inv().toInt() and 0xffff
     }
 
     /** RFC 1624 incremental checksum update for replacing

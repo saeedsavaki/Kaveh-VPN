@@ -15,16 +15,18 @@ import java.util.zip.GZIPInputStream
  * poisoned DNS for vpngate.net killed both attempts.
  *
  * [fetchCsv] now tries, in order, each with a bounded budget:
- *  1. jsDelivr HTTPS mirrors of the same official CSV
+ *  1. official HTTPS first (Claude review 2026-12-24: a
+ *     third-party mirror must not outrank the official
+ *     source; rechecked live 2026-12-24, official HTTPS
+ *     still empty-replies, so it fails fast into the mirrors),
+ *  2. jsDelivr HTTPS mirrors of the same official CSV
  *     (third-party hourly mirror repo, verified live
- *     2026-12-21: same CSV format, ~98-100 rows; rows are
+ *     2026-12-21 and 2026-12-24: same CSV format; rows are
  *     validated by [parseCsv] before acceptance, and VPN Gate
- *     servers are untrusted volunteers either way),
- *  2. official HTTPS (in case the server is fixed),
- *  3. official HTTP last (works; cleartext allowed only for
- *     vpngate.net via network security config) with DoH-IP
- *     fallback when DNS is poisoned — cleartext is the last
- *     online resort, never preferred over an HTTPS source,
+ *     servers are untrusted volunteers either way).
+ *     Plain HTTP was REMOVED 2026-12-24: a cleartext list is
+ *     MITM-tamperable end to end, and the HTTPS mirrors +
+ *     snapshot cover the cases HTTP used to rescue,
  *  4. a dated in-APK snapshot ([SNAPSHOT_DATE], 100 rows from
  *     the official CSV) so the tabs are never empty offline.
  * Snapshot configs carry params["snapshot"] = date; UI should
@@ -38,25 +40,23 @@ import java.util.zip.GZIPInputStream
  */
 object VpnGate {
     const val HTTPS_URL = "https://www.vpngate.net/api/iphone/"
-    const val HTTP_URL = "http://www.vpngate.net/api/iphone/"
     const val SNAPSHOT_DATE = "2026-12-21"
     const val ASSET_NAME = "vpngate-snapshot.bin"
     val ORDER = listOf("SSTP", "L2TP", "OpenVPN")
 
-    /** Online endpoints in try order: url to budgetMs. HTTPS
-     *  mirrors first, then official HTTPS, official HTTP last
-     *  (before the offline snapshot in [fetchCsv]). */
+    /** Online endpoints in try order: url to budgetMs.
+     *  Official HTTPS first, HTTPS mirrors after, no
+     *  cleartext anywhere (before the offline snapshot). */
     // Shorter total budget (was 46s of serial waiting before
     // the snapshot): a dead mirror must not hold the screen.
     val ENDPOINTS: List<Pair<String, Long>> = listOf(
+        HTTPS_URL to 5000L,
         "https://cdn.jsdelivr.net/gh/GeorgeXie2333/" +
             "vpngate-list-mirror@latest/data/vpngate.csv" to 6000L,
         "https://fastly.jsdelivr.net/gh/GeorgeXie2333/" +
             "vpngate-list-mirror@latest/data/vpngate.csv" to 5000L,
         "https://gcore.jsdelivr.net/gh/GeorgeXie2333/" +
             "vpngate-list-mirror@latest/data/vpngate.csv" to 5000L,
-        HTTPS_URL to 5000L,
-        HTTP_URL to 8000L,
     )
 
     /** Japan-only list: an online answer is accepted by its
@@ -81,8 +81,7 @@ object VpnGate {
         return withProfile * 2 >= jp.size
     }
 
-    fun isListUrl(url: String): Boolean =
-        url == HTTPS_URL || url == HTTP_URL
+    fun isListUrl(url: String): Boolean = url == HTTPS_URL
 
     data class Row(
         val hostName: String, val ip: String, val pingMs: Long?,
@@ -157,7 +156,7 @@ object VpnGate {
                 val csv = try {
                     val r = ResilientFetch.fetchOnline(
                         url, timeoutMs = minOf(6000L, budget).toInt(),
-                        allowCleartextIpFallback = url == HTTP_URL,
+                        allowCleartextIpFallback = false,
                         budgetMs = budget,
                         maxBytes = 5 * 1024 * 1024)
                     if (r.ok) r.text() else null

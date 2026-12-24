@@ -65,6 +65,13 @@
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="VPN tunnel (Xray core)" />
+            <!-- Always-on supported for real (2026-12-24):
+                 KavehVpnService.handleAlwaysOn reconnects the
+                 last connected config when Android starts the
+                 service with action android.net.VpnService. -->
+            <meta-data
+                android:name="android.net.VpnService.SUPPORTS_ALWAYS_ON"
+                android:value="true" />
         </service>
 
         <activity

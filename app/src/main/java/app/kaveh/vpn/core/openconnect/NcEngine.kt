@@ -180,15 +180,59 @@ class NcEngine(
     override fun authenticate(timeoutMs: Int) {
         val gen = beginAttempt(authOnly = true)
         val deadline = System.currentTimeMillis() + timeoutMs
+        var authOk = false
         try {
             doAuth(deadline, gen)
             checkAlive(gen)
+            authOk = true
         } finally {
+            // Auth alone leaves a server session behind when
+            // the socket just closes; repeated tests then hit
+            // the gateway session limit. Release it properly.
+            if (authOk && cookie != null) releaseTestSession()
             authOnly = false
             synchronized(stateLock) {
                 try { http?.close() } catch (_: Throwable) {}
                 http = null
             }
+        }
+    }
+
+    /** Login test release: CONNECT, then CSTP DISCONNECT
+     *  (0x05), the same packet a normal disconnect sends,
+     *  so the gateway frees the test session. Best effort:
+     *  a release failure never fails the test itself.
+     *  Caveat, logged: on a single-session ASA the test
+     *  CONNECT itself can drop a real session of the same
+     *  account — that is inherent to an auth test that
+     *  reaches CONNECT, and the log says so plainly. */
+    private fun releaseTestSession() {
+        try {
+            log("nc: releasing test session via CONNECT+DISCONNECT" +
+                " (single-session gateways may drop a real session)")
+            val conn = http?.takeIf { !it.isClosed }
+                ?: newHttp(currentHost, currentPort).also { c ->
+                    cookie?.let { c.setCookie("webvpn", it) }
+                }
+            conn.connectTimeoutMs = 3_000
+            conn.readTimeoutMs = 3_000
+            val resp = conn.openTunnelRequest(
+                "CONNECT", "/CSCOSSLC/tunnel", linkedMapOf(
+                    "X-CSTP-Version" to "1",
+                    "X-CSTP-Hostname" to "kaveh",
+                    "X-CSTP-MTU" to "1280",
+                    "X-CSTP-Base-MTU" to "1280",
+                    "X-CSTP-Address-Type" to "IPv6,IPv4",
+                    "X-CSTP-Protocol" to
+                        "Copyright (c) 2004 Cisco Systems, Inc.",
+                ))
+            if (resp.status == 200) {
+                sendCstp(PKT_DISCONNECT, byteArrayOf(0xb0.toByte()))
+            }
+            log("nc: test session release status=${resp.status}")
+        } catch (e: Throwable) {
+            log("nc: test session release failed " +
+                e.javaClass.simpleName)
         }
     }
 

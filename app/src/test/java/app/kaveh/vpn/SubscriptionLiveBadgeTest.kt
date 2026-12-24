@@ -47,12 +47,14 @@ class SubscriptionLiveBadgeTest {
             cfg("b1", b), cfg("b2", b), cfg("b3", b))
         val sections = ServerSections.sections(configs,
             ServerFilter.ByProtocol(Protocol.VLESS), "")
-        assertEquals(listOf(a, b), sections.map { it.name })
-        assertEquals(listOf(2, 3), sections.map { it.count })
+        assertEquals(listOf("All", a, b),
+            sections.map { it.name })
+        assertEquals(listOf(5, 2, 3),
+            sections.map { it.count })
         assertEquals(listOf("a1", "a2"),
-            sections[0].configs.map { it.id })
-        assertEquals(listOf("b1", "b2", "b3"),
             sections[1].configs.map { it.id })
+        assertEquals(listOf("b1", "b2", "b3"),
+            sections[2].configs.map { it.id })
     }
 
     @Test fun reimportingOneSubNeverDeletesAnother() {
@@ -98,9 +100,10 @@ class SubscriptionLiveBadgeTest {
             cfg("p4", " PrivateVPN  ", Protocol.L2TP))
         val sections = ServerSections.sections(configs,
             ServerFilter.ByProtocol(Protocol.L2TP), "")
-        assertEquals(listOf("Manual", "PrivateVPN"),
+        assertEquals(listOf("All", "Manual", "PrivateVPN"),
             sections.map { it.name })
-        assertEquals(listOf(5, 4), sections.map { it.count })
+        assertEquals(listOf(9, 5, 4),
+            sections.map { it.count })
     }
 
     @Test fun oneSubscriptionOneSectionAcrossProtocols() {
@@ -117,11 +120,14 @@ class SubscriptionLiveBadgeTest {
                 Protocol.L2TP to 1)) {
             val sections = ServerSections.sections(configs,
                 ServerFilter.ByProtocol(protocol), "")
-            // Chips filter; the section is the subscription,
-            // exactly one, holding that protocol's cards.
-            assertEquals(listOf(sub), sections.map { it.name })
-            assertEquals(count, sections[0].count)
-            assertTrue(sections[0].configs.all {
+            // All first with EVERY config (chip ignored),
+            // then the subscription section chip-filtered
+            // to that protocol.
+            assertEquals(listOf("All", sub),
+                sections.map { it.name })
+            assertEquals(4, sections[0].count)
+            assertEquals(count, sections[1].count)
+            assertTrue(sections[1].configs.all {
                 it.protocol == protocol })
         }
     }

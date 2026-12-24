@@ -866,12 +866,33 @@ class GpEngine(
             throw OcException("GlobalProtect: protect سوکت ناموفق بود")
         }
         try {
+            // One deadline for DNS + TCP + TLS handshake:
+            // InetSocketAddress(host, ...) resolved DNS
+            // with no timeout, and startHandshake ran with
+            // soTimeout=0 (infinite).
+            val deadline = System.currentTimeMillis() +
+                timeoutMs
+            fun remainingMs(): Int {
+                val left = deadline -
+                    System.currentTimeMillis()
+                if (left <= 0) throw OcException(
+                    "GlobalProtect: اتصال به سرور زمان‌بر شد (تایم‌اوت)")
+                return left.coerceAtMost(
+                    Int.MAX_VALUE.toLong()).toInt()
+            }
+            val addr = OcDns.resolveWithDeadline(
+                host, remainingMs().toLong())
             val params = s.sslParameters
             params.endpointIdentificationAlgorithm = "HTTPS"
             if (!GpProto.isIpLiteral(host)) params.serverNames = listOf(SNIHostName(host))
             s.sslParameters = params
-            s.connect(InetSocketAddress(host, port), timeoutMs)
+            s.connect(InetSocketAddress(addr, port),
+                remainingMs())
+            s.soTimeout = remainingMs()
             s.startHandshake()
+        } catch (e: OcException) {
+            closeSocketQuietly(s)
+            throw e
         } catch (e: SSLException) {
             closeSocketQuietly(s)
             throw OcCertException("GlobalProtect: گواهی سرور معتبر نیست: ${e.message}", e)

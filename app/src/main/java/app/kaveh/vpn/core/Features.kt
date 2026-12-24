@@ -33,12 +33,14 @@ object BestPicker {
 
     /** Shared best-first ordering (BestPicker + GameMode). */
     val bestFirst: Comparator<ServerConfig> =
-        compareByDescending<ServerConfig> { isProven(it) }
-            // Numbered (honest RTT) before alive-without-
-            // number: an unnumbered verdict proves life,
-            // not speed, so it only wins when nothing
-            // numbered answered.
-            .thenBy { it.pingMs == null }
+        // Numeric (honest RTT) before alive-without-number,
+        // always: an unnumbered verdict proves life, not
+        // speed, so it only wins when nothing numbered
+        // answered — even against a proven-but-unnumbered
+        // result. Within each tier, proven before bare
+        // handshake, then fastest.
+        compareBy<ServerConfig> { it.pingMs == null }
+            .thenByDescending { isProven(it) }
             .thenBy { it.pingMs ?: Long.MAX_VALUE }
 
     /** Fastest healthy config by the ordering above. */
@@ -72,9 +74,14 @@ object BestPicker {
             return best
         val current = configs.firstOrNull {
             it.matchesRef(currentId) &&
-                (it.pingMs ?: -1) >= 0 &&
+                ((it.pingMs ?: -1) >= 0 || it.alive == true) &&
                 it.params["test_error"] == null
         } ?: return best
+        // Unnumbered current never sticks over a numbered
+        // best (numeric ranks first); two unnumbered keep
+        // the current one.
+        if (current.pingMs == null)
+            return if (best.pingMs == null) current else best
         return if (isProven(current) == isProven(best) &&
             (current.pingMs ?: Long.MAX_VALUE) <=
                 (best.pingMs ?: 0L) + STICKY_TOLERANCE_MS)
@@ -254,18 +261,38 @@ object Diagnostics {
             "تست کانفیگ رو بزن تا معلوم بشه سرور زنده‌ست یا نه.")
     }
 
+    // Host:port / IP literals are stripped before code
+    // matching: "1.2.403.4", "host:14030" and port 4030
+    // used to classify as AUTH_FAILED via the bare "403"
+    // substring. Codes/keywords then match on word
+    // boundaries only ("author" is not auth).
+    private val IP_OR_HOSTPORT = Regex(
+        """\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b""" +
+            """|\b[\w.-]+:\d+\b""")
+    private val EXPIRED_RE = Regex(
+        """\b(expired|expiry|quota)\b""")
+    private val AUTH_RE = Regex(
+        """\b(auth|authentication|unauthorized|forbidden""" +
+            """|password|401|403)\b""")
+    private val DNS_RE = Regex(
+        """\b(unknownhost|unknown host|dns|resolve""" +
+            """|resolution)\b""")
+    private val UDP_RE = Regex("""\budp\b""")
+    private val TIMEOUT_RE = Regex(
+        """\b(timeout|timed out|unreachable|refused)\b""")
+
     /** Map a raw error string to a kind. Unknown stays unknown. */
     fun classifyError(error: String): FailureKind {
-        val e = error.lowercase()
+        val e = IP_OR_HOSTPORT.replace(error.lowercase(), " ")
         return when {
-            "expired" in e || "quota" in e -> FailureKind.CONFIG_EXPIRED
-            "auth" in e || "password" in e || "401" in e || "403" in e ->
-                FailureKind.AUTH_FAILED
-            "unknownhost" in e || "dns" in e || "resolve" in e ->
-                FailureKind.DNS_FAILED
-            "udp" in e && ("block" in e || "timeout" in e) ->
-                FailureKind.UDP_BLOCKED
-            "timeout" in e || "unreachable" in e || "refused" in e ->
+            EXPIRED_RE.containsMatchIn(e) ->
+                FailureKind.CONFIG_EXPIRED
+            AUTH_RE.containsMatchIn(e) -> FailureKind.AUTH_FAILED
+            DNS_RE.containsMatchIn(e) -> FailureKind.DNS_FAILED
+            UDP_RE.containsMatchIn(e) &&
+                (TIMEOUT_RE.containsMatchIn(e) ||
+                    "block" in e) -> FailureKind.UDP_BLOCKED
+            TIMEOUT_RE.containsMatchIn(e) ->
                 FailureKind.SERVER_NOT_ANSWERING
             else -> FailureKind.UNKNOWN
         }
@@ -277,18 +304,31 @@ object Diagnostics {
 data class LeakCheckResult(
     val publicIp: String?, val dnsServers: List<String>,
     val ipLooksIranian: Boolean?, val checked: Boolean,
+    /** Iran-direct / split tunnel on: an Iranian exit IP
+     *  can be the chosen routing, not a leak. */
+    val iranDirectOrSplit: Boolean = false,
 ) {
     fun summaryFa(): String {
+        // Honest scope: this checks the EXIT IP only. DNS
+        // servers of the VPN network are listed, but no
+        // DNS-leak query was run — never claim it was.
         val dns = if (dnsServers.isNotEmpty())
-            " — DNS: ${dnsServers.joinToString(", ")}" else ""
+            " — DNS شبکه: ${dnsServers.joinToString(", ")}"
+            else ""
         return when {
-            !checked -> "تست نشت هنوز انجام نشده"
-            publicIp == null -> "آی‌پی عمومی پیدا نشد؛ تست کامل نشد$dns"
+            !checked -> "تست آی‌پی خروجی هنوز انجام نشده"
+            publicIp == null ->
+                "آی‌پی خروجی پیدا نشد؛ دلیلش توی Log هست$dns"
+            ipLooksIranian == true && iranDirectOrSplit ->
+                "آی‌پی خروجی ایرانیه ($publicIp)؛ " +
+                    "ایران‌دایرکت/اسپلیت روشنه، ممکنه عادی باشه$dns"
             ipLooksIranian == true ->
-                "هشدار: آی‌پی هنوز ایرانیه ($publicIp)؛ نشت داری$dns"
+                "هشدار: آی‌پی خروجی هنوز ایرانیه " +
+                    "($publicIp)؛ نشت داری$dns"
             ipLooksIranian == null ->
-                "آی‌پی: $publicIp — کشورش معلوم نشد$dns"
-            else -> "آی‌پی: $publicIp — نشت دیده نشد$dns"
+                "آی‌پی خروجی: $publicIp — کشورش معلوم نشد$dns"
+            else -> "آی‌پی خروجی: $publicIp — ایرانی نیست " +
+                "(DNS جدا تست نشده)$dns"
         }
     }
 }

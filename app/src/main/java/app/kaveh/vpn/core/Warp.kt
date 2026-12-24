@@ -540,15 +540,33 @@ fun randomIpInCidr(cidr: String, random: Random = Random.Default): String {
         ?: throw IllegalArgumentException("bad CIDR: $cidr")
     val hostBits = bits - prefix
     val network = base.shiftRight(hostBits).shiftLeft(hostBits)
-    val host = if (hostBits == 0) BigInteger.ZERO else {
-        // Rejection-free: draw hostBits random bits.
+    // /30 and larger (hostBits >= 2): network and
+    // broadcast/all-ones addresses are not usable
+    // endpoints — drawing one handed the client a dead
+    // WARP endpoint. Draw from [1, 2^hostBits - 2] by
+    // rejection (acceptance >= 1/2, worst case /30).
+    // /31, /32 (and v6 equivalents) keep every address:
+    // point-to-point / host routes have no broadcast.
+    fun drawHost(): BigInteger {
         val byteCount = (hostBits + 7) / 8
         val buf = ByteArray(byteCount)
         random.nextBytes(buf)
         var h = BigInteger(1, buf)
         val excess = byteCount * 8 - hostBits
         if (excess > 0) h = h.shiftRight(excess)
-        h
+        return h
+    }
+    val host = when {
+        hostBits == 0 -> BigInteger.ZERO
+        hostBits >= 2 -> {
+            val maxHost = BigInteger.ONE
+                .shiftLeft(hostBits).subtract(BigInteger.ONE)
+            var h = drawHost()
+            while (h.signum() == 0 || h == maxHost)
+                h = drawHost()
+            h
+        }
+        else -> drawHost()
     }
     val addr = network.or(host)
     return if (isV6) formatIpv6(addr) else formatIpv4(addr)
@@ -2167,7 +2185,11 @@ class WarpClient(
      *  (the official client sends it right after /reg).
      *  Returns (enabled, attempt); best-effort like the
      *  license bind, but the result is recorded on the
-     *  account instead of silently assumed. */
+     *  account instead of silently assumed. Enabled is
+     *  true ONLY on an explicit warp_enabled=true: an
+     *  unknown/invalid/missing field used to count as
+     *  success and cache warpEnabled=true forever, so the
+     *  enable retry path never ran again. */
     private fun enableOnSession(session: Session):
             Pair<Boolean, WarpRegAttempt> {
         val result = patch(
@@ -2178,7 +2200,7 @@ class WarpClient(
                 "warp_enabled" to true)))
         val enabled = result is WarpTransportResult.Http &&
             result.status == 200 &&
-            warpEnabledFrom(result.body) != false
+            warpEnabledFrom(result.body) == true
         return enabled to result.attempt
     }
 
@@ -2192,8 +2214,10 @@ class WarpClient(
     /** Enable WARP on an already-registered (cached)
      *  account that predates the enable PATCH. Tries the
      *  API hosts plain, then split, like registration.
-     *  True only on an HTTP 200 that does not report
-     *  warp_enabled=false. */
+     *  True only on an HTTP 200 explicitly reporting
+     *  warp_enabled=true; an unknown/invalid/false body
+     *  keeps retrying the remaining hosts instead of
+     *  being cached as success. */
     fun enableWarp(deviceId: String, token: String): Boolean {
         if (deviceId.isBlank() || token.isBlank() ||
             !isValidDeviceId(deviceId) ||
@@ -2208,8 +2232,9 @@ class WarpClient(
                     host, "PATCH", path, headers(token),
                     body, split)
                 if (result is WarpTransportResult.Http &&
-                    result.status == 200)
-                    return warpEnabledFrom(result.body) != false
+                    result.status == 200 &&
+                    warpEnabledFrom(result.body) == true)
+                    return true
             }
         }
         return false

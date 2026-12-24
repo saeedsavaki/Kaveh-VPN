@@ -1,31 +1,57 @@
 package app.kaveh.vpn.core
 
 /**
- * Servers-section filter chips. Saeid 2026-12-20: OpenVPN UDP and
- * TCP must be separate sections because their ping tests differ
- * (UDP hard-reset probe vs TCP connect probe).
+ * Servers-section filter chips. Saeid 2026-12-24:
+ * «کانفیگای vmess vless shadow hy2 و ... بجز ساکس و
+ * http دیگه بخش بندی نکن» — the Xray family is ONE chip
+ * and never split per protocol (his subscription showed
+ * Hysteria2 (2) / Shadowsocks (3) chips hiding each
+ * other). SOCKS and HTTP keep their own chips/sections.
+ * OpenVPN UDP/TCP stay separate (ping tests differ).
  */
 sealed class ServerFilter(val label: String) {
+    /** All chip (Saeid ordered it back): every protocol. */
+    data object All : ServerFilter("All")
     data class ByProtocol(val protocol: Protocol) :
         ServerFilter(protocol.label)
+    data object XrayFamily : ServerFilter("Xray")
     data object OpenVpnUdp : ServerFilter("OpenVPN UDP")
     data object OpenVpnTcp : ServerFilter("OpenVPN TCP")
 
     fun matches(c: ServerConfig): Boolean = when (this) {
+        All -> true
         is ByProtocol -> c.protocol == protocol
+        XrayFamily -> c.protocol in XRAY_FAMILY
         OpenVpnUdp -> ProviderProtocolChoice.OPENVPN_UDP.matches(c)
         OpenVpnTcp -> ProviderProtocolChoice.OPENVPN_TCP.matches(c)
+    }
+
+    companion object {
+        /** Xray-core family minus SOCKS/HTTP (Saeid: those
+         *  two stay sectioned separately). */
+        val XRAY_FAMILY = setOf(
+            Protocol.VLESS, Protocol.VMESS, Protocol.TROJAN,
+            Protocol.SHADOWSOCKS, Protocol.HYSTERIA2,
+            Protocol.WIREGUARD, Protocol.AMNEZIAWG,
+            Protocol.MASQUE)
     }
 }
 
 object ServerFilters {
-    /** Chips for protocols actually present; OpenVPN appears as
-     *  UDP/TCP chips (only transports present), never merged.
-     *  There is deliberately no "All" chip/section (Saeid
-     *  2026-12-22: «بخش all کانفیگ پاک کن کلا»). */
+    /** Chips actually present: one Xray chip for the whole
+     *  family, SOCKS/HTTP their own, OpenVPN UDP/TCP,
+     *  other protocols their own. */
     fun options(configs: List<ServerConfig>): List<ServerFilter> {
-        val out = mutableListOf<ServerFilter>()
+        if (configs.isEmpty()) return emptyList()
+        // All first and default-selected; the rest are
+        // protocol filter chips.
+        val out = mutableListOf<ServerFilter>(ServerFilter.All)
+        if (configs.any { it.protocol in
+                ServerFilter.XRAY_FAMILY })
+            out += ServerFilter.XrayFamily
         for (p in Protocol.entries) {
+            if (p in ServerFilter.XRAY_FAMILY ||
+                p == Protocol.UNKNOWN) continue
             if (p == Protocol.OPENVPN) {
                 if (configs.any { ServerFilter.OpenVpnUdp.matches(it) })
                     out += ServerFilter.OpenVpnUdp
@@ -41,33 +67,54 @@ object ServerFilters {
     fun count(configs: List<ServerConfig>, f: ServerFilter): Int =
         configs.count { f.matches(it) }
 
+    /** Chip counts in ONE pass over the configs (the UI
+     *  used to recount the whole list per chip per
+     *  recomposition). */
+    fun counts(configs: List<ServerConfig>,
+               options: List<ServerFilter>):
+            Map<ServerFilter, Int> {
+        val out = LinkedHashMap<ServerFilter, Int>()
+        for (o in options) out[o] = 0
+        for (c in configs) for (o in options)
+            if (o.matches(c)) out[o] = out.getValue(o) + 1
+        return out
+    }
+
+    /** Null filter = All (every protocol), never empty. */
     fun apply(configs: List<ServerConfig>, f: ServerFilter?):
             List<ServerConfig> =
-        if (f == null) emptyList()
+        if (f == null || f == ServerFilter.All) configs
         else configs.filter { f.matches(it) }
 
-    /** Effective chip: the saved one while its protocol is still
-     *  present, otherwise the protocol holding the most configs
-     *  (ties keep Protocol order). Legacy saved "ALL"/junk keys
-     *  arrive here as null and land on that largest protocol —
-     *  never on a resurrected All section. Null only when there
-     *  are no configs at all. */
+    /** Effective chip: the saved one while present (a saved
+     *  per-protocol Xray chip from older versions lands on
+     *  the merged Xray chip), otherwise All (the default).
+     *  Null only with no configs. */
     fun resolve(configs: List<ServerConfig>,
                 requested: ServerFilter?): ServerFilter? {
         val opts = options(configs)
-        if (requested != null && requested in opts) return requested
-        return opts.maxByOrNull { count(configs, it) }
+        val wanted = if (requested is ServerFilter.ByProtocol &&
+                requested.protocol in ServerFilter.XRAY_FAMILY)
+            ServerFilter.XrayFamily else requested
+        if (wanted != null && wanted in opts) return wanted
+        return opts.firstOrNull()
     }
 }
 
 /**
- * Server-list sections (Saeid 2026-12-22: «کل بخش بندیت مسخرس»).
- * ONE level only: sections are by SOURCE (PrivateVPN, subscription
- * name, Manual, VPN Gate, ...). Protocol chips are filters, never
- * sections — there is no "All (84)" or "L2TP (83)" header. A
- * section's count and its test button cover exactly the cards
- * under it after filter + search. No All section exists at all
- * (removed 2026-12-22); a null filter (no configs) shows none.
+ * Server-list sections. Saeid 2026-12-24 final shape:
+ * - "All" first: truly every server matching the search,
+ *   whatever chip is picked (chips filter the source
+ *   sections below it, never the All section).
+ * - Each subscription its OWN section with all its
+ *   configs together, never split by protocol inside it
+ *   («مگه اینکه اون کانفیگایی که گفتم تو ساب باشن در
+ *   اونصورت باید برن تو بخش اون ساب»).
+ * - Loose Xray-family configs get NO source/protocol
+ *   section; they live in All only.
+ * - SOCKS and HTTP keep separate sections.
+ * - Other protocols (L2TP/SSTP/OpenVPN/OpenConnect)
+ *   keep their source sections.
  */
 object ServerSections {
     data class Section(val name: String,
@@ -112,8 +159,10 @@ object ServerSections {
      *    two subscriptions can never fold into each other.
      *  - A group that is ONLY a protocol word is a legacy
      *    per-protocol section; it folds into Manual. */
+    private val WHITESPACE = Regex("\\s+")
+
     fun sourceOf(c: ServerConfig): String {
-        var g = c.group.trim().replace(Regex("\\s+"), " ")
+        var g = c.group.trim().replace(WHITESPACE, " ")
         if (g.isEmpty()) return "Manual"
         // Strip glued protocol words REPEATEDLY: legacy names
         // like "PrivateVPN L2TP OpenVPN", "PrivateVPN_L2TP"
@@ -163,6 +212,10 @@ object ServerSections {
     fun sections(configs: List<ServerConfig>, filter: ServerFilter?,
                  search: String,
                  sortByPing: Boolean = false): List<Section> {
+        // All section: search only, chip ignored — it must
+        // truly hold every matching config. Source
+        // sections below stay chip-filtered as before.
+        val allShown = ServerSearch.apply(configs, search)
         val shown = ServerSearch.apply(
             ServerFilters.apply(configs, filter), search)
         // Group by the NORMALIZED source key (case/spacing
@@ -173,13 +226,50 @@ object ServerSections {
         val byKey = LinkedHashMap<String, MutableList<ServerConfig>>()
         val display = LinkedHashMap<String, String>()
         for (c in shown) {
-            val name = sourceOf(c)
+            val source = sourceOf(c)
+            val isSub = SubscriptionSource
+                .isSubscriptionGroup(source)
+            val name = when {
+                // Subscription configs: that sub's section,
+                // all protocols together (incl. its
+                // SOCKS/HTTP — Saeid's sub exception).
+                isSub -> source
+                // SOCKS / HTTP: separate sections PER
+                // SOURCE, so the chip count is the sum of
+                // its sections and one provider's proxies
+                // never merge with another's. Manual keeps
+                // the plain "SOCKS"/"HTTP" header.
+                c.protocol == Protocol.SOCKS ->
+                    if (source == "Manual") "SOCKS"
+                    else "$source SOCKS"
+                c.protocol == Protocol.HTTP ->
+                    if (source == "Manual") "HTTP"
+                    else "$source HTTP"
+                // Loose Xray family: All only, no section.
+                c.protocol in ServerFilter.XRAY_FAMILY ->
+                    continue
+                else -> source
+            }
             val key = name.lowercase(java.util.Locale.ROOT)
             byKey.getOrPut(key) { mutableListOf() } += c
             if (key !in display) display[key] = name
         }
-        return byKey.map { (key, list) -> Section(display[key]!!,
-            if (sortByPing) ConfigTools.sortByPing(list) else list) }
+        val sourceSections = byKey.map { (key, list) ->
+            // A source literally named "All" must not
+            // collide with the All section header/key.
+            val name = if (key == "all") "All (منبع)"
+                else display[key]!!
+            Section(name, if (sortByPing)
+                ConfigTools.sortByPing(list) else list) }
+        // Saeid 2026-12-24: «All رو دوباره بیار» — All
+        // section first with EVERY search-matching server
+        // (chip ignored), chip-filtered source sections
+        // below it. Its Test All therefore tests exactly
+        // the cards shown in it.
+        if (allShown.isEmpty()) return emptyList()
+        return listOf(Section("All", if (sortByPing)
+            ConfigTools.sortByPing(allShown) else allShown)) +
+            sourceSections
     }
 }
 
@@ -260,6 +350,20 @@ object SubscriptionSource {
             else "Subscription · $host · $tag"
     }
 
+    // Full generated shape only: "Subscription · host ·
+    // hex8" or host-less "Subscription · hex8". A manual
+    // group merely starting with the word
+    // ("SubscriptionXYZ", "Subscription Foo") is NOT a
+    // subscription. Legacy pre-identity imports used the
+    // exact "My Subscription" group and stay recognised.
+    private val GROUP_RE = Regex(
+        "^Subscription · (?:.+ · )?[0-9a-f]{8}$")
+
+    fun isSubscriptionGroup(group: String): Boolean {
+        val g = group.trim()
+        return g == "My Subscription" || GROUP_RE.matches(g)
+    }
+
     /** Replace exactly [group]'s configs (plus any [aliases]
      *  of the same subscription) with [fresh]; every other
      *  subscription/source keeps its configs untouched,
@@ -286,7 +390,11 @@ object SubscriptionSource {
  */
 object SubscriptionRegistry {
     data class Entry(val group: String, val url: String,
-                     val updatedMs: Long)
+                     val updatedMs: Long,
+                     /** Last auto-update ATTEMPT (success or
+                      *  failure): a failing sub backs off
+                      *  instead of refetching every launch. */
+                     val lastAttemptMs: Long = 0)
 
     const val MAX_ENTRIES = 128
     const val MAX_URL_CHARS = 8192
@@ -300,27 +408,54 @@ object SubscriptionRegistry {
             Charsets.UTF_8)
     } catch (e: Exception) { null }
 
-    fun encode(entries: List<Entry>): String =
-        entries.take(MAX_ENTRIES).joinToString("\n") {
+    fun encode(entries: List<Entry>): String {
+        if (entries.size > MAX_ENTRIES)
+            AppLog.add("رجیستری اشتراک‌ها پره " +
+                "($MAX_ENTRIES)؛ ${entries.size - MAX_ENTRIES} " +
+                "اشتراک قدیمی ذخیره نشد")
+        return entries.take(MAX_ENTRIES).joinToString("\n") {
             enc(it.group) + "\t" + enc(it.url) + "\t" +
-                it.updatedMs
+                it.updatedMs + "\t" + it.lastAttemptMs
         }
+    }
+
+    // Corrupt-line warning logged once per distinct blob:
+    // decode runs on every registry read and must not
+    // flood the log ring with the same line.
+    @Volatile private var lastCorruptHash = 0
 
     fun decode(text: String): List<Entry> {
         val byGroup = LinkedHashMap<String, Entry>()
+        var corrupt = 0
+        var overflow = false
         for (line in text.lineSequence()) {
             if (line.isBlank()) continue
             val f = line.split('\t')
-            if (f.size != 3) continue
+            // 3 fields = pre-attempt-tracking blob.
+            if (f.size != 3 && f.size != 4) {
+                corrupt++; continue }
             val group = dec(f[0])?.takeIf { it.isNotBlank() }
-                ?: continue
             val url = dec(f[1])?.takeIf {
                 it.isNotBlank() && it.length <= MAX_URL_CHARS }
-                ?: continue
             val at = f[2].toLongOrNull()?.coerceAtLeast(0)
-                ?: continue
-            byGroup[group] = Entry(group, url, at)
-            if (byGroup.size >= MAX_ENTRIES) break
+            val attempt = if (f.size == 4)
+                f[3].toLongOrNull()?.coerceAtLeast(0) else 0L
+            if (group == null || url == null || at == null ||
+                attempt == null) { corrupt++; continue }
+            if (group !in byGroup &&
+                byGroup.size >= MAX_ENTRIES) {
+                overflow = true; continue }
+            byGroup[group] = Entry(group, url, at, attempt)
+        }
+        if ((corrupt > 0 || overflow) &&
+            text.hashCode() != lastCorruptHash) {
+            lastCorruptHash = text.hashCode()
+            if (corrupt > 0) AppLog.add(
+                "$corrupt خط خراب تو رجیستری اشتراک‌ها " +
+                    "رد شد؛ بقیه اشتراک‌ها سالمن")
+            if (overflow) AppLog.add(
+                "رجیستری اشتراک‌ها پره ($MAX_ENTRIES)؛ " +
+                    "اشتراک اضافه خونده نشد")
         }
         return byGroup.values.toList()
     }
@@ -331,24 +466,59 @@ object SubscriptionRegistry {
                updatedMs: Long): List<Entry> {
         val group = SubscriptionSource.groupName(url)
         val rest = entries.filter { it.group != group }
-        return (rest + Entry(group, url.trim(), updatedMs))
-            .takeLast(MAX_ENTRIES)
+        val out = rest + Entry(group, url.trim(), updatedMs,
+            lastAttemptMs = updatedMs)
+        if (out.size > MAX_ENTRIES)
+            AppLog.add("رجیستری اشتراک‌ها پره " +
+                "($MAX_ENTRIES)؛ قدیمی‌ترین اشتراک " +
+                "از آپدیت خودکار افتاد")
+        return out.takeLast(MAX_ENTRIES)
     }
 
+    /** Record an auto-update attempt (before fetching, so
+     *  even a crash mid-fetch backs off). */
+    fun markAttempt(entries: List<Entry>,
+                    groups: Set<String>,
+                    nowMs: Long): List<Entry> =
+        entries.map { if (it.group in groups)
+            it.copy(lastAttemptMs = nowMs) else it }
+
     /** Drop entries whose section was deleted this session
-     *  (canonical or legacy group spelling). */
+     *  (canonical or legacy group spelling). An entry
+     *  whose group (canonical OR legacy spelling) is
+     *  still present in [newGroups] is NEVER pruned: a
+     *  legacy->canonical migration removes the legacy
+     *  spelling in the same save that adds the canonical
+     *  one, and pruning on the legacy name alone forgot
+     *  the subscription forever. */
     fun pruneRemoved(entries: List<Entry>,
-                     removedGroups: Set<String>): List<Entry> =
+                     removedGroups: Set<String>,
+                     newGroups: Set<String> = emptySet()):
+            List<Entry> =
         if (removedGroups.isEmpty()) entries
-        else entries.filter {
-            it.group !in removedGroups &&
-                SubscriptionSource.legacyGroupName(it.url) !in
-                    removedGroups
+        else entries.filter { entry ->
+            val canonical = SubscriptionSource
+                .groupName(entry.url)
+            val legacy = SubscriptionSource
+                .legacyGroupName(entry.url)
+            val stillPresent = entry.group in newGroups ||
+                canonical in newGroups || legacy in newGroups
+            stillPresent || (entry.group !in removedGroups &&
+                canonical !in removedGroups &&
+                legacy !in removedGroups)
         }
+
+    /** Failed-attempt backoff cap: retry a failing sub at
+     *  most hourly, never on every launch. */
+    const val FAIL_BACKOFF_MS = 3600_000L
 
     fun due(entries: List<Entry>, nowMs: Long,
             intervalMs: Long): List<Entry> =
-        entries.filter { nowMs - it.updatedMs > intervalMs }
+        entries.filter {
+            nowMs - it.updatedMs > intervalMs &&
+                nowMs - it.lastAttemptMs >
+                    minOf(intervalMs, FAIL_BACKOFF_MS)
+        }
 }
 
 /**
@@ -478,9 +648,11 @@ object ServerSearch {
         "JO" to "jordan اردن", "LB" to "lebanon لبنان",
     )
 
+    private val WHITESPACE = Regex("\\s+")
+
     private fun tokens(query: String): List<String> =
         normalize(query).trim()
-            .split(Regex("\\s+")).filter { it.isNotEmpty() }
+            .split(WHITESPACE).filter { it.isNotEmpty() }
 
     private fun matchesTokens(c: ServerConfig,
                               tokens: List<String>): Boolean {

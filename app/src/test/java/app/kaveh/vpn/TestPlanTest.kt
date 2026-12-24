@@ -51,8 +51,9 @@ class TestPlanTest {
         // answer in this sweep; the fresh answer must win.
         val stale = cfg("stale", 50)
         val fresh = cfg("fresh", 200)
+        // Fresh set holds composite keys, never bare ids.
         assertEquals("fresh", TestPlan.pickFreshBest(
-            listOf(stale, fresh), setOf("fresh"))?.id)
+            listOf(stale, fresh), setOf(fresh.key))?.id)
         assertEquals(null, TestPlan.pickFreshBest(
             listOf(stale), emptySet()))
     }

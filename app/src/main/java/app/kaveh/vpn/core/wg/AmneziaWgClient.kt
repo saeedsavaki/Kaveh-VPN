@@ -744,10 +744,13 @@ class AmneziaWgClient(
         }
         // Rekey only when the tunnel is actually in use; idle
         // tunnels rekey on next send (sendIpPacket) instead of
-        // waking the radio every 120s (battery).
+        // waking the radio every 120s (battery). "In use" is
+        // DATA sent, not any send: keepalives refresh
+        // lastSendMs every keepaliveSec, so with a short
+        // keepalive an idle tunnel looked permanently busy
+        // and rekeyed on schedule forever.
         if (transport != null && !awaitingResponse &&
-            now - lastHandshakeMs >= REKEY_AFTER_MS &&
-            now - lastSendMs < 15_000) {
+            rekeyDue(now, lastHandshakeMs, lastDataSendMs)) {
             log("AmneziaWG: تازه‌سازی کلیدها")
             sendHandshake()
             return
@@ -832,21 +835,12 @@ class AmneziaWgClient(
             normalize = false)
         if (addresses.isEmpty()) throw IllegalStateException(
             "Address تو کانفیگ AmneziaWG نیست؛ کانفیگ کامل رو اد کن")
-        // DNS entries validated as IPs: wg-quick DNS can
-        // carry search domains; an invalid entry used to
-        // poison the route plan (no host route for the
-        // 1.1.1.1 fallback -> DNS leak in split AllowedIPs).
-        val dns = (config.params["dns"]?.takeIf { it.isNotBlank() }
-            ?: rawKv("DNS") ?: "").split(',')
-            .map { it.trim() }.filter { it.isNotEmpty() }
-            .filter { entry ->
-                val bare = entry.substringBefore('/')
-                bare.all { it.isDigit() || it == '.' } &&
-                    bare.count { it == '.' } == 3 ||
-                    (':' in bare && bare.all {
-                        it.isDigit() || it == ':' ||
-                            it in 'a'..'f' || it in 'A'..'F' })
-            }
+        // DNS entries strictly validated as IPs (see
+        // parseDns): "999.999.999.999" and "1:2" used to
+        // pass the shape filter and poison the route plan.
+        val dns = parseDns(
+            config.params["dns"]?.takeIf { it.isNotBlank() }
+                ?: rawKv("DNS") ?: "")
         val allowedRaw = (config.params["allowedIps"]
             ?: config.params["allowedIPs"]
             ?: config.params["allowedips"])
@@ -1009,6 +1003,52 @@ class AmneziaWgClient(
     } catch (e: Exception) { ByteArray(0) }
 
     companion object {
+        /** Rekey-age + recently-sent-DATA check for timers().
+         *  lastDataSendMs only (keepalives must not count as
+         *  use); 0 = no data ever sent = idle. */
+        internal fun rekeyDue(nowMs: Long,
+                              lastHandshakeMs: Long,
+                              lastDataSendMs: Long): Boolean =
+            nowMs - lastHandshakeMs >= REKEY_AFTER_MS &&
+                lastDataSendMs != 0L &&
+                nowMs - lastDataSendMs < 15_000
+
+        /**
+         * Strict DNS list validation. An IP-shaped entry
+         * (digits/dots only, or containing ':') must be a
+         * real IPv4/IPv6 address — 999.999.999.999 and 1:2
+         * are config errors (Persian), never silently kept
+         * or dropped. A search-domain entry (wg-quick
+         * allows them in DNS=) is not an IP and is dropped
+         * as before; it cannot poison the route plan.
+         * A /prefix suffix is stripped after validating it.
+         */
+        internal fun parseDns(raw: String): List<String> {
+            val out = mutableListOf<String>()
+            for (entry in raw.split(',')
+                .map { it.trim() }.filter { it.isNotEmpty() }) {
+                val bare = entry.substringBefore('/')
+                val prefix = entry.substringAfter('/', "")
+                val ipShaped = ':' in bare ||
+                    bare.all { it.isDigit() || it == '.' }
+                if (!ipShaped) continue // search domain
+                val valid = if (':' in bare)
+                    Cidr.parse6("$bare/128") != null &&
+                        (prefix.isEmpty() ||
+                            prefix.toIntOrNull()
+                                ?.takeIf { it in 0..128 } != null)
+                    else Cidr.parse("$bare/32") != null &&
+                        (prefix.isEmpty() ||
+                            prefix.toIntOrNull()
+                                ?.takeIf { it in 0..32 } != null)
+                if (!valid) throw IllegalStateException(
+                    "DNS تو کانفیگ AmneziaWG نامعتبره: $entry؛ " +
+                        "آدرس آی‌پی درست بذار")
+                out += bare
+            }
+            return out.distinct()
+        }
+
         /** Previous-keypair expiry check (spec
          *  REJECT_AFTER_TIME from its installation). */
         internal fun isPreviousTransportExpired(

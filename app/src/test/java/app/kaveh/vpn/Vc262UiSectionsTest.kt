@@ -36,14 +36,14 @@ class Vc262UiSectionsTest {
             cfg("g", "PrivateVPN: L2TP"))
         val sections = ServerSections.sections(configs,
             ServerFilter.ByProtocol(Protocol.L2TP), "")
-        assertEquals(listOf("PrivateVPN"),
+        assertEquals(listOf("All", "PrivateVPN"),
             sections.map { it.name })
-        assertEquals(7, sections[0].count)
+        assertEquals(7, sections[1].count)
         // Canonical casing even when lowercase came first.
         val lowerFirst = ServerSections.sections(
             listOf(cfg("x", "privatevpn"), cfg("y", "PrivateVPN")),
             ServerFilter.ByProtocol(Protocol.L2TP), "")
-        assertEquals(listOf("PrivateVPN"),
+        assertEquals(listOf("All", "PrivateVPN"),
             lowerFirst.map { it.name })
     }
 

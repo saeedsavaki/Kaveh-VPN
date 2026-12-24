@@ -136,19 +136,26 @@ class AuditFix2Test {
 
     @Test fun sharingRequiresAuth() {
         val c = cfg(Protocol.VLESS, mapOf("userinfo" to "123e4567-e89b-12d3-a456-426614174000"))
+        // Sharing without creds: loopback only, and still
+        // authenticated (random per-connect pass) — the
+        // loopback SOCKS is never open to other apps.
         val noCreds = XrayConfigBuilder.build(c, sharing = true)
         assertTrue(noCreds.contains("\"listen\": \"127.0.0.1\""))
-        assertFalse(noCreds.contains("\"accounts\""))
+        assertTrue(noCreds.contains("\"auth\": \"password\""))
+        assertTrue(noCreds.contains("\"accounts\""))
         val shared = XrayConfigBuilder.build(c, sharing = true,
             sharingUser = "u1", sharingPass = "p1")
         assertTrue(shared.contains("\"listen\": \"0.0.0.0\""))
         assertTrue(shared.contains("\"auth\": \"password\""))
         assertTrue(shared.contains(
             "\"accounts\": [{\"user\": \"u1\", \"pass\": \"p1\"}]"))
+        // Sharing off: loopback + random auth; the sharing
+        // credentials are NOT the loopback credentials.
         val local = XrayConfigBuilder.build(c,
             sharingUser = "u1", sharingPass = "p1")
         assertTrue(local.contains("\"listen\": \"127.0.0.1\""))
-        assertFalse(local.contains("\"accounts\""))
+        assertTrue(local.contains("\"auth\": \"password\""))
+        assertFalse(local.contains("\"pass\": \"p1\""))
     }
 
     @Test fun transports() {
