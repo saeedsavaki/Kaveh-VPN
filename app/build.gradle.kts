@@ -20,7 +20,7 @@ android {
         // secp256r1 decoy point fix): armv7=371, arm64=372,
         // universal=370.
         versionCode = 37
-        versionName = "0.6-beta"
+        versionName = "0.7-beta"
         // Only these two ABIs ship; keeps x86/x86_64 native libs (from the
         // Xray/OpenVPN AARs) out of the universal APK.
         ndk { abiFilters += listOf("armeabi-v7a", "arm64-v8a") }
