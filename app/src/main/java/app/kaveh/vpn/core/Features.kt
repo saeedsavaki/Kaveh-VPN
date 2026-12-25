@@ -626,7 +626,40 @@ object RankingMerge {
  * dead. Full-connect protocols (SSTP/OpenConnect login)
  * record FULL_CONNECTION, everything else HANDSHAKE.
  */
+/**
+ * Ping number label (Saeid 2026-12-25): every shown
+ * number carries its test kind, by testLevel — «۶۰۰ms ·
+ * واقعی» for a full test (real traffic through the
+ * tunnel: Xray HTTPS, WARP Auto), «۸۰ms · دست‌دهی» for a
+ * handshake-only probe. The number itself stays.
+ */
+object PingLabel {
+    fun kindFa(level: TestLevel): String = when (level) {
+        TestLevel.FULL_CONNECTION -> "واقعی"
+        TestLevel.HANDSHAKE -> "دست‌دهی"
+        TestLevel.NONE -> ""
+    }
+
+    fun format(ms: Long, level: TestLevel): String =
+        kindFa(level).let {
+            if (it.isEmpty()) "$ms ms" else "$ms ms · $it" }
+
+    fun format(c: ServerConfig): String? =
+        c.pingMs?.takeIf { it > 0 }
+            ?.let { format(it, c.testLevel) }
+}
+
 object TestResultMerge {
+    /** Level a successful test of [c] records: real
+     *  traffic (Xray real-delay, WARP Auto, full-connect
+     *  login) is FULL_CONNECTION = «واقعی»; a gate probe
+     *  is HANDSHAKE = «دست‌دهی». */
+    fun levelFor(c: ServerConfig): TestLevel =
+        if (TestPlan.isFullConnect(c.protocol) ||
+            RealDelay.isRealDelayProtocol(c.protocol))
+            TestLevel.FULL_CONNECTION
+        else TestLevel.HANDSHAKE
+
     fun shortError(detail: String): String = when {
         detail.contains("timed out", true) ||
             detail.contains("timeout", true) ||
@@ -650,10 +683,7 @@ object TestResultMerge {
         r.ok -> current.copy(pingMs = r.ms, alive = true,
             params = current.params - "test_error" +
                 ("last_tested_ms" to nowMs.toString()),
-            testLevel = if (TestPlan.isFullConnect(
-                    current.protocol))
-                TestLevel.FULL_CONNECTION
-            else TestLevel.HANDSHAKE)
+            testLevel = levelFor(current))
         else -> current.copy(pingMs = null, alive = false,
             params = current.params +
                 ("test_error" to shortError(r.detail)) +

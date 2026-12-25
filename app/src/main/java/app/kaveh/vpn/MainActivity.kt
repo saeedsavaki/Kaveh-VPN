@@ -1706,6 +1706,21 @@ fun KavehApp() {
             scope.launch {
                 var winner: MasqueVHttp? = null
                 try {
+                    // After a process restart the learned
+                    // leg is only in prefs: restore it so
+                    // the probe tries the winner first.
+                    if (XrayConfigBuilder.masqueAutoLeg
+                            .learnedLeg() == null) {
+                        prefs.getString("masque_leg", null)
+                            ?.let { name ->
+                                runCatching {
+                                    MasqueVHttp.valueOf(name) }
+                                    .getOrNull()?.let {
+                                        XrayConfigBuilder
+                                            .masqueAutoLeg
+                                            .recordSuccess(it) }
+                            }
+                    }
                     for (leg in XrayConfigBuilder
                             .masqueAutoLeg.order(
                                 MasqueVHttp.AUTO)) {
@@ -1723,6 +1738,10 @@ fun KavehApp() {
                             winner = leg
                             XrayConfigBuilder.masqueAutoLeg
                                 .recordSuccess(leg)
+                            // Tile / auto-connect / always-on
+                            // need it after a process restart.
+                            prefs.edit().putString("masque_leg",
+                                leg.name).apply()
                             AppLog.add("MASQUE auto: پای " +
                                 "${leg.name.lowercase()} " +
                                 "جواب داد (${ms}ms)")
@@ -2340,7 +2359,9 @@ fun KavehApp() {
             }
             setStatus(when {
                 r.ok -> "${cfg.displayLocation}: " +
-                    (r.ms?.let { "$it ms " } ?: "زنده ") +
+                    (r.ms?.let { PingLabel.format(it,
+                        TestResultMerge.levelFor(cfg)) + " " }
+                    ?: "زنده ") +
                     "(${r.detail})"
                 r.infraError ->
                     "تست انجام نشد (${r.detail})؛ سرور مرده حساب نشد"
@@ -2400,6 +2421,8 @@ fun KavehApp() {
                 .AtomicInteger(0)
             val bestPing = java.util.concurrent.atomic
                 .AtomicLong(Long.MAX_VALUE)
+            val bestPingLevel = java.util.concurrent.atomic
+                .AtomicReference(TestLevel.HANDSHAKE)
             val lastUiMs = java.util.concurrent.atomic
                 .AtomicLong(0)
             val stopEarly = java.util.concurrent.atomic
@@ -2432,7 +2455,11 @@ fun KavehApp() {
                     // numbered answered.
                     freshOkIds += cfg.key
                     r.ms?.let { ms ->
-                        bestPing.updateAndGet { minOf(it, ms) } }
+                        if (ms < bestPing.get()) {
+                            bestPing.set(ms)
+                            bestPingLevel.set(
+                                TestResultMerge.levelFor(cfg))
+                        } }
                 }
                 if (TestPlan.shouldEarlyStop(n,
                         bestPing.get()
@@ -2464,7 +2491,9 @@ fun KavehApp() {
                                     "$n/${subset.size}" +
                                     (bestPing.get().takeIf {
                                         it != Long.MAX_VALUE }
-                                        ?.let { " — بهترین تا حالا $it ms" }
+                                        ?.let { " — بهترین تا حالا " +
+                                            PingLabel.format(it,
+                                                bestPingLevel.get()) }
                                         ?: "")
                             setStatus("در حال تست… " +
                                 "$n/${subset.size} — نتیجه هر " +
@@ -2641,7 +2670,7 @@ fun KavehApp() {
                     tested, freshOkIds, selectedId)
                 setStatus(if (best != null)
                     "بهترین: ${best.displayLocation} — " +
-                        (best.pingMs?.let { "$it ms " }
+                        (PingLabel.format(best)?.let { "$it " }
                             ?: "زنده ") +
                         "(${HandshakeTester.testLabelFa(best)})"
                     else "هیچ سروری جواب نداد", Screen.MAIN)
@@ -3735,12 +3764,16 @@ private fun HomeScreen(connected: Boolean, selected: ServerConfig?,
             when (val badge = selected?.let {
                     ServerCardBadge.state(it) }) {
                 is ServerCardBadge.State.Live -> Text(
-                    badge.pingMs?.let { "\u2066$it ms\u2069" }
+                    badge.pingMs?.let { "\u2066" +
+                        PingLabel.format(it,
+                            selected.testLevel) + "\u2069" }
                         ?: "زنده",
                     color = Gold, fontSize = 18.sp,
                     fontWeight = FontWeight.Bold)
                 is ServerCardBadge.State.StalePing -> Text(
-                    (badge.pingMs?.let { "\u2066$it ms\u2069" }
+                    (badge.pingMs?.let { "\u2066" +
+                        PingLabel.format(it,
+                            selected.testLevel) + "\u2069" }
                         ?: "—") + " (قدیمی)",
                     color = Muted, fontSize = 18.sp,
                     fontWeight = FontWeight.Bold)
@@ -3768,7 +3801,9 @@ private fun HomeScreen(connected: Boolean, selected: ServerConfig?,
             Spacer(Modifier.height(16.dp))
             Text(leak.summaryFa(), color = Muted, fontSize = 13.sp)
             livePing?.let {
-                Text("پینگ زنده (حالت بازی): $it ms",
+                Text("پینگ زنده (حالت بازی): " +
+                        PingLabel.format(it,
+                            TestLevel.FULL_CONNECTION),
                     color = Muted, fontSize = 13.sp)
             }
             subInfo?.let { info ->
@@ -4176,13 +4211,16 @@ private fun LiveBadge(cfg: ServerConfig) {
             // Number only when a real RTT was measured.
             state.pingMs?.let { ping ->
                 Spacer(Modifier.width(8.dp))
-                Text("$ping ms", color = Cream,
+                Text(PingLabel.format(ping, cfg.testLevel),
+                    color = Cream,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.Bold)
             }
         }
         is ServerCardBadge.State.StalePing ->
-            Pill(state.pingMs?.let { "$it ms" } ?: "— ms",
+            Pill(state.pingMs?.let {
+                    PingLabel.format(it, cfg.testLevel) }
+                ?: "— ms",
                 Muted)
         is ServerCardBadge.State.Error ->
             Pill(state.shortError, Color(0xFFF87171))
@@ -4882,7 +4920,9 @@ private fun WarpScreen(
                         if (r.ok) {
                             logProgress("AWG: کاندید " +
                                 "${i + 1} جواب داد " +
-                                (r.ms?.let { "($it ms)" } ?: "(زنده)"))
+                                (r.ms?.let { "(" + PingLabel.format(it,
+                                    TestLevel.FULL_CONNECTION) + ")" }
+                                ?: "(زنده)"))
                             "wg" to node.copy(
                                 pingMs = r.ms,
                                 testLevel =
@@ -4906,7 +4946,9 @@ private fun WarpScreen(
                         if (r.ok) {
                             logProgress("MASQUE: کاندید " +
                                 "${i + 1} جواب داد " +
-                                (r.ms?.let { "($it ms)" } ?: "(زنده)"))
+                                (r.ms?.let { "(" + PingLabel.format(it,
+                                    TestLevel.FULL_CONNECTION) + ")" }
+                                ?: "(زنده)"))
                             "mq" to node.copy(
                                 pingMs = r.ms,
                                 testLevel =
@@ -5209,7 +5251,7 @@ private fun WarpScreen(
                             fontSize = 15.sp,
                             fontWeight = FontWeight.Bold)
                         Text(node.displayProtocolLabel +
-                            (node.pingMs?.let { " — $it ms" }
+                            (PingLabel.format(node)?.let { " — $it" }
                                 ?: ""),
                             color = Muted, fontSize = 12.sp)
                     }
@@ -6798,7 +6840,9 @@ private fun CandidatePicker(
                             color = Muted, fontSize = 11.sp)
                     Text(cfg.displayProtocolLabel + " — " + when {
                             r == null -> "تست نشده"
-                            r.ok -> r.ms?.let { "$it ms" } ?: "زنده"
+                            r.ok -> r.ms?.let { PingLabel.format(it,
+                                TestResultMerge.levelFor(cfg)) }
+                            ?: "زنده"
                             r.infraError -> "تست نشد"
                             else -> "جواب نداد" },
                         color = if (r?.ok == true) Gold else Muted,
@@ -7783,20 +7827,29 @@ private fun SettingsScreen(statusMsg: String = "",
                     "and attribution ship with the app."),
                     color = Muted, fontSize = 13.sp)
             }
+            // Decrypt failure returns an empty password
+            // and sharing/proxy fails closed in the
+            // service -- never claim it is on then.
             if (prefs.getBoolean("proxy_mode", false)) {
                 Spacer(Modifier.height(8.dp))
-                Text("حالت پروکسی روشنه: SOCKS5 روی " +
-                    "127.0.0.1:10808 با یوزر kaveh و پسورد " +
-                    KavehVpnService.sharingPassword(prefs) +
-                    " — تو اپ دیگه همینو بزن.",
+                val pw = KavehVpnService
+                    .sharingPassword(prefs)
+                Text(if (pw.isEmpty())
+                        "رمز خوانده نشد، حالت پروکسی خاموش است"
+                    else "حالت پروکسی روشنه: SOCKS5 روی " +
+                        "127.0.0.1:10808 با یوزر kaveh و پسورد " +
+                        pw + " — تو اپ دیگه همینو بزن.",
                     color = Gold, fontSize = 13.sp)
             }
             if (prefs.getBoolean("connection_sharing", false)) {
                 Spacer(Modifier.height(8.dp))
-                Text("اشتراک اتصال روشنه: پروکسی SOCKS5 " +
-                    "آی‌پی گوشی:10808 با یوزر kaveh و پسورد " +
-                    KavehVpnService.sharingPassword(prefs) +
-                    " — بدون پسورد کسی وصل نمی‌شه.",
+                val pw = KavehVpnService
+                    .sharingPassword(prefs)
+                Text(if (pw.isEmpty())
+                        "رمز خوانده نشد، اشتراک خاموش است"
+                    else "اشتراک اتصال روشنه: پروکسی SOCKS5 " +
+                        "آی‌پی گوشی:10808 با یوزر kaveh و پسورد " +
+                        pw + " — بدون پسورد کسی وصل نمی‌شه.",
                     color = Gold, fontSize = 13.sp)
             }
         }

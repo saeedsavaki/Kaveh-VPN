@@ -3209,6 +3209,15 @@ class KavehVpnService : VpnService() {
                     // sharing/DNS were dead switches).
                     val prefs = context.getSharedPreferences(
                         "kaveh", Context.MODE_PRIVATE)
+                    val auto = app.kaveh.vpn.core.XrayConfigBuilder
+                        .masqueAutoLeg
+                    if (auto.learnedLeg() == null) {
+                        prefs.getString("masque_leg", null)?.let { name ->
+                            runCatching { app.kaveh.vpn.core.masque
+                                .MasqueVHttp.valueOf(name) }
+                                .getOrNull()?.let { auto.recordSuccess(it) }
+                        }
+                    }
                     val antiAuto = prefs.getBoolean(
                         "antifilter_auto", false)
                     // Geo-gated Iran-direct: rules referencing

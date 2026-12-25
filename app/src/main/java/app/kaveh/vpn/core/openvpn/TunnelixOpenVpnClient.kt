@@ -186,6 +186,91 @@ class TunnelixOpenVpnClient(
         internal const val MAX_AUTH_SUBMISSIONS = 2
 
         /**
+         * One pushed route/route-ipv6 option -> (entry,
+         * excluded, error). OpenVPN route.c: "default"
+         * in any slot means unspecified -- network=
+         * default is invalid, netmask=default is /32,
+         * gateway=default is the VPN gateway (tunnel
+         * route, not excluded), metric=default is 0.
+         * route-ipv6 has no netmask slot (prefix
+         * [gateway] [metric]): a second arg of
+         * "default"/net_gateway/an IPv6 gateway is a
+         * /128 host route; a bare numeric second arg
+         * stays a prefix extension. Pushed addresses
+         * must be IP literals (a hostname would leak
+         * via system DNS or an attacker-chosen route).
+         */
+        internal fun pushedRoute(a: List<String>,
+                                 v6: Boolean):
+                Triple<String?, Boolean, String?> {
+            val host = a.getOrNull(1)
+            if (host == null || host == "remote_host")
+                return Triple(null, false, null)
+            if (host == "default") return Triple(null, false,
+                "OpenVPN: server pushed an invalid route " +
+                    "'default'")
+            val addr = host.substringBefore('/')
+            val literalOk = if (v6) isIpv6Literal(addr)
+                else isIpv4Literal(addr)
+            if (!literalOk) return Triple(null, false,
+                "OpenVPN: server pushed a non-IP route " +
+                    "'$host'")
+            val mask = a.getOrNull(2)
+            val gw = if (!v6) a.getOrNull(3)
+                else if (!host.contains('/') &&
+                    mask?.toIntOrNull()
+                        ?.let { it in 0..128 } == true)
+                    a.getOrNull(3)
+                else mask
+            val excluded = gw == "net_gateway"
+            if (host.contains('/')) {
+                val pfx = host.substringAfter('/')
+                    .toIntOrNull()
+                val max = if (v6) 128 else 32
+                if (pfx == null || pfx !in 0..max)
+                    return Triple(null, false,
+                        "OpenVPN: server pushed an invalid " +
+                            "route '$host'")
+                return Triple(host, excluded, null)
+            }
+            if (mask != null && mask != "default") {
+                val p = if (v6) {
+                    if (mask == "net_gateway" ||
+                        mask.contains(':')) 128
+                    else mask.toIntOrNull()
+                        ?.takeIf { it in 0..128 }
+                } else {
+                    if (!mask.contains('.'))
+                        mask.toIntOrNull()
+                            ?.takeIf { it in 0..32 }
+                    else {
+                        val bits = mask.split('.')
+                            .map { it.toIntOrNull() }
+                        if (bits.size != 4 ||
+                            bits.any { it == null ||
+                                it !in 0..255 }) null
+                        else {
+                            val v = bits.fold(0L) { acc, b ->
+                                (acc shl 8) or
+                                    b!!.toLong() }
+                            val inv = v.inv() and
+                                0xFFFFFFFFL
+                            if (inv and (inv + 1) != 0L) null
+                            else java.lang.Long
+                                .bitCount(v)
+                        }
+                    }
+                }
+                if (p == null) return Triple(null, false,
+                    "OpenVPN: server pushed an invalid " +
+                        "route mask '$mask'")
+                return Triple("$host/$p", excluded, null)
+            }
+            return Triple("$host/${if (v6) 128 else 32}",
+                excluded, null)
+        }
+
+        /**
          * After [authFailures] AUTH_FAILED answers, may we
          * submit credentials once more? Only below the cap,
          * and the toggle variant only once.
@@ -1479,40 +1564,6 @@ class TunnelixOpenVpnClient(
             // attacker-chosen resolution) or into the route
             // plan. Invalid route = fail clean, never drop it
             // silently (that network would leak direct).
-            fun routeEntry(host: String?, mask: String?, v6: Boolean): String? {
-                if (host == null || host == "remote_host") return null
-                val addr = host.substringBefore('/')
-                val literalOk = if (v6) isIpv6Literal(addr)
-                    else isIpv4Literal(addr)
-                if (!literalOk) {
-                    pushError = "OpenVPN: server pushed a " +
-                        "non-IP route '$host'"
-                    return null
-                }
-                if (host.contains('/')) {
-                    val pfx = host.substringAfter('/')
-                        .toIntOrNull()
-                    val max = if (v6) 128 else 32
-                    if (pfx == null || pfx !in 0..max) {
-                        pushError = "OpenVPN: server pushed an " +
-                            "invalid route '$host'"
-                        return null
-                    }
-                    return host
-                }
-                if (mask != null) {
-                    val p = if (v6) mask.toIntOrNull()
-                            ?.takeIf { it in 0..128 }
-                        else prefixOf(mask)
-                    if (p == null) {
-                        pushError = "OpenVPN: server pushed an " +
-                            "invalid route mask '$mask'"
-                        return null
-                    }
-                    return "$host/$p"
-                }
-                return "$host/${if (v6) 128 else 32}"
-            }
             var tunMtu = profile.tunMtu ?: 1500
             for (o in pushParts) {
                 // pull-filter (profile intent): ignore =
@@ -1550,10 +1601,17 @@ class TunnelixOpenVpnClient(
                         "DOMAIN", "DOMAIN-SEARCH" -> if (a.size > 2) searchDomains += a[2]
                         else -> log.w("OpenVPN: dhcp-option ${a.getOrNull(1)} ignored")
                     }
-                    "route" -> if (!profile.routeNopull) routeEntry(a.getOrNull(1), a.getOrNull(2), false)?.let {
-                        if (a.any { x -> x == "net_gateway" }) excludedRoutes += it else routes += it }
-                    "route-ipv6" -> if (!profile.routeNopull) routeEntry(a.getOrNull(1), a.getOrNull(2), true)?.let {
-                        if (a.any { x -> x == "net_gateway" }) excludedRoutes += it else routes += it }
+                    "route", "route-ipv6" ->
+                        if (!profile.routeNopull) {
+                            val (entry, excluded, err) =
+                                pushedRoute(a,
+                                    a[0] == "route-ipv6")
+                            if (err != null) pushError = err
+                            else entry?.let {
+                                if (excluded)
+                                    excludedRoutes += it
+                                else routes += it }
+                        }
                     "redirect-gateway" -> if (!profile.routeNopull) {
                         redirectV4 = true
                         if (a.any { x -> x == "ipv6" }) redirectV6 = true

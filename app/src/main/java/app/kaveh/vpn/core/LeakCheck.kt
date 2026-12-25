@@ -135,8 +135,14 @@ object LeakCheck {
     fun run(
         fetch: (url: String, timeoutMs: Int) -> FetchResult,
         log: (String) -> Unit,
-        roundBudgetMs: Long = 6_000,
-        perEndpointMs: Int = 3_000,
+        // 8s/endpoint, 20s/round (was 3s/6s): on a slow
+        // tunnel the old budget timed out every endpoint
+        // and reported «آی‌پی عمومی پیدا نشد» while the
+        // health check (15s) proved traffic. Async only;
+        // worst-case failure verdict ~44s, success stops
+        // at the first answering endpoint.
+        roundBudgetMs: Long = 20_000,
+        perEndpointMs: Int = 8_000,
         retryDelayMs: Long = 2_500,
         nowMs: () -> Long = System::currentTimeMillis,
         sleep: (Long) -> Unit = { Thread.sleep(it) },

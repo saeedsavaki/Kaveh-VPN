@@ -165,25 +165,62 @@ class TunnelixOvpnProfile(
                 if (inv and (inv + 1) != 0L) return null
                 return java.lang.Long.bitCount(v)
             }
+            // OpenVPN route.c is_route_parm_defined():
+            // "default" in any slot means unspecified.
+            // network=default is therefore invalid (no
+            // network), netmask=default is the host mask
+            // (/32), gateway=default is the VPN gateway
+            // (normal tunnel route), metric=default is 0.
+            // route-ipv6 has no netmask slot at all:
+            // route-ipv6 prefix [gateway] [metric], so a
+            // second arg of "default"/net_gateway/an IPv6
+            // gateway means a /128 host route. A bare
+            // numeric second arg is kept as a prefix
+            // extension some profiles emit.
             fun routeEntry(host: String?, mask: String?, v6: Boolean): String? {
                 if (host == null) return null
-                if (host.contains('/')) return host
+                if (host == "default") throw IllegalArgumentException(
+                    "Invalid route network 'default' in OpenVPN profile")
+                if (host.contains('/')) {
+                    val pfx = host.substringAfter('/')
+                        .toIntOrNull()
+                    val max = if (v6) 128 else 32
+                    if (pfx == null || pfx !in 0..max)
+                        throw IllegalArgumentException(
+                            "Invalid route '$host' in OpenVPN profile")
+                    return host
+                }
                 // Invalid mask must fail clean: defaulting
                 // to /32 leaked the rest of the intended
                 // network direct in a split profile.
                 val p = if (v6) {
-                    if (mask == null) 128
+                    if (mask == null || mask == "default" ||
+                        mask == "net_gateway" ||
+                        mask.contains(':')) 128
                     else mask.toIntOrNull()
                         ?.takeIf { it in 0..128 }
                         ?: throw IllegalArgumentException(
                             "Invalid route-ipv6 mask '$mask'")
                 } else {
-                    if (mask == null) 32
+                    if (mask == null || mask == "default") 32
                     else prefixOf(mask)
                         ?: throw IllegalArgumentException(
                             "Invalid route mask '$mask'")
                 }
                 return "$host/$p"
+            }
+            // Excluded only when net_gateway sits in the
+            // gateway slot (v4: arg 3; v6: arg 2, or arg 3
+            // after the numeric-prefix extension) -- a
+            // "default" gateway is the VPN gateway.
+            fun routeExcluded(a: List<String>, v6: Boolean): Boolean {
+                val gw = if (!v6) a.getOrNull(3)
+                    else if (a.getOrNull(1)?.contains('/') == false &&
+                        a.getOrNull(2)?.toIntOrNull()
+                            ?.let { it in 0..128 } == true)
+                        a.getOrNull(3)
+                    else a.getOrNull(2)
+                return gw == "net_gateway"
             }
             fun protoTcp(p: String): Boolean = when {
                 p.lowercase().startsWith("tcp") -> true
@@ -257,9 +294,9 @@ class TunnelixOvpnProfile(
                     "fragment" -> warnings += "'fragment' is ignored"
                     // Kaveh extensions (see profile fields).
                     "route" -> routeEntry(v, a.getOrNull(2), false)?.let {
-                        if (a.any { it == "net_gateway" }) excludedRoutes += it else routes += it }
+                        if (routeExcluded(a, false)) excludedRoutes += it else routes += it }
                     "route-ipv6" -> routeEntry(v, a.getOrNull(2), true)?.let {
-                        if (a.any { it == "net_gateway" }) excludedRoutes += it else routes += it }
+                        if (routeExcluded(a, true)) excludedRoutes += it else routes += it }
                     "redirect-gateway" -> {
                         redirectV4 = true
                         if (a.any { it == "ipv6" }) redirectV6 = true

@@ -446,10 +446,6 @@ object HandshakeTester {
                     } == true
                 })
             if (rttMs != null) HandshakeResult(true,
-                // One validated handshake round trip timed
-                // from its send: DNS/junk/lost attempts are
-                // not ping (elapsed-from-start inflated it,
-                // and a retransmit reply could fake it low).
                 rttMs.coerceAtLeast(1),
                 "پینگ ${if (awg.isPlainWireGuard) "WireGuard"
                     else "AmneziaWG"} جواب داد")
@@ -682,10 +678,6 @@ object HandshakeTester {
             onClosed = { },
         )
         return try {
-            // probe() returns the Call Connect Request->Ack
-            // round trip: one validated pair on the connect
-            // path, a real ping number (the multi-RTT total
-            // is never presented as ping).
             val rttMs = client.probe(remainingMs(deadline))
             HandshakeResult(true, rttMs.coerceAtLeast(1),
                 "پینگ SSTP جواب داد؛ ورود به حساب در پینگ تست نشد")
@@ -2058,8 +2050,6 @@ return protectUdp?.invoke(socket) ?: true
                 protectTcp?.invoke(it)
                 it.connect(InetSocketAddress(addr, port), timeoutMs)
             }
-            // Single SYN/SYN-ACK round trip, timed from
-            // connect (DNS excluded): an honest RTT.
             HandshakeResult(true,
                 ((System.nanoTime() - t0) / 1_000_000)
                     .coerceAtLeast(1), "پینگ جواب داد")

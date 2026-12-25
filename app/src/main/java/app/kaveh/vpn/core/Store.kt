@@ -65,8 +65,20 @@ object ConfigStore {
             raw = dec(f[8]), params = params,
             pingMs = f[10].toLongOrNull()?.takeIf { it >= 0 },
             speedMbps = cleanDouble(f[11]),
-            testLevel = try { TestLevel.valueOf(f[12]) }
-                catch (e: Exception) { TestLevel.NONE },
+            // Legacy: Xray real-delay results were stored
+            // as HANDSHAKE; they are real traffic, so the
+            // «واقعی» label needs FULL_CONNECTION.
+            testLevel = (try { TestLevel.valueOf(f[12]) }
+                catch (e: Exception) { TestLevel.NONE })
+                .let { lvl ->
+                    val proto = try {
+                        Protocol.valueOf(f[2]) }
+                        catch (e: Exception) {
+                            Protocol.UNKNOWN }
+                    if (lvl == TestLevel.HANDSHAKE &&
+                        (f[10].toLongOrNull() ?: 0) > 0 &&
+                        RealDelay.isRealDelayProtocol(proto))
+                        TestLevel.FULL_CONNECTION else lvl },
             isWarpGenerated = f[13] == "1",
             usedBytes = (f[14].toLongOrNull() ?: 0).coerceAtLeast(0),
             avgSpeedMbps = cleanDouble(f[15]),
